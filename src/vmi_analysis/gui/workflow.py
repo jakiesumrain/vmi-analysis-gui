@@ -6,18 +6,24 @@ from dataclasses import dataclass
 import json
 from math import isfinite
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from typing import Callable
 
 from nicegui import ui
 
 from vmi_analysis.pes import BETA_ORDERS
+from vmi_analysis.pes_julia import legacy_energy_grid
 
 from .centroid_plots import COLORMAPS, RESULT_COLORMAP_DEFAULTS
 from .settings import storage_key
 
 SCHEMA = "vmi-workflow/1"
 PES_UNIFORM_PREFIXES = {"eV": "pes.uniform_ev_", "pixel²": "pes.uniform_pixel2_"}
+# The Julia basis determines the available Legendre orders after the spectrum runs.
+PBASEX_AXIS_KEY = re.compile(
+    r"pes_julia\.(?:[xy]|beta_[1-9][0-9]*_y|uniform_(?:ev|pixel2)_(?:x|intensity_y|beta_[1-9][0-9]*_y))_(?:min|max)"
+)
 Value = str | bool | int | float | None
 
 
@@ -63,6 +69,10 @@ def result_fields(store):
         key = storage_key("spectrum_plot", bound)
         fields[key] = Field(lambda key=key: store.get(key, -1.0),
                             lambda value: value is None or _accepts_number(value))
+    for unit in ("ev", "pixel2"):
+        key = f"pes_julia.uniform_{unit}_bin_width"
+        fields[key] = Field(lambda key=key: store.get(key),
+                            lambda value: value is None or (_accepts_number(value) and value > 0))
     return fields
 
 
@@ -107,13 +117,15 @@ def _read(path):
     return doc["settings"]
 
 
-def save_workflow(path, fields):
+def save_workflow(path, fields, *, store=None):
     path = Path(path).expanduser().resolve()
     if path.suffix.lower() != ".json":
         raise ValueError("Choose a workflow file ending in .json.")
     if path.exists():
         _read(path)  # Only replace an existing workflow file.
     settings = {key: field.read() for key, field in fields.items()}
+    if store is not None:
+        settings.update((key, value) for key, value in store.items() if PBASEX_AXIS_KEY.fullmatch(key))
     data = json.dumps({"schema": SCHEMA, "settings": settings},
                       indent=2, sort_keys=True, allow_nan=False)
     temporary = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -129,15 +141,21 @@ def save_workflow(path, fields):
 
 def load_workflow(path, fields):
     saved = _read(Path(path))
+    grid = legacy_energy_grid(saved.get("pes_julia.windows"))
+    width = saved.get("pes_julia.delta_e", grid.get("delta_e"))
+    if _accepts_number(width) and width > 0:
+        unit = "ev" if saved.get("pes_julia.alpha") is not None else "pixel2"
+        saved.setdefault(f"pes_julia.uniform_{unit}_bin_width", width)
     for bound in ("min", "max"):
         legacy_key = f"calibration.color_{bound}_pct"
         if legacy_key in saved:
             for image in ("raw", "processed"):
                 saved.setdefault(f"calibration.{image}_color_{bound}_pct", saved[legacy_key])
-    settings = {key: value for key, value in saved.items() if key in fields}
+    settings = {key: value for key, value in saved.items() if key in fields or PBASEX_AXIS_KEY.fullmatch(key)}
     if not settings:
         raise ValueError("This workflow has no recognized panel settings.")
     for key, value in settings.items():
-        if not fields[key].accepts(value):
+        accepts = _accepts_limit if PBASEX_AXIS_KEY.fullmatch(key) else fields[key].accepts
+        if not accepts(value):
             raise ValueError(f"Invalid workflow value for {key}.")
     return settings
