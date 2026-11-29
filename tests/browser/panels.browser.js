@@ -44,6 +44,7 @@ async page => {
       await panel.getByRole('tab', {name: 'PBASEX', exact: true}).click();
       await panel.getByRole('button', {name: 'Generate pBASEX spectrum', exact: true}).waitFor();
       await panel.getByLabel('PBASEX-Julia checkout', {exact: true}).waitFor();
+      await panel.getByLabel('Saved fit results (.json)', {exact: true}).waitFor();
       await panel.getByRole('button', {name: 'Fit peaks', exact: true}).waitFor({state: 'hidden'});
       await panel.getByRole('button', {name: 'Generate spectra', exact: true}).waitFor({state: 'hidden'});
       await heading.getByText('PES', {exact: true}).waitFor();

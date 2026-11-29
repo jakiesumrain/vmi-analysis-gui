@@ -214,17 +214,18 @@ def input_file(path, suffixes, label):
     return path
 
 
-def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None, **settings):
+def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
+        fit_record_digest=None, **settings):
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
         raise ValueError("Spectrum-only runs require a count image and no integration windows.")
     extra_inputs = []
     if fit_record:
-        from .pes_julia_fit import load_fit
+        from .pes_julia_fit import load_uncertainty_peaks
 
         if settings.get("windows") or any(settings.get(key) is not None for key in ("e_min", "e_max", "delta_e")):
             raise ValueError("Choose a fitted peak record or explicit windows.")
         fit_record = input_file(fit_record, (".json",), "fitted peak record")
-        settings["windows"] = [peak["window"] for peak in load_fit(fit_record)["peaks"]]
+        settings["windows"] = [peak["window"] for peak in load_uncertainty_peaks(fit_record, fit_record_digest)]
         extra_inputs.append(("fitted peak record", fit_record))
     options = analysis_options(mode, **settings)
     source = input_file(source, INPUT_SUFFIXES[mode], MODES[mode].lower())
@@ -275,6 +276,7 @@ def main():
     parser.add_argument("--pbasex-repo", help="Path to the local PBASEX-Julia checkout")
     parser.add_argument("--spectrum-only", action="store_true", help="Run plain pBASEX on a count image")
     parser.add_argument("--fit-record", help="Use saved fitted FWHM bounds as integration windows")
+    parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
     parser.add_argument("--output", required=True)
     parser.add_argument("--alpha", type=float, help="eV per detector pixel squared")
     parser.add_argument("--resolution", type=float, default=1, help="Count-image bins per detector pixel")

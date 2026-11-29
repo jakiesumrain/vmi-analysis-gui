@@ -130,6 +130,92 @@ class JuliaPESBridgeTests(unittest.TestCase):
             for mode, source in (("counts", counts), ("shots", shots)):
                 pes_julia.run(mode, source, self.basis, self.output, fit_record=fit)
 
+    def test_fit_archive_appends_and_runs_uncertainties_after_restart(self):
+        root = self.root.resolve()
+        counts = root / "counts.npy"
+        np.save(counts, np.ones((2, 3), dtype=np.uint32))
+        repo = root / "PBASEX-Julia"
+        archive = root / "saved-fits.json"
+        spectrum = root / "native.csv"
+        energy = np.linspace(0, 40, 161)
+        intensity = 3 + 10 * np.exp(-((energy - 10) / 2)**2) + 7 * np.exp(-((energy - 26) / 3)**2)
+        spectrum.write_text("kind,order,coordinate,value\n" + "".join(
+            f"native,0,{x},{y}\n" for x, y in zip(energy, intensity)), encoding="utf-8")
+        form = dict(counts=str(counts), basis=str(self.basis.resolve()), pbasex_repo=str(repo),
+                    alpha=None, resolution=1, rotation=0, regularization=0, center_x=2, center_y=2)
+        context = dict(inversion=form, image_shape=[2, 3])
+        parent = Job(panel.JOB_NAME)
+        parent.extra.update({panel.SPECTRUM: str(spectrum)}, panel_form=form, image_shape=[2, 3])
+        with patch.object(shared, "generated_dir", return_value=root):
+            first = panel.peak_fit_job(parent, [4, 17])
+            second = panel.peak_fit_job(parent, [18, 34])
+            self.assertNotIn(str(archive), first.writes)
+            for fit in (first, second):
+                pes_julia_fit.run(spectrum, fit.extra[panel.FIT], region=fit.extra["panel_form"]["region"])
+            self.assertFalse(archive.exists())
+            first_record, second_record = [pes_julia_fit.load_fit(fit.extra[panel.FIT]) for fit in (first, second)]
+            self.assertEqual(pes_julia_fit.append_fit_archive(
+                archive, first_record, context, fit_output=first.extra[panel.FIT]), (1, 0))
+            first_save = archive.read_bytes()
+            self.assertEqual(pes_julia_fit.append_fit_archive(
+                archive, first_record, context, fit_output=first.extra[panel.FIT]), (0, 0))
+            self.assertEqual(archive.read_bytes(), first_save)
+            # A fit with both an already-saved peak and a new one adds only the new window.
+            combined = dict(second_record, peaks=[dict(first_record["peaks"][0], name="First line"),
+                                                  *second_record["peaks"]])
+            self.assertEqual(pes_julia_fit.append_fit_archive(
+                archive, combined, context, fit_output=second.extra[panel.FIT]), (1, 1))
+        before = archive.read_bytes()
+        stored, digest = pes_julia_fit.load_fit_archive(archive)
+        self.assertEqual(len(stored["fits"]), 2)
+        with self.assertRaisesRegex(ValueError, "different fit results file"):
+            pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 17], fit_archive=archive,
+                              archive_context=dict(context, inversion=dict(form, rotation=90)))
+        with self.assertRaises(ValueError):
+            pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 4],
+                              fit_archive=archive, archive_context=context)
+        self.assertEqual(archive.read_bytes(), before)
+        spectrum.unlink()
+        fits = pes_julia_fit.archive_peaks(stored)
+        self.assertEqual([peak.get("name") for peak in fits], ["First line", None])
+        legacy_archive = dict(stored, fits=[*stored["fits"], first_record])
+        self.assertEqual(pes_julia_fit.archive_peaks(legacy_archive), fits)
+        self.assertEqual([p["peak"] for p in fits], [1, 2])
+        np.testing.assert_allclose([p["center"] for p in fits], [10, 26], atol=.01)
+        shots = root / "shots.h5"
+        with h5py.File(shots, "w") as checkpoint:
+            geometry = checkpoint.create_group("geometry")
+            geometry["x_edges"] = np.arange(4)
+            geometry["y_edges"] = np.arange(3)
+            geometry.attrs["resolution_factor"] = 1
+        jobs = JobManager()
+        registry = build_registry()
+        with (patch.object(panel, "julia_executable", return_value="julia"),
+              patch.object(shared, "generated_dir", return_value=root)):
+            job, review = registry.prepare(jobs, panel.ERROR_OPERATION, {"fit_archive": str(archive)})
+            shot_job, _ = registry.prepare(jobs, panel.ERROR_OPERATION, {
+                "fit_archive": str(archive), "mode": "shots", "shots": str(shots)})
+        self.assertEqual(job.extra["peak_windows"], fits)
+        self.assertEqual(review["FWHM windows"], [p["window"] for p in fits])
+        self.assertIn(str(archive), job.reads)
+        self.assertIn(digest, job.cmd)
+        self.assertEqual(shot_job.extra["peak_windows"], fits)
+        self.assertEqual(shot_job.reads[0], str(shots))
+        self.assertEqual(jobs.jobs(), [])
+
+        def julia(command, *, check, env):
+            self.assertEqual(Path(command[17]).read_text().splitlines(),
+                             [f"{low!r}\t{high!r}" for low, high in review["FWHM windows"]])
+            self.assertEqual(command[18], "peaks")
+            Path(command[7]).write_text("success")
+
+        with patch.object(pes_julia.subprocess, "run", side_effect=julia):
+            pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            archive.write_bytes(before + b"\n")
+            with self.assertRaisesRegex(ValueError, "changed after preparation"):
+                pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+
 
 class JuliaCheckoutTests(unittest.TestCase):
     def test_cached_environments_follow_the_selected_checkout_and_its_dependencies(self):

@@ -2266,10 +2266,19 @@ radial grid and Legendre orders for the inversion.
         estimates manually. Click \emph{Fit peaks}. The panel
         saves a JSON record with each fitted center, FWHM, and integration window
         from the center minus half the FWHM to the center plus half the FWHM.
+        Edit \emph{Peak name} to label peaks in the uncertainty plots.
+        Unnamed peaks appear by number. After reviewing the fit, choose a \emph{Fit results file (.json)}
+        and click \emph{Save fit results} to collect peaks from successive
+        fits with the same count image and inversion settings. Peaks with
+        the same fitted center and FWHM are skipped.
   \item Choose the uncertainty input and click \emph{Calculate peak uncertainties}.
         Use the count image for Poisson errors. For shot-bootstrap errors,
         select the matching \code{localizations\_circularized.h5} checkpoint.
-        The panel uses the saved inversion settings and FWHM windows.
+        To use all peaks in a results file, choose it under
+        \emph{Saved fit results (.json)}. This works after a restart without
+        regenerating the spectrum or refitting. The panel uses the archived
+        inversion settings and FWHM windows. Leave the field blank to use
+        the current fit.
 \end{enumerate}
 
 The uncertainty table reports integrated yield and $\beta$ with standard
