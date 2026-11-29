@@ -1,6 +1,7 @@
 """Generate spectra, fit peaks, and estimate FWHM-window uncertainties."""
 
 import csv
+from html import escape
 from importlib.resources import files
 import io
 import json
@@ -19,15 +20,18 @@ from vmi_analysis.pes import (BASELINE_PARAMETERS, anisotropy_values, default_un
                               evaluate_fit_for_plot, integrate_spectral_bins, uniform_bin_edges)
 from vmi_analysis.pes_julia import (
     DEFAULT_CONFIDENCE, DEFAULT_REPLICATES, DEFAULT_SEED, HDF5_SUFFIXES, MODES, ROTATIONS,
+    INVERSION_SETTINGS as _INVERSION,
     analysis_options, input_file, julia_executable, legacy_energy_grid, pbasex_repo_path,
 )
-from vmi_analysis.pes_julia_fit import PROFILES, fit_settings, load_fit, load_spectrum
+from vmi_analysis.pes_julia_fit import (PROFILES, append_fit_archive, archive_peaks, fit_settings, load_fit,
+                                        load_fit_archive, load_spectrum)
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, require_completed_job
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, plot_options
 from ..jobs import Job, ResourceBusyError
-from .common import JobView, action_bar, adopt_agent_form, field_grid, num_input, path_input, persist
+from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input, path_input,
+                     persist)
 from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _csv_download, _style_comparison_plot
 
 JOB_NAME = "PES (Julia)"
@@ -39,11 +43,11 @@ FIT_OPERATION = "pes_julia_fit"
 ERROR_OPERATION = "pes_julia_uncertainties"
 SPECTRUM = "pes_julia_spectrum"
 FIT = "pes_julia_peak_fit"
+ARCHIVE = "fit_archive"
 RESULT = "pes_julia_csv"
 DEFAULT_WINDOW_BATCH = 8
 LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia environment."
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
-_INVERSION = ("alpha", "resolution", "rotation", "regularization", "center_x", "center_y")
 _BOOTSTRAP = ("replicates", "confidence", "block_length", "seed", "window_batch")
 DEFAULT_FIT_BASELINE = "Linear"
 
@@ -104,7 +108,7 @@ def spectrum_job(source, basis, pbasex_repo, **settings):
     return job
 
 
-def peak_fit_job(parent, region, peaks=(), baseline="Constant", *, auto_profile="Gaussian"):
+def peak_fit_job(parent, region, peaks=(), baseline="Constant", *, auto_profile="Gaussian", fit_archive=""):
     _local()
     spectrum = input_file(shared.checked_path(parent.extra[SPECTRUM]), (".csv",), "native spectrum")
     region, peaks, baseline = fit_settings(region, peaks, baseline, auto_profile=auto_profile)
@@ -114,6 +118,16 @@ def peak_fit_job(parent, region, peaks=(), baseline="Constant", *, auto_profile=
                (spectrum,), FIT, ".json", cwd=shared.workspace_root())
     job.extra.update(spectrum_job_id=parent.id,
                      panel_form=dict(region=region, peaks=peaks, baseline=baseline, auto_profile=auto_profile))
+    if fit_archive:
+        archive = _path(fit_archive, cwd=job.cwd, label="fit results file")
+        form = parent.extra["panel_form"]
+        context = dict(inversion=form, image_shape=parent.extra["image_shape"])
+        if archive.suffix.lower() != ".json" or archive.is_relative_to(Path(form["pbasex_repo"])):
+            raise ValueError("Choose a .json fit results file outside the PBASEX-Julia checkout.")
+        job.cmd.extend(("--fit-archive", str(archive), "--archive-context", json.dumps(context)))
+        job.writes.append(str(archive))
+        job.extra[ARCHIVE] = str(archive)
+        job.extra["panel_form"][ARCHIVE] = str(archive)
     return job
 
 
@@ -122,22 +136,45 @@ def _fit_panel_settings(job):
     low, high = form["region"]
     guesses = form["peaks"] or [{"profile": form.get("auto_profile", "Gaussian")}]
     settings = dict(fit_xmin=low, fit_xmax=high, baseline=form["baseline"], peak_guesses=json.dumps(guesses))
+    if ARCHIVE in form:
+        settings[ARCHIVE] = form[ARCHIVE]
     return adopt_agent_form(job, FIT_OPERATION, settings=settings) if job.extra.get("agent_panel") else settings
 
 
-def uncertainty_job(jobs, fit_job, mode="counts", shots="", *, window_batch=DEFAULT_WINDOW_BATCH, **settings):
+def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
+                    window_batch=DEFAULT_WINDOW_BATCH, **settings):
     _local()
     if not isinstance(mode, str) or mode not in MODES:
         raise ValueError("Choose an integer count image or shot-resolved checkpoint.")
-    parent = require_completed_job(jobs, fit_job.extra["spectrum_job_id"], name=JOB_NAME)
     cwd = shared.workspace_root()
-    record_path = input_file(shared.checked_path(fit_job.extra[FIT]), (".json",), "peak fit record")
-    spectrum = parent.extra[SPECTRUM]
-    with jobs.preview_read_access([record_path]):
-        record = load_fit(record_path)
-    if Path(record["spectrum"]) != Path(spectrum):
-        raise ValueError("The peak fit record belongs to a different spectrum.")
-    form = parent.extra["panel_form"]
+    if bool(fit_job) == bool(fit_archive):
+        raise ValueError("Complete a peak fit or choose a saved fit results file.")
+    if fit_archive:
+        record_path = input_file(_path(fit_archive, cwd=cwd, label="fit results file"), (".json",), "fit results file")
+        with jobs.preview_read_access([record_path]):
+            archive, digest = load_fit_archive(record_path)
+        form = archive["context"]["inversion"]
+        if any(key not in form for key in _INVERSION):
+            raise ValueError("The fit results file is missing inversion settings.")
+        image_shape = archive["context"]["image_shape"]
+        peaks = archive_peaks(archive)
+        arguments = ("--fit-record", record_path, "--fit-record-digest", digest)
+        links = {ARCHIVE: str(record_path)}
+    else:
+        parent = require_completed_job(jobs, fit_job.extra["spectrum_job_id"], name=JOB_NAME)
+        record_path = input_file(shared.checked_path(fit_job.extra[FIT]), (".json",), "peak fit record")
+        with jobs.preview_read_access([record_path]):
+            record = load_fit(record_path)
+        if Path(record["spectrum"]) != Path(parent.extra[SPECTRUM]):
+            raise ValueError("The peak fit record belongs to a different spectrum.")
+        form, image_shape = parent.extra["panel_form"], parent.extra["image_shape"]
+        peaks = record["peaks"]
+        names = fit_job.extra.get("peak_names", {})
+        for peak in peaks:
+            if peak["peak"] in names:
+                peak["name"] = names[peak["peak"]]
+        arguments = ("--fit-record", record_path)
+        links = dict(spectrum_job_id=parent.id, fit_job_id=fit_job.id)
     source = form["counts"]
     if mode == "shots":
         source = input_file(_path(shots, cwd=cwd, label="matching shot-resolved checkpoint"),
@@ -145,19 +182,18 @@ def uncertainty_job(jobs, fit_job, mode="counts", shots="", *, window_batch=DEFA
         with jobs.preview_read_access([source]), h5py.File(source, "r") as checkpoint:
             geometry = checkpoint.get("geometry")
             if (geometry is None or "x_edges" not in geometry or "y_edges" not in geometry
-                    or [len(geometry["y_edges"]) - 1, len(geometry["x_edges"]) - 1] != parent.extra["image_shape"]
+                    or [len(geometry["y_edges"]) - 1, len(geometry["x_edges"]) - 1] != image_shape
                     or not isclose(geometry.attrs.get("resolution_factor", 0), form["resolution"])):
                 raise ValueError("The checkpoint must match the count image's histogram shape and resolution.")
     options = analysis_options(mode, **{key: form[key] for key in _INVERSION},
-                               windows=[peak["window"] for peak in record["peaks"]],
+                               windows=[peak["window"] for peak in peaks],
                                window_batch=window_batch, **settings)
     job = _julia_job(ERROR_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
-                     ("--fit-record", record_path), RESULT, cwd=cwd, reads=(record_path,))
-    panel_form = dict(mode=mode)
+                     arguments, RESULT, cwd=cwd, reads=(record_path,))
+    panel_form = dict(mode=mode, fit_archive=str(record_path) if fit_archive else "")
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
-    job.extra.update(spectrum_job_id=parent.id, fit_job_id=fit_job.id, peak_windows=record["peaks"],
-                     alpha=form["alpha"], panel_form=panel_form)
+    job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form, fit_record=str(record_path))
     return job
 
 
@@ -178,24 +214,25 @@ def _prepare_spectrum(jobs, params):
 def _prepare_fit(jobs, params):
     parent = require_completed_job(jobs, params.get("spectrum_job_id"), name=JOB_NAME)
     job = peak_fit_job(parent, params.get("region"), params.get("peaks", []), params.get("baseline", DEFAULT_FIT_BASELINE),
-                       auto_profile=params.get("auto_profile", "Gaussian"))
+                       auto_profile=params.get("auto_profile", "Gaussian"), fit_archive=params.get(ARCHIVE, ""))
     return job, {"Spectrum": parent.extra[SPECTRUM], **job.extra["panel_form"]}
 
 
 def _prepare_uncertainty(jobs, params):
     settings = dict(params)
-    fit_job = require_completed_job(jobs, settings.pop("fit_job_id", None), name=FIT_JOB_NAME)
+    fit_id = settings.pop("fit_job_id", None)
+    fit_job = require_completed_job(jobs, fit_id, name=FIT_JOB_NAME) if fit_id is not None else None
     job = uncertainty_job(jobs, fit_job, **settings)
     form = job.extra["panel_form"]
-    return job, {"Estimator": MODES[form["mode"]], "Input": job.reads[0], "Fit": fit_job.extra[FIT],
+    return job, {"Estimator": MODES[form["mode"]], "Input": job.reads[0], "Fit": job.extra["fit_record"],
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  **{key: form[key] for key in _BOOTSTRAP if key in form}}
 
 
 def agent_operations():
-    def operation(key, name, summary, parameters, prepare, output):
+    def operation(key, name, summary, parameters, prepare, *outputs):
         return PanelOperation(key, dict(panel="PES (PBASEX)", manual="PES → PBASEX", summary=summary,
-                                        parameters=parameters), prepare, (name,), outputs=(output,))
+                                        parameters=parameters), prepare, (name,), outputs=outputs)
 
     return (
         operation(OPERATION, JOB_NAME, "Generate a native-grid pBASEX spectrum and β from integer counts.", {
@@ -217,9 +254,11 @@ def agent_operations():
             "peaks": {"type": "list of objects", "description": "Omit for automatic estimates. Each manual peak uses profile, center, gaussian_fwhm, and optional lorentzian_fwhm."},
             "auto_profile": {"type": "string", "choices": list(PROFILES), "default": "Gaussian"},
             "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS), "default": DEFAULT_FIT_BASELINE},
-        }, _prepare_fit, FIT),
+            ARCHIVE: {"type": "path", "description": "Optional .json file to append this fit to."},
+        }, _prepare_fit, FIT, ARCHIVE),
         operation(ERROR_OPERATION, ERROR_JOB_NAME, "Calculate yield and β uncertainties in saved fitted FWHM windows.", {
-            "fit_job_id": {"type": "job ID", "required": True},
+            "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit job. Supply this or fit_archive."},
+            ARCHIVE: {"type": "path", "description": "Saved .json fit results file. Supply this or fit_job_id."},
             "mode": {"type": "string", "choices": list(MODES), "default": "counts",
                      "description": "Use counts for Poisson errors or shots for shot bootstrap."},
             "shots": {"type": "path", "description": "Required in shot mode. Remind the user to choose the HDF5 "
@@ -417,9 +456,9 @@ def _show_uniform(energy, intensity, beta, unit, x_label, name):
 
 
 def _table(headers, rows):
-    ui.table(columns=[dict(name=key, field=key, label=label) for key, label in headers.items()],
-             rows=[{"id": index, **row} for index, row in enumerate(rows)],
-             row_key="id", pagination=12).classes("w-full")
+    return ui.table(columns=[dict(name=key, field=key, label=label) for key, label in headers.items()],
+                    rows=[{"id": index, **row} for index, row in enumerate(rows)],
+                    row_key="id", pagination=12).classes("w-full")
 
 
 def _display(value):
@@ -427,21 +466,21 @@ def _display(value):
     return f"{value:.6g}" if np.isfinite(value) else "—"
 
 
-def _uncertainty_figure(series, title, x_title, y_title, *, orders=None):
+def _uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_names=None):
     fig = go.Figure()
-    hover = ("%{x:.6g}, %{y:.6g}<extra></extra>" if orders is None
+    hover = ("<b>%{customdata}</b><br>%{x:.6g}, %{y:.6g}<extra></extra>" if orders is None
              else "β%{x}: %{y:.6g}<extra>%{fullData.name}</extra>")
-    for name, points in series.items():
+    for name, points in series:
         x, values, errors = zip(*points)
         fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8},
-                        error_y={"type": "data", "array": errors}, hovertemplate=hover)
+                        error_y={"type": "data", "array": errors}, hovertemplate=hover, customdata=point_names)
     _style(fig, title)
     fig.update_layout(height=544, margin={"l": 80, "r": 30, "t": 60, "b": 60})
     fig.update_xaxes(title_text=x_title, automargin=True)
     fig.update_yaxes(title_text=y_title, automargin=True)
     if orders is not None:
         fig.update_layout(scattermode="group", scattergap=0.55, showlegend=True,
-                          legend={"orientation": "h", "x": 1, "xanchor": "right", "y": 1, "yanchor": "bottom"})
+                          legend={"orientation": "v", "x": 1.02, "xanchor": "left", "y": 1, "yanchor": "top"})
         fig.update_xaxes(type="category", categoryorder="array", categoryarray=orders,
                          tickmode="array", tickvals=orders, ticktext=[f"β{order}" for order in orders])
     return fig
@@ -458,6 +497,7 @@ def _show_uncertainties(jobs, job):
     theme.form_section("Shot-bootstrap errors" if bootstrap else "Poisson counting errors")
     rows = []
     yields = []
+    yield_names = []
     beta_by_peak = {}
     peak_labels = {}
     peak_index = -1
@@ -468,14 +508,16 @@ def _show_uncertainties(jobs, job):
             peak_index += 1
         peak = job.extra["peak_windows"][peak_index]
         peak_number, center = peak["peak"], peak["center"]
+        label = escape(peak.get("name") or f"Peak {peak_number}")
         value = float(row["value"] or "nan")
         error = float(row["se"] or "nan")
         estimate = (value if np.isfinite(value) else None, error if np.isfinite(error) else None)
         if row["quantity"] == "yield":
             yields.append((center, *estimate))
+            yield_names.append(label)
         else:
             beta_by_peak.setdefault(peak_number, []).append((int(row["order"]), *estimate))
-            peak_labels[peak_number] = f"Peak {peak_number} ({center:.6g} {unit})"
+            peak_labels[peak_number] = label
         rows.append(dict(peak=peak_number,
                          window=f"{_display(row['lower'])} to {_display(row['upper'])}",
                          quantity=f"β{row['order']}" if row["quantity"] == "beta" else "Yield",
@@ -490,10 +532,11 @@ def _show_uncertainties(jobs, job):
     if yields:
         ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
         _chart().update_figure(_plot_data(_uncertainty_figure(
-            {"Yield": yields}, "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)")))
+            [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
+            point_names=yield_names)))
     if beta_by_peak:
-        series = {peak_labels[peak]: points for peak, points in beta_by_peak.items()}
-        orders = sorted({order for points in series.values() for order, _, _ in points})
+        series = [(peak_labels[peak], points) for peak, points in beta_by_peak.items()]
+        orders = sorted({order for _, points in series for order, _, _ in points})
         _chart().update_figure(_plot_data(_uncertainty_figure(
             series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders)))
     _table(headers, rows)
@@ -543,6 +586,18 @@ def build(jobs, *, status_slot):
         for key, value in form.items():
             if key in fields:
                 fields[key].value = value
+
+    def uncertainty_matches(job):
+        selected = error_fields[ARCHIVE].value.strip()
+        agent_job = job.extra.get("agent_panel")
+        if archive := job.extra.get(ARCHIVE):
+            return agent_job or (
+                selected and shared.checked_path(selected, cwd=shared.workspace_root()) == Path(archive))
+        return (not selected or agent_job) and belongs_to(job, "fit_job_id", "fit")
+
+    def clear_current_fit_uncertainties():
+        if uncertainty_view.job is not None and not uncertainty_view.job.extra.get(ARCHIVE):
+            uncertainty_view.attach(None)
 
     def clear_guesses():
         peaks.clear()
@@ -604,13 +659,14 @@ def build(jobs, *, status_slot):
     def reset_fit(job):
         state.pop("fit", None)
         state.pop("fit_record", None)
-        uncertainty_card.set_visibility(False)
-        uncertainty_view.attach(None)
+        clear_current_fit_uncertainties()
         refresh_spectrum()
         settings = _fit_panel_settings(job)
         guesses = json.loads(settings["peak_guesses"])
         fit_low.value, fit_high.value = settings["fit_xmin"], settings["fit_xmax"]
         baseline.value = settings["baseline"]
+        if ARCHIVE in settings:
+            fit_archive.value = settings[ARCHIVE]
         clear_guesses()
         for guess in guesses:
             add_peak(guess)
@@ -622,33 +678,62 @@ def build(jobs, *, status_slot):
         path = shared.checked_path(job.extra[FIT])
         with jobs.preview_read_access([path]):
             record = load_fit(path)
-            content = path.read_text(encoding="utf-8")
+        names = job.extra.setdefault("peak_names", {})
+        for peak in record["peaks"]:
+            if peak["peak"] in names:
+                peak["name"] = names[peak["peak"]]
         state.update(fit=job, fit_record=record)
         refresh_spectrum()
         unit = state["unit"]
         if not record["guesses"]:
             ui.label(f"Peak estimates detected automatically ({record.get('auto_profile', 'Gaussian')}).") \
                 .classes("vmi-subtitle")
-        _table({"peak": "Peak", "profile": "Profile", "center": f"Center ({unit})",
-                "fwhm": f"FWHM ({unit})", "window": "Integration window", "area": "Fit area"},
-               [dict(peak=peak["peak"], profile=peak["profile"], center=_display(peak["center"]),
-                     fwhm=_display(peak["fwhm"]), window=" to ".join(map(_display, peak["window"])),
-                     area=_display(peak["area"])) for peak in record["peaks"]])
-        ui.button("Download peak fit JSON", icon="download",
-                  on_click=lambda: ui.download.content(content, path.name, "application/json")).props("flat")
+        table = _table({"peak": "Peak", "peak_name": "Peak name", "profile": "Profile", "center": f"Center ({unit})",
+                        "fwhm": f"FWHM ({unit})", "window": "Integration window", "area": "Fit area"},
+                       [dict(peak=peak["peak"], peak_name=peak.get("name") or str(peak["peak"]),
+                             profile=peak["profile"], center=_display(peak["center"]),
+                             fwhm=_display(peak["fwhm"]), window=" to ".join(map(_display, peak["window"])),
+                             area=_display(peak["area"])) for peak in record["peaks"]])
+
+        def name_changed(event):
+            index, value = event.args
+            if type(index) is not int or not 0 <= index < len(record["peaks"]) or not isinstance(value, str):
+                return
+            peak = record["peaks"][index]
+            value = value.strip()
+            peak["name"] = names[peak["peak"]] = None if value in ("", str(peak["peak"])) else value
+
+        table.add_slot("body-cell-peak_name", '''
+            <q-td :props="props">
+              <q-input v-model="props.row.peak_name" dense outlined
+                       :aria-label="'Name for peak ' + props.row.peak"
+                       @update:model-value="value => $parent.$emit('peak_name_changed', [props.row.id, value])" />
+            </q-td>
+        ''')
+        table.on("peak_name_changed", name_changed)
+        with ui.row().classes("w-full items-center gap-2"):
+            path_input("Fit results file (.json)", browse="save", filters=[".json"], default_name="pbasex_peak_fits.json") \
+                .bind_value(fit_archive).classes(remove="w-full", add="grow min-w-0")
+            ui.button("Save fit results", icon="save", on_click=lambda: save_fit_results(job, record)) \
+                .bind_enabled_from(fit_archive, "value", lambda value: bool(value.strip()))
+            ui.button("Delete fit results file", icon="delete", on_click=delete_fit_archive) \
+                .props("flat color=negative").classes("vmi-action-danger") \
+                .bind_enabled_from(fit_archive, "value", lambda value: bool(value.strip()))
+        ui.label("Use one file for fits from the same count image and inversion settings.").classes("vmi-caption")
         name = state["spectrum_name"]
         ui.select([name], value=name, label="Inspect fit").props("outlined dense")
         _chart().update_figure(_plot_data(
             _fit_figure(record, state["energy"], state["intensity"], state["axis_title"], unit)))
-        uncertainty_card.set_visibility(True)
-        latest(uncertainty_view, lambda candidate: belongs_to(candidate, "fit_job_id", "fit"))
+        if job.extra.get(ARCHIVE) and not error_fields[ARCHIVE].value.strip():
+            error_fields[ARCHIVE].value = job.extra[ARCHIVE]
+        if uncertainty_view.job is None:
+            latest(uncertainty_view, uncertainty_matches)
 
     def reset_spectrum(job):
         state.clear()
         fit_card.set_visibility(False)
-        uncertainty_card.set_visibility(False)
         fit_view.attach(None)
-        uncertainty_view.attach(None)
+        clear_current_fit_uncertainties()
         restore_fields(job, generation_fields)
 
     def show_spectrum(job):
@@ -796,16 +881,62 @@ def build(jobs, *, status_slot):
     def clear_fit_range():
         fit_low.value = fit_high.value = None
 
+    def save_fit_results(job, record):
+        try:
+            path = _path(fit_archive.value.strip(), cwd=shared.workspace_root(), label="fit results file")
+            parent = require_completed_job(jobs, job.extra["spectrum_job_id"], name=JOB_NAME)
+            context = dict(inversion=parent.extra["panel_form"], image_shape=parent.extra["image_shape"])
+            with jobs.write_access([path]):
+                added, renamed = append_fit_archive(path, record, context, fit_output=job.extra[FIT])
+        except (ValueError, OSError, ResourceBusyError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
+        if not error_fields[ARCHIVE].value.strip():
+            error_fields[ARCHIVE].value = str(path)
+        skipped = len(record["peaks"]) - added - renamed
+        peak_label = "peak" if added == 1 else "peaks"
+        if renamed:
+            name_label = "peak name" if renamed == 1 else "peak names"
+            ui.notify(f"Saved {added} new {peak_label} and updated {renamed} {name_label}.", type="positive")
+        elif not added:
+            ui.notify("All fitted peaks are already in this file.", type="info")
+        elif skipped:
+            ui.notify(f"Saved {added} new {peak_label} and skipped {skipped} already saved.", type="positive")
+        else:
+            ui.notify(f"Saved {added} fitted {peak_label}.", type="positive")
+
+    def delete_fit_archive():
+        cwd = shared.workspace_root()
+
+        def cleared():
+            selected = error_fields[ARCHIVE]
+            if not path.exists() and selected.value and shared.checked_path(selected.value.strip(), cwd=cwd) == path:
+                selected.value = ""
+
+        try:
+            path = input_file(_path(fit_archive.value.strip(), cwd=cwd, label="fit results file"),
+                              (".json",), "fit results file")
+            with jobs.preview_read_access([path]):
+                archive, _ = load_fit_archive(path)
+                repo = Path(archive["context"]["inversion"]["pbasex_repo"]).resolve()
+                if path.is_relative_to(repo):
+                    raise ValueError("Choose a fit results file outside the PBASEX-Julia checkout.")
+                confirm_clear_outputs([path], "Delete this PBASEX fit results file?", on_cleared=cleared)
+        except (ValueError, OSError, ResourceBusyError) as exc:
+            ui.notify(str(exc), type="warning")
+
     def calculate_errors():
-        report(uncertainty_error, lambda: uncertainty_job(
-            jobs, state["fit"], **{key: field.value for key, field in error_fields.items()}), uncertainty_view)
+        settings = {key: field.value for key, field in error_fields.items()}
+        settings[ARCHIVE] = settings[ARCHIVE].strip()
+        parent = None if settings[ARCHIVE] else state.get("fit")
+        report(uncertainty_error, lambda: uncertainty_job(jobs, parent, **settings), uncertainty_view)
 
     spectrum_view = JobView(jobs, job_name=JOB_NAME, results_builder=show_spectrum, attach_builder=reset_spectrum)
     fit_view = JobView(jobs, job_name=FIT_JOB_NAME, results_builder=show_fit, attach_builder=reset_fit,
                        job_filter=lambda job: belongs_to(job, "spectrum_job_id", "spectrum"))
     uncertainty_view = JobView(jobs, job_name=ERROR_JOB_NAME, results_builder=lambda job: _show_uncertainties(jobs, job),
                                attach_builder=lambda job: restore_fields(job, error_fields),
-                               job_filter=lambda job: belongs_to(job, "fit_job_id", "fit"))
+                               job_filter=uncertainty_matches)
     with status_slot:
         spectrum_view.place_status()
     with theme.panel_card().classes("vmi-pes-julia"):
@@ -856,6 +987,8 @@ def build(jobs, *, status_slot):
         except (AttributeError, TypeError, ValueError):
             clear_guesses()
             add_peak()
+        fit_archive = persist(ui.input(), f"{FIT_OPERATION}.{ARCHIVE}")
+        fit_archive.set_visibility(False)
         fit_error = error_label()
         with ui.row().classes("gap-2"):
             ui.button("Add peak", icon="add", on_click=lambda: (add_peak(), save_peaks())).props("flat")
@@ -863,9 +996,12 @@ def build(jobs, *, status_slot):
         fit_view.place_console()
     fit_card.set_visibility(False)
 
-    with theme.panel_card().classes("vmi-pes-julia") as uncertainty_card:
+    with theme.panel_card().classes("vmi-pes-julia"):
         theme.panel_header("Peak uncertainties", view=uncertainty_view)
         ui.label("Uses each saved FWHM window. Overlapping windows include shared signal.").classes("vmi-caption")
+        form_field(error_fields, ARCHIVE,
+                   path_input("Saved fit results (.json)", browse="file", filters=[".json"]))
+        ui.label("Leave blank to use the current fit. Select a file to use all peaks saved in it.").classes("vmi-caption")
         mode = form_field(error_fields, "mode", ui.select(
             MODES, value="counts", label="Uncertainty input").props("outlined dense").classes("w-full"))
         with ui.column().classes("w-full").bind_visibility_from(mode, "value", lambda value: value == "shots"):
@@ -882,7 +1018,6 @@ def build(jobs, *, status_slot):
         with action_bar(uncertainty_view, "Calculate peak uncertainties", on_click=calculate_errors):
             pass
         uncertainty_view.place_console()
-    uncertainty_card.set_visibility(False)
 
     with console:
         spectrum_view.place_console()

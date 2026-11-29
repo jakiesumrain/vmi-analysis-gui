@@ -3,7 +3,9 @@
 import argparse
 import csv
 from dataclasses import asdict
+from hashlib import sha256
 import json
+from math import isclose
 from pathlib import Path
 import tempfile
 
@@ -13,6 +15,7 @@ from .paths import validate_distinct_output
 from .pes import BASELINE_PARAMETERS, PeakGuess, fit_peaks
 
 FIT_SCHEMA = "vmi-pbasex-peak-fit/1"
+ARCHIVE_SCHEMA = "vmi-pbasex-fit-archive/1"
 PROFILES = ("Gaussian", "Voigt")
 
 
@@ -64,7 +67,10 @@ def fit_settings(region, peaks, baseline, *, auto_profile="Gaussian"):
 
 
 def load_fit(path):
-    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    return _validate_fit(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def _validate_fit(record):
     if (not isinstance(record, dict) or record.get("schema") != FIT_SCHEMA
             or not isinstance(record.get("spectrum"), str)
             or not isinstance(record.get("peaks"), list) or not record["peaks"]):
@@ -72,6 +78,8 @@ def load_fit(path):
     for peak in record["peaks"]:
         if not isinstance(peak, dict) or not isinstance(peak.get("window"), list) or len(peak["window"]) != 2:
             raise ValueError("The fit record has an invalid FWHM window.")
+        if peak.get("name") is not None and not isinstance(peak["name"], str):
+            raise ValueError("A saved peak name must be text.")
         center, fwhm = peak.get("center"), peak.get("fwhm")
         if any(type(value) not in (int, float) or not np.isfinite(value) for value in (center, fwhm)) or fwhm <= 0:
             raise ValueError("The fit record has an invalid peak center or FWHM.")
@@ -80,7 +88,112 @@ def load_fit(path):
     return record
 
 
-def run(spectrum, output, *, region, peaks=(), baseline="Constant", auto_profile="Gaussian"):
+def _validate_context(context):
+    if not isinstance(context, dict):
+        raise ValueError("The fit archive is missing the inversion settings.")
+    form, shape = context.get("inversion"), context.get("image_shape")
+    if (not isinstance(form, dict) or any(not isinstance(form.get(key), str) or not Path(form[key]).is_absolute()
+                                         for key in ("counts", "basis", "pbasex_repo"))
+            or not isinstance(shape, list) or len(shape) != 2
+            or any(type(dimension) is not int or dimension < 1 for dimension in shape)):
+        raise ValueError("The fit archive has invalid inversion settings or image shape.")
+    return context
+
+
+def _validate_archive(archive):
+    if not isinstance(archive, dict) or archive.get("schema") != ARCHIVE_SCHEMA:
+        raise ValueError("Choose a PBASEX fit results file created by the Peak fitting panel.")
+    _validate_context(archive.get("context"))
+    if not isinstance(archive.get("fits"), list) or not archive["fits"]:
+        raise ValueError("The fit results file contains no fits.")
+    for fit in archive["fits"]:
+        _validate_fit(fit)
+    return archive
+
+
+def load_fit_archive(path):
+    data = Path(path).read_bytes()
+    return _validate_archive(json.loads(data)), sha256(data).hexdigest()
+
+
+def archive_peaks(archive):
+    peaks = (peak for fit in archive["fits"] for peak in fit["peaks"])
+    return [dict(peak, peak=index) for index, peak in enumerate(_new_peaks(peaks), 1)]
+
+
+def _matching_peak(peak, existing):
+    return next((other for other in existing if all(
+        isclose(peak[key], other[key], rel_tol=1e-9, abs_tol=1e-9) for key in ("center", "fwhm"))), None)
+
+
+def _new_peaks(peaks):
+    seen = []
+    for peak in peaks:
+        if _matching_peak(peak, seen) is not None:
+            continue
+        seen.append(peak)
+        yield peak
+
+
+def load_uncertainty_fit(path, archive_digest=None):
+    data = Path(path).read_bytes()
+    if archive_digest is not None and sha256(data).hexdigest() != archive_digest:
+        raise ValueError("The saved fit results changed after preparation. Calculate uncertainties again.")
+    record = json.loads(data)
+    if isinstance(record, dict) and record.get("schema") == ARCHIVE_SCHEMA:
+        archive = _validate_archive(record)
+        return archive_peaks(archive), archive["context"]["inversion"]
+    return _validate_fit(record)["peaks"], None
+
+
+def _write_json(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pbasex-fit-", dir=path.parent) as directory:
+        pending = Path(directory) / "fit.json"
+        pending.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        pending.replace(path)
+
+
+def append_fit_archive(path, record, context, *, fit_output):
+    """Save new windows and edited names. Return the counts added and renamed."""
+    context = _validate_context(context)
+    form = context["inversion"]
+    path = validate_distinct_output(
+        path, [("native spectrum", record["spectrum"]), ("fit output", fit_output),
+               ("count image", form["counts"]), ("basis", form["basis"])],
+        output_label="fit results file")
+    if path.suffix.lower() != ".json" or path.is_relative_to(Path(form["pbasex_repo"]).resolve()):
+        raise ValueError("Choose a .json fit results file outside the PBASEX-Julia checkout.")
+    if path.exists():
+        archive, _ = load_fit_archive(path)
+        if archive["context"] != context:
+            raise ValueError("Choose a different fit results file for this count image or inversion settings.")
+    else:
+        archive = dict(schema=ARCHIVE_SCHEMA, context=context, fits=[])
+    existing = [peak for fit in archive["fits"] for peak in fit["peaks"]]
+    peaks = []
+    renamed = 0
+    for peak in _validate_fit(record)["peaks"]:
+        match = _matching_peak(peak, existing)
+        if match is None:
+            saved = dict(peak)
+            peaks.append(saved)
+            existing.append(saved)
+        elif "name" in peak and match.get("name") != peak["name"]:
+            if peak["name"]:
+                match["name"] = peak["name"]
+            else:
+                match.pop("name", None)
+            renamed += 1
+    if peaks:
+        archive["fits"].append(dict(record, peaks=peaks))
+    if peaks or renamed:
+        _write_json(path, archive)
+    return len(peaks), renamed
+
+
+def run(spectrum, output, *, region, peaks=(), baseline="Constant", auto_profile="Gaussian",
+        fit_archive=None, archive_context=None):
     spectrum = Path(spectrum).resolve()
     output = validate_distinct_output(output, [("native spectrum", spectrum)], output_label="peak fit record")
     region, guesses, baseline = fit_settings(region, peaks, baseline, auto_profile=auto_profile)
@@ -95,11 +208,10 @@ def run(spectrum, output, *, region, peaks=(), baseline="Constant", auto_profile
         peak["window"] = [low, high]
     record = dict(schema=FIT_SCHEMA, spectrum=str(spectrum), region=region, baseline=baseline,
                   auto_profile=auto_profile, guesses=guesses, peaks=fitted, fit_x=x.tolist(), background=background.tolist())
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".pbasex-fit-", dir=output.parent) as directory:
-        pending = Path(directory) / "fit.json"
-        pending.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        pending.replace(output)
+    _write_json(output, record)
+    if fit_archive:
+        added, _ = append_fit_archive(fit_archive, record, archive_context, fit_output=output)
+        print(f"Added {added} of {len(fitted)} fitted peaks to {fit_archive}")
     print(f"Saved {len(fitted)} fitted FWHM windows to {output}")
 
 
@@ -111,6 +223,8 @@ def main():
     parser.add_argument("--peaks", type=json.loads, default=[])
     parser.add_argument("--auto-profile", choices=PROFILES, default="Gaussian")
     parser.add_argument("--baseline", choices=BASELINE_PARAMETERS, default="Constant")
+    parser.add_argument("--fit-archive", help="Append the successful fit to this PBASEX results file")
+    parser.add_argument("--archive-context", type=json.loads, help="Inversion settings and image shape for the archive")
     try:
         run(**vars(parser.parse_args()))
     except (OSError, ValueError) as exc:
