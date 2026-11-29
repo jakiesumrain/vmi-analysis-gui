@@ -3,6 +3,45 @@
 using PBASEX
 using PBASEX.ImageProcessing: rotated_grid
 using Random: Xoshiro
+using Statistics: mean
+
+function write_block_diagnostics(source, output, settings, windows; replicates, confidence, seed, window_batch)
+    isdefined(PBASEX, :pbasex_shot_yields) &&
+        hasmethod(PBASEX.pbasex_shot_yields, Tuple{typeof(source)}, (:project_shots,)) ||
+        throw(ArgumentError("Update the selected PBASEX-Julia checkout to one supporting pbasex_shot_yields with project_shots."))
+    println("Projecting fitted yields for the shot autocorrelation.")
+    flush(stdout)
+    shots = PBASEX.pbasex_shot_yields(source; settings..., windows, window_batch, project_shots=true)
+    n = length(shots.shot_ids)
+    n >= 2 || throw(ArgumentError("Block-length diagnostics require at least two recorded shots."))
+    candidates = n >= 1280 ? [1, 24, 32, 48, 64, 96, 128] : [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96]
+    lengths = filter(L -> L <= n ÷ 10 || L == 1, candidates)
+    max_lag = min(128, max(1, n ÷ 4))
+    open(output, "w") do io
+        println(io, "kind,peak,order,step,value,shots")
+        for (peak, values) in enumerate(eachcol(shots.yields))
+            centered = values .- mean(values)
+            denominator = sum(abs2, centered)
+            for lag in 1:max_lag
+                covariance = sum(centered[i] * centered[i+lag] for i in 1:n-lag)
+                println(io, join(("acf", peak, 0, lag, covariance / denominator, n), ','))
+            end
+        end
+        for (i, L) in enumerate(lengths)
+            progress = 100 * (i - 1) ÷ length(lengths)
+            println("$progress% | Bootstrap $i/$(length(lengths)), block length $L, $replicates replicates")
+            flush(stdout)
+            analysis = pbasex_shots(source; settings..., windows, replicates, confidence, block_length=L,
+                                   rng=Xoshiro(seed), window_batch, project_shots=true)
+            for (peak, result) in enumerate(analysis.windows)
+                println(io, join(("se", peak, 0, L, result.yield_se, n), ','))
+                for (order, se) in zip(analysis.legendre_orders[2:end], result.beta_se)
+                    println(io, join(("se", peak, order, L, se, n), ','))
+                end
+            end
+        end
+    end
+end
 
 function csv_row(io, kind, quantity, low, high, coordinate, order, value, se;
                  ci=("", ""), valid="", invalid="")
@@ -52,6 +91,12 @@ function main(args)
         hasmethod(pbasex_shots, Tuple{typeof(source)}, (:project_shots,)) ||
             throw(ArgumentError("Shot bootstrap requires a PBASEX-Julia checkout that supports project_shots."))
         window_batch = parse(Int, args[16])
+        if kind == "block_diagnostics"
+            write_block_diagnostics(source, output, settings, windows; window_batch,
+                                    replicates=parse(Int, args[10]), confidence=parse(Float64, args[11]),
+                                    seed=parse(Int, args[13]))
+            return
+        end
         batch_count = cld(length(windows), window_batch)
         batch_label = isone(batch_count) ? "batch" : "batches"
         println("Processing $(length(windows)) energy windows in $batch_count $batch_label with per-shot projection (up to $window_batch per batch).")

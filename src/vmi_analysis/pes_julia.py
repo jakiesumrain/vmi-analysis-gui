@@ -216,7 +216,9 @@ def input_file(path, suffixes, label):
 
 
 def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
-        fit_record_digest=None, **settings):
+        fit_record_digest=None, block_diagnostics=False, **settings):
+    if block_diagnostics and (mode != "shots" or not fit_record):
+        raise ValueError("Block-length diagnostics require a shot checkpoint and a fitted peak record.")
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
         raise ValueError("Spectrum-only runs require a count image and no integration windows.")
     extra_inputs = []
@@ -276,6 +278,8 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         windows_file.write_text("".join(f"{low!r}\t{high!r}\n" for low, high in options["windows"]), encoding="ascii")
         output_kind = ("spectrum" if spectrum_only else "peaks" if fit_record else
                        "legacy" if settings.get("e_min") is None else "uniform")
+        if block_diagnostics:
+            output_kind = "block_diagnostics"
         arguments.extend((windows_file, output_kind))
         if mode == "shots":
             arguments.append(options["window_batch"])
@@ -295,6 +299,8 @@ def main():
     parser.add_argument("--spectrum-only", action="store_true", help="Run plain pBASEX on a count image")
     parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
     parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
+    parser.add_argument("--block-diagnostics", action="store_true",
+                        help="Measure shot-yield autocorrelation and bootstrap sensitivity to block length")
     parser.add_argument("--output", required=True)
     parser.add_argument("--alpha", type=float, default=argparse.SUPPRESS, help="eV per detector pixel squared")
     parser.add_argument("--resolution", type=float, default=argparse.SUPPRESS, help="Count-image bins per detector pixel")

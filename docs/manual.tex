@@ -2287,6 +2287,20 @@ intervals. A block length above one resamples groups of consecutive shots.
 \emph{Windows per batch} defaults to 8. Larger batches reuse reads and use
 more RAM. Overlapping FWHM windows include shared signal.
 
+For shot-bootstrap errors, click \emph{Ask Agent about block length}, send
+the prepared request, and approve the diagnostic in PBASEX. It plots the
+autocorrelation of signed fitted shot yields in acquisition order and the
+standard errors for yield and $\beta$ relative to independent-shot
+resampling. The default sweep uses 5,000 draws per tested length and the
+selected confidence level. The suggested range extends through the longest
+tested block. At each tested length in this range, yield standard errors
+stay within 5\% of those at the suggested length. A suggestion of one shot
+also requires the usable autocorrelations to pass a 95\% screening test
+across all measured lags. The sweep treats
+the checkpoint as one acquisition and requires room for at least ten full
+blocks at lengths above one. Click \emph{Apply} to set \emph{Block length (shots)}
+before calculating peak uncertainties.
+
 \subsection{TPX3 Dump}
 \label{sec:tpx3dump}
 

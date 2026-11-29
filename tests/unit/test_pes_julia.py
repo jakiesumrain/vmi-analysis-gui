@@ -12,6 +12,7 @@ import numpy as np
 
 from vmi_analysis import pes_julia
 from vmi_analysis import pes_julia_fit
+from vmi_analysis.pes_block_length import recommend
 from vmi_analysis.gui import shared
 from vmi_analysis.gui.jobs import Job, JobManager
 from vmi_analysis.gui.panel_operations import build_registry
@@ -284,6 +285,34 @@ class JuliaCheckoutTests(unittest.TestCase):
             self.assertFalse((selected / "Manifest.toml").exists())
 
 
+class JuliaBlockLengthTests(unittest.TestCase):
+    def test_section_411_working_length_and_sensitivity_range(self):
+        errors = dict(zip((1, 24, 32, 48, 64, 96, 128), (2178, 4596, 4955, 5516, 5759, 5908, 5660)))
+        self.assertEqual(recommend(2763, {1: {1: .183}}, {(1, 0): errors}), (64, 48, 128))
+
+    def test_flat_unstable_and_short_sweeps(self):
+        flat = {1: 9.9, 2: 10.1, 4: 10.2, 8: 9.8}
+        rising = {1: 1, 2: 2, 4: 3, 8: 4}
+        self.assertEqual(recommend(100, {1: {1: .01}}, {(1, 0): flat, (1, 2): rising}), (1, 1, 8))
+        self.assertIsNone(recommend(100, {}, {(1, 0): flat, (2, 0): rising}))
+        self.assertIsNone(recommend(20, {}, {(1, 0): flat}))
+        self.assertIsNone(recommend(100, {}, {(1, 0): {1: 0, 2: None, 4: 0}}))
+
+    def test_early_plateau_is_rejected_when_longer_blocks_raise_the_error(self):
+        lengths = (1, 24, 32, 48, 64, 96, 128)
+        acf = {1: {1: .005, 48: .28}}
+        rising = dict(zip(lengths, (1.0, 1.01, 1.02, 1.03, 1.21, 1.45, 1.65)))
+        self.assertIsNone(recommend(2763, acf, {(1, 0): rising}))
+        stabilized = dict(rising)
+        stabilized.update({64: 1.60, 96: 1.62, 128: 1.65})
+        self.assertEqual(recommend(2763, acf, {(1, 0): stabilized}), (96, 64, 128))
+
+    def test_later_lag_can_rule_out_independent_shots_on_a_flat_sweep(self):
+        flat = {1: 1.0, 24: 1.01, 32: 1.02, 48: 1.03}
+        self.assertEqual(recommend(2763, {1: {1: .005, 24: .01}}, {(1, 0): flat}), (1, 1, 48))
+        self.assertEqual(recommend(2763, {1: {1: .005, 24: .28}}, {(1, 0): flat}), (24, 1, 48))
+
+
 class JuliaAgentOperationsTests(unittest.TestCase):
     def test_reattaching_agent_fit_preserves_saved_form_edits(self):
         job = Job(panel.FIT_JOB_NAME)
@@ -298,7 +327,7 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             store.update({f"{panel.FIT_OPERATION}.{key}": value for key, value in edits.items()})
             self.assertEqual(panel._fit_panel_settings(job), edits)
 
-    def test_agent_prepares_and_links_all_three_pbasex_operations(self):
+    def test_agent_prepares_and_links_pbasex_operations(self):
         temporary = self.enterContext(TemporaryDirectory())
         root = Path(temporary).resolve()
         self.enterContext(patch.object(shared, "SERVER", None))
@@ -319,7 +348,7 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             geometry.attrs["resolution_factor"] = 1
         jobs = JobManager()
         registry = build_registry()
-        for operation in (panel.OPERATION, panel.FIT_OPERATION, panel.ERROR_OPERATION):
+        for operation in (panel.OPERATION, panel.FIT_OPERATION, panel.ERROR_OPERATION, panel.BLOCK_OPERATION):
             self.assertEqual(registry.describe(operation)["panel"], "PES (PBASEX)")
 
         source = Job("Circularize")
@@ -358,3 +387,20 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertEqual(errors.reads[0], str(source_path))
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
+        diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
+                                               {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99})
+        self.assertEqual(summary["Replicates per block length"], 5000)
+        self.assertEqual(summary["Confidence level"], .99)
+        self.assertEqual(diagnostic.extra["panel_form"]["confidence"], .99)
+        self.assertEqual(diagnostic.cmd[diagnostic.cmd.index("--confidence") + 1], "0.99")
+        self.assertEqual(diagnostic.reads, errors.reads)
+        self.assertIn("--block-diagnostics", diagnostic.cmd)
+        self.assertIsNone(jobs.get(diagnostic.id))
+        Path(diagnostic.extra[panel.BLOCK_RESULT]).write_text(
+            "kind,peak,order,step,value,shots\nacf,1,0,1,0.01,100\n"
+            "se,1,0,1,1.0,100\nse,1,0,2,0.99,100\nse,1,0,4,1.01,100\n", encoding="utf-8")
+        diagnostic.status = "done"
+        jobs._jobs[diagnostic.id] = diagnostic
+        result = registry.measure(jobs, diagnostic.id, {})
+        self.assertEqual(result["suggested_block_length"], 1)
+        self.assertEqual(result["sensitivity_range"], (1, 4))

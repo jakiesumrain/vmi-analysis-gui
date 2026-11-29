@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from vmi_analysis.paths import WORKSPACE_ROOT
+from vmi_analysis.pes_block_length import read_diagnostics, recommend
 from vmi_analysis.pes import (BASELINE_PARAMETERS, anisotropy_values, default_uniform_bin_width,
                               evaluate_fit_for_plot, integrate_spectral_bins, uniform_bin_edges)
 from vmi_analysis.pes_julia import (
@@ -27,7 +28,7 @@ from vmi_analysis.pes_julia_fit import (PROFILES, append_fit_archive, archive_pe
                                         load_fit_archive, load_spectrum)
 
 from .. import shared, theme
-from ..agent_panels import PanelOperation, require_completed_job
+from ..agent_panels import PanelOperation, PanelView, require_completed_job
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, plot_options
 from ..jobs import Job, ResourceBusyError
 from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input, path_input,
@@ -37,14 +38,18 @@ from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _cs
 JOB_NAME = "PES (Julia)"
 FIT_JOB_NAME = "PES (Julia fit)"
 ERROR_JOB_NAME = "PES (Julia uncertainty)"
-JOB_NAMES = (JOB_NAME, FIT_JOB_NAME, ERROR_JOB_NAME)
+BLOCK_JOB_NAME = "PES (PBASEX block length)"
+JOB_NAMES = (JOB_NAME, FIT_JOB_NAME, ERROR_JOB_NAME, BLOCK_JOB_NAME)
 OPERATION = "pes_julia"
 FIT_OPERATION = "pes_julia_fit"
 ERROR_OPERATION = "pes_julia_uncertainties"
+BLOCK_OPERATION = "pes_julia_block_length"
 SPECTRUM = "pes_julia_spectrum"
 FIT = "pes_julia_peak_fit"
 ARCHIVE = "fit_archive"
 RESULT = "pes_julia_csv"
+BLOCK_RESULT = "pes_julia_block_diagnostics"
+BLOCK_REPLICATES = 5000
 DEFAULT_WINDOW_BATCH = 8
 LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia environment."
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
@@ -142,7 +147,7 @@ def _fit_panel_settings(job):
 
 
 def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
-                    window_batch=DEFAULT_WINDOW_BATCH, **settings):
+                    window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False, **settings):
     _local()
     if not isinstance(mode, str) or mode not in MODES:
         raise ValueError("Choose an integer count image or shot-resolved checkpoint.")
@@ -159,7 +164,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
         image_shape = archive["context"]["image_shape"]
         peaks = archive_peaks(archive)
         arguments = ("--fit-record", record_path, "--fit-record-digest", digest)
-        links = {ARCHIVE: str(record_path)}
+        links = {ARCHIVE: str(record_path), "archive_digest": digest}
     else:
         parent = require_completed_job(jobs, fit_job.extra["spectrum_job_id"], name=JOB_NAME)
         record_path = input_file(shared.checked_path(fit_job.extra[FIT]), (".json",), "peak fit record")
@@ -188,8 +193,12 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     options = analysis_options(mode, **{key: form[key] for key in _INVERSION},
                                windows=[peak["window"] for peak in peaks],
                                window_batch=window_batch, **settings)
-    job = _julia_job(ERROR_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
-                     arguments, RESULT, cwd=cwd, reads=(record_path,))
+    if block_diagnostics:
+        job = _julia_job(BLOCK_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
+                         (*arguments, "--block-diagnostics"), BLOCK_RESULT, cwd=cwd, reads=(record_path,))
+    else:
+        job = _julia_job(ERROR_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
+                         arguments, RESULT, cwd=cwd, reads=(record_path,))
     panel_form = dict(mode=mode, fit_archive=str(record_path) if fit_archive else "")
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
@@ -229,10 +238,42 @@ def _prepare_uncertainty(jobs, params):
                  **{key: form[key] for key in _BOOTSTRAP if key in form}}
 
 
+def _prepare_block_length(jobs, params):
+    settings = {"replicates": BLOCK_REPLICATES, **params}
+    fit_id = settings.pop("fit_job_id", None)
+    fit_job = require_completed_job(jobs, fit_id, name=FIT_JOB_NAME) if fit_id is not None else None
+    job = uncertainty_job(jobs, fit_job, mode="shots", block_diagnostics=True, **settings)
+    form = job.extra["panel_form"]
+    return job, {"Checkpoint": form["shots"], "Fit": job.extra["fit_record"],
+                 "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
+                 "Replicates per block length": form["replicates"], "Random seed": form["seed"],
+                 "Confidence level": form["confidence"], "Windows per batch": form["window_batch"]}
+
+
+def _read_block_result(jobs, job):
+    path = shared.checked_path(job.extra[BLOCK_RESULT])
+    with jobs.preview_read_access([path]):
+        return read_diagnostics(path)
+
+
+def _measure_block_length(jobs, job, params):
+    if params:
+        raise ValueError("Block-length results do not take measurement parameters.")
+    shots, acf, errors = _read_block_result(jobs, job)
+    suggestion = recommend(shots, acf, errors)
+    return {"shots": shots, "lag_one_by_peak": {peak: series.get(1) for peak, series in acf.items()},
+            "tested_lengths": sorted({length for series in errors.values() for length in series}),
+            "suggested_block_length": suggestion[0] if suggestion else None,
+            "sensitivity_range": suggestion[1:] if suggestion else None,
+            "method": "The sweep must stay within 5% of the suggested length's SE for each usable yield "
+                      "through the longest tested block. A length of one also screens all usable autocorrelations."}
+
+
 def agent_operations():
-    def operation(key, name, summary, parameters, prepare, *outputs):
+    def operation(key, name, summary, parameters, prepare, *outputs, measure=None):
         return PanelOperation(key, dict(panel="PES (PBASEX)", manual="PES → PBASEX", summary=summary,
-                                        parameters=parameters), prepare, (name,), outputs=outputs)
+                                        parameters=parameters, **({"measurements": {}} if measure else {})),
+                              prepare, (name,), outputs=outputs, measure_result=measure)
 
     return (
         operation(OPERATION, JOB_NAME, "Generate a native-grid pBASEX spectrum and β from integer counts.", {
@@ -270,6 +311,16 @@ def agent_operations():
             "seed": {"type": "integer", "default": DEFAULT_SEED},
             "window_batch": {"type": "integer", "default": DEFAULT_WINDOW_BATCH},
         }, _prepare_uncertainty, RESULT),
+        operation(BLOCK_OPERATION, BLOCK_JOB_NAME,
+                  "Diagnose shot-yield autocorrelation and moving-block bootstrap sensitivity for fitted peaks.", {
+            "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit. Supply this or fit_archive."},
+            ARCHIVE: {"type": "path", "description": "Saved pBASEX fit archive. Supply this or fit_job_id."},
+            "shots": {"type": "path", "required": True, "description": "Matching shot-resolved HDF5 checkpoint."},
+            "replicates": {"type": "integer", "default": BLOCK_REPLICATES},
+            "confidence": {"type": "number", "default": DEFAULT_CONFIDENCE},
+            "seed": {"type": "integer", "default": DEFAULT_SEED},
+            "window_batch": {"type": "integer", "default": DEFAULT_WINDOW_BATCH},
+        }, _prepare_block_length, BLOCK_RESULT, measure=_measure_block_length),
     )
 
 
@@ -544,7 +595,71 @@ def _show_uncertainties(jobs, job):
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")
 
 
-def build(jobs, *, status_slot):
+def _show_block_diagnostics(jobs, job, apply):
+    if job.status != "done":
+        return
+    shots, acf, errors = _read_block_result(jobs, job)
+    names = {index: peak.get("name") or f"Peak {peak['peak']}"
+             for index, peak in enumerate(job.extra["peak_windows"], 1)}
+    suggestion = recommend(shots, acf, errors)
+    form = job.extra["panel_form"]
+    ui.label(f"{shots:,} shots in acquisition order · {form['replicates']:,} draws per tested length "
+             f"· {form['confidence']:.2%} confidence").classes("vmi-caption")
+    if suggestion:
+        length, low, high = suggestion
+        with ui.row().classes("items-center gap-3"):
+            ui.label(f"Suggested block length: {length} shots · Sensitivity range: {low}–{high} shots")
+            ui.button("Apply", on_click=lambda: apply(job, length)).props('aria-label="Apply suggested block length"')
+        ui.label(
+            "Through the longest tested block, each usable yield standard error stays within 5% of its value at "
+            f"the suggested length. A resample at this length contains {shots // length} full blocks."
+        ).classes("vmi-caption")
+    else:
+        ui.label("No block length suggested. The tested lengths did not show a stable range "
+                 "across the usable peak yields.").classes("vmi-caption")
+
+    autocorrelation = go.Figure()
+    for peak, series in acf.items():
+        autocorrelation.add_scatter(x=list(series), y=list(series.values()), name=escape(names[peak]),
+                                    mode="lines", connectgaps=False)
+    band = 1.96 / np.sqrt(shots)
+    autocorrelation.add_hrect(y0=-band, y1=band, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
+    autocorrelation.update_xaxes(title_text="Shot separation (shots)")
+    autocorrelation.update_yaxes(title_text="Autocorrelation")
+    _style(autocorrelation, "Fitted shot-yield autocorrelation")
+    autocorrelation.update_layout(showlegend=True)
+    _chart().update_figure(_plot_data(autocorrelation))
+    ui.label("The shaded band gives approximate pointwise 95% bounds under independent shots. "
+             "The checkpoint is treated as one acquisition.").classes("vmi-caption")
+    choice = ui.select(names, value=next(iter(names)), label="Peak for bootstrap sensitivity").props("outlined dense")
+    chart = _chart()
+
+    def sensitivity():
+        figure = go.Figure()
+        for (peak, order), series in errors.items():
+            if peak != choice.value:
+                continue
+            baseline = series.get(1)
+            if baseline is None or baseline <= 0:
+                continue
+            figure.add_scatter(x=list(series), y=[value / baseline if value is not None else None
+                                                  for value in series.values()],
+                               name=f"β{order}" if order else "Yield", mode="lines+markers", connectgaps=False)
+        if suggestion:
+            figure.add_vrect(x0=low, x1=high, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
+            figure.add_vline(x=length, line_dash="dot")
+        _style(figure, "Moving-block bootstrap sensitivity")
+        figure.update_layout(showlegend=True)
+        figure.update_xaxes(title_text="Block length (shots)")
+        figure.update_yaxes(title_text="Standard error / standard error at length 1")
+        chart.update_figure(_plot_data(figure))
+
+    choice.on_value_change(lambda _: sensitivity())
+    sensitivity()
+    ui.label("A curve is omitted when its independent-shot standard error is zero or unavailable.").classes("vmi-caption")
+
+
+def build(jobs, *, status_slot, ask_agent=None):
     if shared.SERVER:
         ui.label(LOCAL_MESSAGE).classes("vmi-subtitle")
         return
@@ -931,6 +1046,57 @@ def build(jobs, *, status_slot):
         parent = None if settings[ARCHIVE] else state.get("fit")
         report(uncertainty_error, lambda: uncertainty_job(jobs, parent, **settings), uncertainty_view)
 
+    def diagnostic_source():
+        settings = {key: error_fields[key].value for key in ("shots", ARCHIVE, "seed", "window_batch", "confidence")}
+        settings[ARCHIVE] = settings[ARCHIVE].strip()
+        if not settings[ARCHIVE] and state.get("fit") is not None:
+            settings["fit_job_id"] = state["fit"].id
+        return settings
+
+    def request_block_length():
+        settings = diagnostic_source()
+        try:
+            _prepare_block_length(jobs, settings)
+        except (ValueError, OSError, EOFError, ResourceBusyError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
+
+        def review(job, summary, approve, decline):
+            block_review.clear()
+            with block_review:
+                theme.form_section("Review Agent block-length diagnostic")
+                for label in ("Checkpoint", "Fit", "Replicates per block length", "Confidence level",
+                              "Random seed", "Windows per batch"):
+                    ui.label(f"{label} · {summary[label]}").classes("break-all")
+                with ui.row().classes("gap-2"):
+                    async def accept():
+                        await approve({})
+
+                    ui.button("Run diagnostic", on_click=accept)
+                    ui.button("Decline", on_click=decline).props("flat")
+
+        ask_agent(PanelView(
+            panel=BLOCK_JOB_NAME, operation=BLOCK_OPERATION, label="PES (PBASEX) block-length diagnostic",
+            instruction="Propose the diagnostic with the supplied settings. After approval, wait for the job and "
+                        "measure it with empty parameters. Report the suggested length and sensitivity range, or "
+                        "the absence of a stable range. The plots and Apply button are in Peak uncertainties.",
+            settings=settings, bind=lambda params: {**settings, "replicates": params.get("replicates", BLOCK_REPLICATES)},
+            render_review=review, review_container=block_review,
+            prompt="Run the shot-bootstrap block-length diagnostic for these fitted peaks.",
+        ))
+
+    def apply_block_length(job, length):
+        try:
+            current, _ = _prepare_block_length(jobs, diagnostic_source())
+            keys = ("fit_record", "fit_job_id", "archive_digest")
+            if current.reads != job.reads or any(current.extra.get(key) != job.extra.get(key) for key in keys):
+                raise ValueError("Select the fit and checkpoint used for this diagnostic before applying its suggestion.")
+        except (ValueError, OSError, EOFError, ResourceBusyError) as exc:
+            ui.notify(str(exc), type="warning")
+        else:
+            error_fields["block_length"].value = length
+            ui.notify(f"Block length set to {length} shots.", type="positive")
+
     spectrum_view = JobView(jobs, job_name=JOB_NAME, results_builder=show_spectrum, attach_builder=reset_spectrum)
     fit_view = JobView(jobs, job_name=FIT_JOB_NAME, results_builder=show_fit, attach_builder=reset_fit,
                        job_filter=lambda job: belongs_to(job, "spectrum_job_id", "spectrum"))
@@ -1014,6 +1180,14 @@ def build(jobs, *, status_slot):
                     ("window_batch", "Windows per batch", DEFAULT_WINDOW_BATCH),
                 ):
                     form_field(error_fields, key, num_input(label, value, step="any" if key == "confidence" else 1))
+            if ask_agent:
+                block_view = JobView(jobs, job_name=BLOCK_JOB_NAME,
+                                     results_builder=lambda job: _show_block_diagnostics(jobs, job, apply_block_length))
+                with ui.row().classes("w-full items-center gap-3"):
+                    block_view.run_button("Ask Agent about block length", on_click=request_block_length)
+                    block_view.place_status()
+                block_review = ui.column().classes("w-full gap-2")
+                block_view.place_console("Block-length diagnostic")
         uncertainty_error = error_label()
         with action_bar(uncertainty_view, "Calculate peak uncertainties", on_click=calculate_errors):
             pass
