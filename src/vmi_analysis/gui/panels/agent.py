@@ -462,6 +462,8 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         view_context = (uuid4().hex, view)
         context_note.text = view.label
         context_note.visible = True
+        if isinstance(view, PanelView) and view.prompt and not (prompt.value or "").strip():
+            prompt.value = view.prompt
         navigate("Agent")
 
     def clear_review():

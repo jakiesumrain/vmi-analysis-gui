@@ -27,10 +27,13 @@ and enter your model endpoint, model ID, API format, and key.
 ### Set up Julia pBASEX
 
 The **PES → PBASEX** tab runs on a local server with Julia 1.10 or newer on its PATH.
-Select the local **PBASEX-Julia checkout** folder in the tab. The first run prepares its Julia environment in the GUI cache and can download missing dependencies.
+Clone [PBASEX-Julia](https://github.com/jakiesumrain/PBASEX-Julia) and select its local folder in the **PBASEX-Julia checkout** field. The first run prepares its Julia environment in the GUI cache and can download missing dependencies.
 Select an existing pBASEX basis file and a Circularize export.
 Generate a spectrum from the integer count image. Open **Uniform-grid spectra** to resample the displayed spectrum and β.
 Fit peaks on the native spectrum. Use their saved FWHM windows for Poisson errors from the same count image or bootstrap errors from its matching shot checkpoint.
+For shot-bootstrap errors, **Ask Agent about block length** uses the
+[PBASEX-Julia §4.11 diagnostic](https://github.com/jakiesumrain/PBASEX-Julia/blob/main/docs/model-experiment.md#411-choosing-a-block-length-for-the-november-13-acquisition)
+to show shot-yield autocorrelation, bootstrap sensitivity, and a suggested block length.
 
 ## Choose a deployment
 

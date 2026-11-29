@@ -445,7 +445,7 @@ def index() -> None:
                                     with ui.tab_panel("pyabel").classes("q-pa-none"):
                                         module.build(MANAGER, ask_agent=handoff_to_agent, status_slot=pyabel_status)
                                     with ui.tab_panel("julia").classes("q-pa-none"):
-                                        pes_julia.build(MANAGER, status_slot=julia_status)
+                                        pes_julia.build(MANAGER, status_slot=julia_status, ask_agent=handoff_to_agent)
                                 pyabel_status.bind_visibility_from(pes_workflows, "value", lambda value: value == "pyabel")
                                 julia_status.bind_visibility_from(pes_workflows, "value", lambda value: value == "julia")
                             elif name == ion_pipeline.FALLBACK_JOB_NAME:
