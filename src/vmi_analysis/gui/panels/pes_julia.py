@@ -45,6 +45,7 @@ LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia en
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
 _INVERSION = ("alpha", "resolution", "rotation", "regularization", "center_x", "center_y")
 _BOOTSTRAP = ("replicates", "confidence", "block_length", "seed", "window_batch")
+DEFAULT_FIT_BASELINE = "Linear"
 
 
 def init_plots():
@@ -168,7 +169,7 @@ def _prepare_spectrum(jobs, params):
 
 def _prepare_fit(jobs, params):
     parent = require_completed_job(jobs, params.get("spectrum_job_id"), name=JOB_NAME)
-    job = peak_fit_job(parent, params.get("region"), params.get("peaks", []), params.get("baseline", "Constant"),
+    job = peak_fit_job(parent, params.get("region"), params.get("peaks", []), params.get("baseline", DEFAULT_FIT_BASELINE),
                        auto_profile=params.get("auto_profile", "Gaussian"))
     return job, {"Spectrum": parent.extra[SPECTRUM], **job.extra["panel_form"]}
 
@@ -185,7 +186,7 @@ def _prepare_uncertainty(jobs, params):
 
 def agent_operations():
     def operation(key, name, summary, parameters, prepare, output):
-        return PanelOperation(key, dict(panel=name, manual="PES → PBASEX", summary=summary,
+        return PanelOperation(key, dict(panel="PES (PBASEX)", manual="PES → PBASEX", summary=summary,
                                         parameters=parameters), prepare, (name,), outputs=(output,))
 
     return (
@@ -203,14 +204,16 @@ def agent_operations():
         }, _prepare_spectrum, SPECTRUM),
         operation(FIT_OPERATION, FIT_JOB_NAME, "Fit selected peaks to a completed native pBASEX spectrum.", {
             "spectrum_job_id": {"type": "job ID", "required": True},
-            "region": {"type": "pair of numbers", "description": "Fit limits in the spectrum's units."},
+            "region": {"type": "pair of numbers", "required": True,
+                       "description": "Fit limits in eV with alpha, or in detector pixel² without alpha."},
             "peaks": {"type": "list of objects", "description": "Omit for automatic estimates. Each manual peak uses profile, center, gaussian_fwhm, and optional lorentzian_fwhm."},
             "auto_profile": {"type": "string", "choices": list(PROFILES), "default": "Gaussian"},
-            "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS)},
+            "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS), "default": DEFAULT_FIT_BASELINE},
         }, _prepare_fit, FIT),
         operation(ERROR_OPERATION, ERROR_JOB_NAME, "Calculate yield and β uncertainties in saved fitted FWHM windows.", {
             "fit_job_id": {"type": "job ID", "required": True},
-            "mode": {"type": "string", "choices": list(MODES), "default": "counts"},
+            "mode": {"type": "string", "choices": list(MODES), "default": "counts",
+                     "description": "Use counts for Poisson errors or shots for shot bootstrap."},
             "shots": {"type": "path", "description": "Matching HDF5 checkpoint, required in shot mode."},
             "replicates": {"type": "integer", "default": DEFAULT_REPLICATES},
             "confidence": {"type": "number", "default": DEFAULT_CONFIDENCE},
@@ -423,7 +426,7 @@ def _uncertainty_figure(series, title, x_title, y_title, *, orders=None):
         fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8},
                         error_y={"type": "data", "array": errors}, hovertemplate=hover)
     _style(fig, title)
-    fig.update_layout(height=680, margin={"l": 80, "r": 30, "t": 60, "b": 60})
+    fig.update_layout(height=544, margin={"l": 80, "r": 30, "t": 60, "b": 60})
     fig.update_xaxes(title_text=x_title, automargin=True)
     fig.update_yaxes(title_text=y_title, automargin=True)
     if orders is not None:
@@ -828,7 +831,7 @@ def build(jobs, *, status_slot):
         with field_grid():
             fit_low = persist(num_input("Fit X min", None, step="any"), f"{FIT_OPERATION}.fit_xmin")
             fit_high = persist(num_input("Fit X max", None, step="any"), f"{FIT_OPERATION}.fit_xmax")
-            baseline = persist(ui.select(list(BASELINE_PARAMETERS), value="Linear", label="Baseline")
+            baseline = persist(ui.select(list(BASELINE_PARAMETERS), value=DEFAULT_FIT_BASELINE, label="Baseline")
                                .props("outlined dense"), f"{FIT_OPERATION}.baseline")
             fit_targets = ui.select([], multiple=True, label="Spectra to fit").props("outlined dense use-chips")
         for field in (fit_low, fit_high):

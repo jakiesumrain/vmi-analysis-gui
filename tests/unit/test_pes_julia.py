@@ -11,6 +11,10 @@ import numpy as np
 
 from vmi_analysis import pes_julia
 from vmi_analysis import pes_julia_fit
+from vmi_analysis.gui import shared
+from vmi_analysis.gui.jobs import Job, JobManager
+from vmi_analysis.gui.panel_operations import build_registry
+from vmi_analysis.gui.panels import pes_julia as panel
 
 
 class JuliaPESBridgeTests(unittest.TestCase):
@@ -176,3 +180,66 @@ class JuliaCheckoutTests(unittest.TestCase):
             self.assertEqual(pes_julia._linked_repo(environment), selected)
             self.assertEqual(pes_julia._linked_repo(refreshed), selected)
             self.assertFalse((selected / "Manifest.toml").exists())
+
+
+class JuliaAgentOperationsTests(unittest.TestCase):
+    def test_agent_prepares_and_links_all_three_pbasex_operations(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        root = Path(temporary).resolve()
+        self.enterContext(patch.object(shared, "SERVER", None))
+        self.enterContext(patch.object(shared, "workspace_root", return_value=root))
+        self.enterContext(patch.object(shared, "generated_dir", return_value=root))
+        self.enterContext(patch.object(panel, "julia_executable", return_value="julia"))
+        repo = root / "PBASEX-Julia"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "PBASEX.jl").touch()
+        (repo / "Project.toml").write_text(f'name = "PBASEX"\nuuid = "{pes_julia.PBASEX_UUID}"\n', encoding="utf-8")
+        basis, counts, shots = root / "basis.h5", root / "counts.npy", root / "shots.h5"
+        basis.touch()
+        np.save(counts, np.zeros((2, 3), dtype=np.uint32))
+        with h5py.File(shots, "w") as checkpoint:
+            geometry = checkpoint.create_group("geometry")
+            geometry["x_edges"] = np.arange(4)
+            geometry["y_edges"] = np.arange(3)
+            geometry.attrs["resolution_factor"] = 1
+        jobs = JobManager()
+        registry = build_registry()
+        for operation in (panel.OPERATION, panel.FIT_OPERATION, panel.ERROR_OPERATION):
+            self.assertEqual(registry.describe(operation)["panel"], "PES (PBASEX)")
+
+        source = Job("Circularize")
+        source.status = "done"
+        source.extra["counts_output"] = str(counts)
+        jobs._jobs[source.id] = source
+        spectrum, _ = registry.prepare(jobs, panel.OPERATION, dict(
+            source_job_id=source.id, basis=str(basis), pbasex_repo=str(repo)))
+        self.assertIsNone(jobs.get(spectrum.id))
+        self.assertTrue(spectrum.extra["agent_panel"])
+        request = dict(spectrum_job_id=spectrum.id, region=[4, 16])
+        with self.assertRaisesRegex(ValueError, "supported job ID"):
+            registry.prepare(jobs, panel.FIT_OPERATION, request)
+        energy = np.linspace(0, 20, 81)
+        intensity = 3 + 10 * np.exp(-((energy - 10) / 2)**2)
+        Path(spectrum.extra[panel.SPECTRUM]).write_text("kind,order,coordinate,value\n" + "".join(
+            f"native,0,{x},{y}\n" for x, y in zip(energy, intensity)), encoding="utf-8")
+        spectrum.status = "done"
+        jobs._jobs[spectrum.id] = spectrum
+        fit, review = registry.prepare(jobs, panel.FIT_OPERATION, request)
+        self.assertEqual(review["baseline"], "Linear")
+        self.assertEqual(review["peaks"], [])
+        self.assertIn("--auto-profile", fit.cmd)
+        pes_julia_fit.run(spectrum.extra[panel.SPECTRUM], fit.extra[panel.FIT],
+                          region=request["region"], baseline=review["baseline"])
+        fit.status = "done"
+        jobs._jobs[fit.id] = fit
+        for mode, source_path in (("counts", counts), ("shots", shots)):
+            params = {"fit_job_id": fit.id, "mode": mode}
+            if mode == "shots":
+                params["shots"] = str(shots)
+            errors, review = registry.prepare(jobs, panel.ERROR_OPERATION, params)
+            self.assertIsNone(jobs.get(errors.id))
+            self.assertTrue(errors.extra["agent_panel"])
+            self.assertEqual(errors.extra["spectrum_job_id"], spectrum.id)
+            self.assertEqual(errors.reads[0], str(source_path))
+            self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
+            self.assertIn("--fit-record", errors.cmd)
