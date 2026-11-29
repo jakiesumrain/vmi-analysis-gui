@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from math import isfinite
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from typing import Callable
 
@@ -19,6 +20,10 @@ from .settings import storage_key
 
 SCHEMA = "vmi-workflow/1"
 PES_UNIFORM_PREFIXES = {"eV": "pes.uniform_ev_", "pixel²": "pes.uniform_pixel2_"}
+# The Julia basis determines the available Legendre orders after the spectrum runs.
+PBASEX_AXIS_KEY = re.compile(
+    r"pes_julia\.(?:[xy]|beta_[1-9][0-9]*_y|uniform_(?:ev|pixel2)_(?:x|intensity_y|beta_[1-9][0-9]*_y))_(?:min|max)"
+)
 Value = str | bool | int | float | None
 
 
@@ -112,13 +117,15 @@ def _read(path):
     return doc["settings"]
 
 
-def save_workflow(path, fields):
+def save_workflow(path, fields, *, store=None):
     path = Path(path).expanduser().resolve()
     if path.suffix.lower() != ".json":
         raise ValueError("Choose a workflow file ending in .json.")
     if path.exists():
         _read(path)  # Only replace an existing workflow file.
     settings = {key: field.read() for key, field in fields.items()}
+    if store is not None:
+        settings.update((key, value) for key, value in store.items() if PBASEX_AXIS_KEY.fullmatch(key))
     data = json.dumps({"schema": SCHEMA, "settings": settings},
                       indent=2, sort_keys=True, allow_nan=False)
     temporary = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -144,10 +151,11 @@ def load_workflow(path, fields):
         if legacy_key in saved:
             for image in ("raw", "processed"):
                 saved.setdefault(f"calibration.{image}_color_{bound}_pct", saved[legacy_key])
-    settings = {key: value for key, value in saved.items() if key in fields}
+    settings = {key: value for key, value in saved.items() if key in fields or PBASEX_AXIS_KEY.fullmatch(key)}
     if not settings:
         raise ValueError("This workflow has no recognized panel settings.")
     for key, value in settings.items():
-        if not fields[key].accepts(value):
+        accepts = _accepts_limit if PBASEX_AXIS_KEY.fullmatch(key) else fields[key].accepts
+        if not accepts(value):
             raise ValueError(f"Invalid workflow value for {key}.")
     return settings

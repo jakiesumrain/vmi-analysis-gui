@@ -101,6 +101,10 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     publisher = next(element for element in client.elements.values()
                                      if isinstance(element, ui.input) and element.label == "Acquisition publisher")
                     publisher.value = "tcp://user:test-secret@acquisition-host:5556"
+                    plot_limits = {"pes_julia.x_min": 12, "pes_julia.beta_11_y_max": 2,
+                                   "pes_julia.uniform_ev_x_max": 13.5, "pes_julia.uniform_ev_beta_11_y_max": 1,
+                                   "pes_julia.uniform_pixel2_intensity_y_min": 0}
+                    store.update(plot_limits)
                     await callbacks["Save workflow"]()
                     saved = json.loads(path.read_text(encoding="utf-8"))
                     values = saved["settings"]
@@ -126,6 +130,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["pes_julia.shots"], "corrected.h5")
                     self.assertEqual(values["pes_julia.window_batch"], 16)
                     self.assertEqual(values["pes_julia.pbasex_repo"], "checkout")
+                    self.assertEqual({key: values[key] for key in plot_limits}, plot_limits)
                     self.assertIsNone(values["pes_julia.uniform_pixel2_bin_width"])
                     self.assertEqual(values["ion_live.endpoint"], "tcp://acquisition-host:5556")
                     self.assertNotIn(gui.KEEP_ALIVE_KEY, values)
@@ -151,6 +156,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     values["calibration.processed_color_min_pct"] = 25
                     del values["pes_julia.uniform_pixel2_bin_width"]
                     values["pes_julia.windows"] = "1, 2\n2, 3"
+                    for key in plot_limits:
+                        del store[key]
                     path.write_text(json.dumps(saved), encoding="utf-8")
                     await callbacks["Load workflow"]()
                     reload.assert_called_once_with()
@@ -167,6 +174,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(store["pes_julia.window_batch"], 16)
                     self.assertEqual(store["pes_julia.pbasex_repo"], "checkout")
                     self.assertEqual(store["pes_julia.uniform_pixel2_bin_width"], 1)
+                    self.assertEqual({key: store[key] for key in plot_limits}, plot_limits)
                     self.assertFalse(store[gui.KEEP_ALIVE_KEY])
                     self.assertEqual(manager.jobs(), [])
                 reloaded = Client(page)

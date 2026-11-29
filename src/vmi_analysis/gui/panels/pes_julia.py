@@ -117,6 +117,14 @@ def peak_fit_job(parent, region, peaks=(), baseline="Constant", *, auto_profile=
     return job
 
 
+def _fit_panel_settings(job):
+    form = job.extra["panel_form"]
+    low, high = form["region"]
+    guesses = form["peaks"] or [{"profile": form.get("auto_profile", "Gaussian")}]
+    settings = dict(fit_xmin=low, fit_xmax=high, baseline=form["baseline"], peak_guesses=json.dumps(guesses))
+    return adopt_agent_form(job, FIT_OPERATION, settings=settings) if job.extra.get("agent_panel") else settings
+
+
 def uncertainty_job(jobs, fit_job, mode="counts", shots="", *, window_batch=DEFAULT_WINDOW_BATCH, **settings):
     _local()
     if not isinstance(mode, str) or mode not in MODES:
@@ -214,7 +222,9 @@ def agent_operations():
             "fit_job_id": {"type": "job ID", "required": True},
             "mode": {"type": "string", "choices": list(MODES), "default": "counts",
                      "description": "Use counts for Poisson errors or shots for shot bootstrap."},
-            "shots": {"type": "path", "description": "Matching HDF5 checkpoint, required in shot mode."},
+            "shots": {"type": "path", "description": "Required in shot mode. Remind the user to choose the HDF5 "
+                      "checkpoint exported with the count image used for the fit. The user is responsible for "
+                      "confirming the pair."},
             "replicates": {"type": "integer", "default": DEFAULT_REPLICATES},
             "confidence": {"type": "number", "default": DEFAULT_CONFIDENCE},
             "block_length": {"type": "integer", "default": 1},
@@ -597,15 +607,14 @@ def build(jobs, *, status_slot):
         uncertainty_card.set_visibility(False)
         uncertainty_view.attach(None)
         refresh_spectrum()
-        form = (adopt_agent_form(job, FIT_OPERATION) if job.extra.get("agent_panel")
-                else job.extra["panel_form"])
-        if form:
-            fit_low.value, fit_high.value = form["region"]
-            baseline.value = form["baseline"]
-            clear_guesses()
-            for guess in form["peaks"] or [{"profile": form.get("auto_profile", "Gaussian")}]:
-                add_peak(guess)
-            save_peaks()
+        settings = _fit_panel_settings(job)
+        guesses = json.loads(settings["peak_guesses"])
+        fit_low.value, fit_high.value = settings["fit_xmin"], settings["fit_xmax"]
+        baseline.value = settings["baseline"]
+        clear_guesses()
+        for guess in guesses:
+            add_peak(guess)
+        save_peaks()
 
     def show_fit(job):
         if job.status != "done" or not belongs_to(job, "spectrum_job_id", "spectrum"):

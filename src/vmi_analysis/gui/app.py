@@ -174,7 +174,7 @@ def index() -> None:
             return
         try:
             with MANAGER.write_access([path]):
-                workflow.save_workflow(path, workflow_fields)
+                workflow.save_workflow(path, workflow_fields, store=store)
         except (OSError, ValueError, ResourceBusyError) as exc:
             ui.notify(f"Could not save workflow. {exc}", type="negative")
             return

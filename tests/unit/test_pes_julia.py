@@ -1,5 +1,6 @@
 """Check the subprocess contract for the two Julia PES estimators."""
 
+import json
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
@@ -183,6 +184,19 @@ class JuliaCheckoutTests(unittest.TestCase):
 
 
 class JuliaAgentOperationsTests(unittest.TestCase):
+    def test_reattaching_agent_fit_preserves_saved_form_edits(self):
+        job = Job(panel.FIT_JOB_NAME)
+        job.extra.update(agent_panel=True, panel_form=dict(
+            region=[4, 16], peaks=[], baseline="Linear", auto_profile="Voigt"))
+        store = {}
+        with patch.object(shared, "settings_store", return_value=store):
+            initial = panel._fit_panel_settings(job)
+            self.assertEqual(json.loads(initial["peak_guesses"]), [{"profile": "Voigt"}])
+            edits = dict(fit_xmin=None, fit_xmax=15, baseline="Constant",
+                         peak_guesses=json.dumps([{"profile": "Gaussian", "center": 10, "gaussian_fwhm": 2}]))
+            store.update({f"{panel.FIT_OPERATION}.{key}": value for key, value in edits.items()})
+            self.assertEqual(panel._fit_panel_settings(job), edits)
+
     def test_agent_prepares_and_links_all_three_pbasex_operations(self):
         temporary = self.enterContext(TemporaryDirectory())
         root = Path(temporary).resolve()

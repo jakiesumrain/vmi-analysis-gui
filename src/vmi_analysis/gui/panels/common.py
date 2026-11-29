@@ -278,9 +278,11 @@ def persist(widget, key: str):
     return widget
 
 
-def adopt_agent_form(job, panel):
+def adopt_agent_form(job, panel, *, settings=None):
     """Adopt an Agent job's inputs once per workspace, then respect saved edits."""
-    form = job.extra.get("panel_form") if job.extra.get("agent_panel") else None
+    if not job.extra.get("agent_panel"):
+        return {}
+    form = job.extra.get("panel_form") if settings is None else settings
     if not isinstance(form, dict) or not form:
         return {}
     store = shared.settings_store()
