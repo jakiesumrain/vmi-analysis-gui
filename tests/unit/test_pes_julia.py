@@ -142,7 +142,7 @@ class JuliaPESBridgeTests(unittest.TestCase):
         spectrum.write_text("kind,order,coordinate,value\n" + "".join(
             f"native,0,{x},{y}\n" for x, y in zip(energy, intensity)), encoding="utf-8")
         form = dict(counts=str(counts), basis=str(self.basis.resolve()), pbasex_repo=str(repo),
-                    alpha=None, resolution=1, rotation=0, regularization=0, center_x=2, center_y=2)
+                    alpha=.25, resolution=2, rotation=90, regularization=.5, center_x=2, center_y=2)
         context = dict(inversion=form, image_shape=[2, 3])
         parent = Job(panel.JOB_NAME)
         parent.extra.update({panel.SPECTRUM: str(spectrum)}, panel_form=form, image_shape=[2, 3])
@@ -170,7 +170,7 @@ class JuliaPESBridgeTests(unittest.TestCase):
         self.assertEqual(len(stored["fits"]), 2)
         with self.assertRaisesRegex(ValueError, "different fit results file"):
             pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 17], fit_archive=archive,
-                              archive_context=dict(context, inversion=dict(form, rotation=90)))
+                              archive_context=dict(context, inversion=dict(form, rotation=180)))
         with self.assertRaises(ValueError):
             pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 4],
                               fit_archive=archive, archive_context=context)
@@ -187,7 +187,7 @@ class JuliaPESBridgeTests(unittest.TestCase):
             geometry = checkpoint.create_group("geometry")
             geometry["x_edges"] = np.arange(4)
             geometry["y_edges"] = np.arange(3)
-            geometry.attrs["resolution_factor"] = 1
+            geometry.attrs["resolution_factor"] = 2
         jobs = JobManager()
         registry = build_registry()
         with (patch.object(panel, "julia_executable", return_value="julia"),
@@ -204,14 +204,29 @@ class JuliaPESBridgeTests(unittest.TestCase):
         self.assertEqual(jobs.jobs(), [])
 
         def julia(command, *, check, env):
+            self.assertEqual(command[8:13], ["0.25", "0.5", "90", "2", "2"])
+            if command[4] == "counts":
+                self.assertEqual(command[13], "2.0")
             self.assertEqual(Path(command[17]).read_text().splitlines(),
                              [f"{low!r}\t{high!r}" for low, high in review["FWHM windows"]])
             self.assertEqual(command[18], "peaks")
             Path(command[7]).write_text("success")
 
         with patch.object(pes_julia.subprocess, "run", side_effect=julia):
-            pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            argv = ["pes_julia", "counts", str(counts), str(self.basis), "--output", str(self.output),
+                    "--fit-record", str(archive)]
+            with patch("sys.argv", argv):
+                pes_julia.main()
+            pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, alpha=.25)
             pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            with self.assertRaisesRegex(ValueError, "--alpha conflicts"):
+                pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, alpha=1)
+            with self.assertRaisesRegex(ValueError, "--resolution conflicts"):
+                pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, resolution=1)
+            with h5py.File(shots, "r+") as checkpoint:
+                checkpoint["geometry"].attrs["resolution_factor"] = 1
+            with self.assertRaisesRegex(ValueError, "checkpoint resolution"):
+                pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive)
             archive.write_bytes(before + b"\n")
             with self.assertRaisesRegex(ValueError, "changed after preparation"):
                 pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, fit_record_digest=digest)

@@ -20,6 +20,7 @@ MODES = {"counts": "Integer count image", "shots": "Shot-resolved checkpoint"}
 HDF5_SUFFIXES = (".h5", ".hdf5")
 INPUT_SUFFIXES = {"counts": (".npy",), "shots": HDF5_SUFFIXES}
 ROTATIONS = (0, 90, 180, 270)
+INVERSION_SETTINGS = ("alpha", "resolution", "rotation", "regularization", "center_x", "center_y")
 DEFAULT_REPLICATES = 1000
 DEFAULT_CONFIDENCE = 0.95
 DEFAULT_SEED = 42
@@ -219,16 +220,33 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
         raise ValueError("Spectrum-only runs require a count image and no integration windows.")
     extra_inputs = []
+    archived_inversion = None
     if fit_record:
-        from .pes_julia_fit import load_uncertainty_peaks
+        from .pes_julia_fit import load_uncertainty_fit
 
         if settings.get("windows") or any(settings.get(key) is not None for key in ("e_min", "e_max", "delta_e")):
             raise ValueError("Choose a fitted peak record or explicit windows.")
         fit_record = input_file(fit_record, (".json",), "fitted peak record")
-        settings["windows"] = [peak["window"] for peak in load_uncertainty_peaks(fit_record, fit_record_digest)]
+        peaks, archived_inversion = load_uncertainty_fit(fit_record, fit_record_digest)
+        settings["windows"] = [peak["window"] for peak in peaks]
+        if archived_inversion is not None:
+            if any(key not in archived_inversion for key in INVERSION_SETTINGS):
+                raise ValueError("The fit results file is missing inversion settings.")
+            for key in INVERSION_SETTINGS:
+                saved = archived_inversion[key]
+                if key in settings and settings[key] != saved:
+                    option = "--" + key.replace("_", "-")
+                    raise ValueError(f"{option} conflicts with the saved fit calibration or inversion settings.")
+                settings[key] = saved
         extra_inputs.append(("fitted peak record", fit_record))
     options = analysis_options(mode, **settings)
     source = input_file(source, INPUT_SUFFIXES[mode], MODES[mode].lower())
+    if mode == "shots" and archived_inversion is not None:
+        resolution = _number(settings["resolution"], "Bins per detector pixel", strict=True)
+        with h5py.File(source, "r") as checkpoint:
+            geometry = checkpoint.get("geometry")
+            if geometry is None or not isclose(geometry.attrs.get("resolution_factor", 0), resolution):
+                raise ValueError("The checkpoint resolution does not match the saved fit settings.")
     basis = input_file(basis, HDF5_SUFFIXES, "pBASEX basis")
     output = validate_distinct_output(output, [("source", source), ("basis", basis), *extra_inputs],
                                       output_label="results CSV")
@@ -275,15 +293,15 @@ def main():
     parser.add_argument("basis")
     parser.add_argument("--pbasex-repo", help="Path to the local PBASEX-Julia checkout")
     parser.add_argument("--spectrum-only", action="store_true", help="Run plain pBASEX on a count image")
-    parser.add_argument("--fit-record", help="Use saved fitted FWHM bounds as integration windows")
+    parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
     parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--alpha", type=float, help="eV per detector pixel squared")
-    parser.add_argument("--resolution", type=float, default=1, help="Count-image bins per detector pixel")
-    parser.add_argument("--rotation", type=int, choices=ROTATIONS, default=0)
-    parser.add_argument("--regularization", type=float, default=0)
-    parser.add_argument("--center-x", type=int, help="One-based column before rotation")
-    parser.add_argument("--center-y", type=int, help="One-based row before rotation")
+    parser.add_argument("--alpha", type=float, default=argparse.SUPPRESS, help="eV per detector pixel squared")
+    parser.add_argument("--resolution", type=float, default=argparse.SUPPRESS, help="Count-image bins per detector pixel")
+    parser.add_argument("--rotation", type=int, choices=ROTATIONS, default=argparse.SUPPRESS)
+    parser.add_argument("--regularization", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--center-x", type=int, default=argparse.SUPPRESS, help="One-based column before rotation")
+    parser.add_argument("--center-y", type=int, default=argparse.SUPPRESS, help="One-based row before rotation")
     parser.add_argument("--window", dest="windows", type=float, nargs=2, action="append", default=[])
     parser.add_argument("--e-min", type=float, help="First uniform-grid edge")
     parser.add_argument("--e-max", type=float, help="Last uniform-grid edge")

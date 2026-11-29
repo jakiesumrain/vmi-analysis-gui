@@ -135,14 +135,15 @@ def _new_peaks(peaks):
         yield peak
 
 
-def load_uncertainty_peaks(path, archive_digest=None):
+def load_uncertainty_fit(path, archive_digest=None):
     data = Path(path).read_bytes()
     if archive_digest is not None and sha256(data).hexdigest() != archive_digest:
         raise ValueError("The saved fit results changed after preparation. Calculate uncertainties again.")
     record = json.loads(data)
     if isinstance(record, dict) and record.get("schema") == ARCHIVE_SCHEMA:
-        return archive_peaks(_validate_archive(record))
-    return _validate_fit(record)["peaks"]
+        archive = _validate_archive(record)
+        return archive_peaks(archive), archive["context"]["inversion"]
+    return _validate_fit(record)["peaks"], None
 
 
 def _write_json(path, record):

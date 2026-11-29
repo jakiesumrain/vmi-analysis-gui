@@ -20,6 +20,7 @@ from vmi_analysis.pes import (BASELINE_PARAMETERS, anisotropy_values, default_un
                               evaluate_fit_for_plot, integrate_spectral_bins, uniform_bin_edges)
 from vmi_analysis.pes_julia import (
     DEFAULT_CONFIDENCE, DEFAULT_REPLICATES, DEFAULT_SEED, HDF5_SUFFIXES, MODES, ROTATIONS,
+    INVERSION_SETTINGS as _INVERSION,
     analysis_options, input_file, julia_executable, legacy_energy_grid, pbasex_repo_path,
 )
 from vmi_analysis.pes_julia_fit import (PROFILES, append_fit_archive, archive_peaks, fit_settings, load_fit,
@@ -47,7 +48,6 @@ RESULT = "pes_julia_csv"
 DEFAULT_WINDOW_BATCH = 8
 LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia environment."
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
-_INVERSION = ("alpha", "resolution", "rotation", "regularization", "center_x", "center_y")
 _BOOTSTRAP = ("replicates", "confidence", "block_length", "seed", "window_batch")
 DEFAULT_FIT_BASELINE = "Linear"
 
