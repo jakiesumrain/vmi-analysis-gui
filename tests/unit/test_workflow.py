@@ -78,6 +78,9 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "pes_julia.windows": "1, 2\n2, 3",
             "pes_julia.window_batch": 16,
             "pes_julia.pbasex_repo": "checkout",
+            "pes_julia_fit.fit_xmin": 10,
+            "pes_julia_fit.fit_xmax": 20,
+            "pes_julia_fit.baseline": "Constant",
             gui.KEEP_ALIVE_KEY: True,
         }
         callbacks = {}
@@ -104,7 +107,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(saved["schema"], workflow.SCHEMA)
                     self.assertEqual({key.split(".", 1)[0] for key in values},
                                      {"gmd_map", "movie", "dark", "accumulate", "centroid", "binning",
-                                      "calibration", "circularize", "pes", "pes_julia", "ion_luna",
+                                      "calibration", "circularize", "pes", "pes_julia", "pes_julia_fit", "ion_luna",
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_live", "ion_unpack", "ion_tof_fallback",
                                       "ion_pipeline_fallback"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
@@ -117,7 +120,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["centroid.tuning_colormap"], "Gray")
                     self.assertEqual(values["centroid.spectrum_plot.x_max"], 90)
                     for key in store:
-                        if key.startswith(("ion_live.", "pes.")):
+                        if key.startswith(("ion_live.", "pes.", "pes_julia_fit.")):
                             self.assertEqual(values[key], store[key])
                     self.assertEqual(values["pes_julia.mode"], "shots")
                     self.assertEqual(values["pes_julia.shots"], "corrected.h5")
