@@ -298,6 +298,20 @@ class JuliaBlockLengthTests(unittest.TestCase):
         self.assertIsNone(recommend(20, {}, {(1, 0): flat}))
         self.assertIsNone(recommend(100, {}, {(1, 0): {1: 0, 2: None, 4: 0}}))
 
+    def test_early_plateau_is_rejected_when_longer_blocks_raise_the_error(self):
+        lengths = (1, 24, 32, 48, 64, 96, 128)
+        acf = {1: {1: .005, 48: .28}}
+        rising = dict(zip(lengths, (1.0, 1.01, 1.02, 1.03, 1.21, 1.45, 1.65)))
+        self.assertIsNone(recommend(2763, acf, {(1, 0): rising}))
+        stabilized = dict(rising)
+        stabilized.update({64: 1.60, 96: 1.62, 128: 1.65})
+        self.assertEqual(recommend(2763, acf, {(1, 0): stabilized}), (96, 64, 128))
+
+    def test_later_lag_can_rule_out_independent_shots_on_a_flat_sweep(self):
+        flat = {1: 1.0, 24: 1.01, 32: 1.02, 48: 1.03}
+        self.assertEqual(recommend(2763, {1: {1: .005, 24: .01}}, {(1, 0): flat}), (1, 1, 48))
+        self.assertEqual(recommend(2763, {1: {1: .005, 24: .28}}, {(1, 0): flat}), (24, 1, 48))
+
 
 class JuliaAgentOperationsTests(unittest.TestCase):
     def test_reattaching_agent_fit_preserves_saved_form_edits(self):
@@ -374,8 +388,11 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
         diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
-                                               {"fit_job_id": fit.id, "shots": str(shots)})
+                                               {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99})
         self.assertEqual(summary["Replicates per block length"], 5000)
+        self.assertEqual(summary["Confidence level"], .99)
+        self.assertEqual(diagnostic.extra["panel_form"]["confidence"], .99)
+        self.assertEqual(diagnostic.cmd[diagnostic.cmd.index("--confidence") + 1], "0.99")
         self.assertEqual(diagnostic.reads, errors.reads)
         self.assertIn("--block-diagnostics", diagnostic.cmd)
         self.assertIsNone(jobs.get(diagnostic.id))

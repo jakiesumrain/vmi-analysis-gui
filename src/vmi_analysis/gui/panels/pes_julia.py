@@ -247,7 +247,7 @@ def _prepare_block_length(jobs, params):
     return job, {"Checkpoint": form["shots"], "Fit": job.extra["fit_record"],
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  "Replicates per block length": form["replicates"], "Random seed": form["seed"],
-                 "Windows per batch": form["window_batch"]}
+                 "Confidence level": form["confidence"], "Windows per batch": form["window_batch"]}
 
 
 def _read_block_result(jobs, job):
@@ -265,7 +265,8 @@ def _measure_block_length(jobs, job, params):
             "tested_lengths": sorted({length for series in errors.values() for length in series}),
             "suggested_block_length": suggestion[0] if suggestion else None,
             "sensitivity_range": suggestion[1:] if suggestion else None,
-            "method": "Contiguous tested lengths within 5% of the suggested length's SE for each usable yield."}
+            "method": "The sweep must stay within 5% of the suggested length's SE for each usable yield "
+                      "through the longest tested block. A length of one also screens all usable autocorrelations."}
 
 
 def agent_operations():
@@ -316,6 +317,7 @@ def agent_operations():
             ARCHIVE: {"type": "path", "description": "Saved pBASEX fit archive. Supply this or fit_job_id."},
             "shots": {"type": "path", "required": True, "description": "Matching shot-resolved HDF5 checkpoint."},
             "replicates": {"type": "integer", "default": BLOCK_REPLICATES},
+            "confidence": {"type": "number", "default": DEFAULT_CONFIDENCE},
             "seed": {"type": "integer", "default": DEFAULT_SEED},
             "window_batch": {"type": "integer", "default": DEFAULT_WINDOW_BATCH},
         }, _prepare_block_length, BLOCK_RESULT, measure=_measure_block_length),
@@ -600,15 +602,16 @@ def _show_block_diagnostics(jobs, job, apply):
     names = {index: peak.get("name") or f"Peak {peak['peak']}"
              for index, peak in enumerate(job.extra["peak_windows"], 1)}
     suggestion = recommend(shots, acf, errors)
-    replicates = job.extra["panel_form"]["replicates"]
-    ui.label(f"{shots:,} shots in acquisition order · {replicates:,} draws per tested length").classes("vmi-caption")
+    form = job.extra["panel_form"]
+    ui.label(f"{shots:,} shots in acquisition order · {form['replicates']:,} draws per tested length "
+             f"· {form['confidence']:.2%} confidence").classes("vmi-caption")
     if suggestion:
         length, low, high = suggestion
         with ui.row().classes("items-center gap-3"):
             ui.label(f"Suggested block length: {length} shots · Sensitivity range: {low}–{high} shots")
             ui.button("Apply", on_click=lambda: apply(job, length)).props('aria-label="Apply suggested block length"')
         ui.label(
-            "In this range, the standard error for each usable yield stays within 5% of its value at "
+            "Through the longest tested block, each usable yield standard error stays within 5% of its value at "
             f"the suggested length. A resample at this length contains {shots // length} full blocks."
         ).classes("vmi-caption")
     else:
@@ -1044,7 +1047,7 @@ def build(jobs, *, status_slot, ask_agent=None):
         report(uncertainty_error, lambda: uncertainty_job(jobs, parent, **settings), uncertainty_view)
 
     def diagnostic_source():
-        settings = {key: error_fields[key].value for key in ("shots", ARCHIVE, "seed", "window_batch")}
+        settings = {key: error_fields[key].value for key in ("shots", ARCHIVE, "seed", "window_batch", "confidence")}
         settings[ARCHIVE] = settings[ARCHIVE].strip()
         if not settings[ARCHIVE] and state.get("fit") is not None:
             settings["fit_job_id"] = state["fit"].id
@@ -1062,7 +1065,8 @@ def build(jobs, *, status_slot, ask_agent=None):
             block_review.clear()
             with block_review:
                 theme.form_section("Review Agent block-length diagnostic")
-                for label in ("Checkpoint", "Fit", "Replicates per block length", "Random seed", "Windows per batch"):
+                for label in ("Checkpoint", "Fit", "Replicates per block length", "Confidence level",
+                              "Random seed", "Windows per batch"):
                     ui.label(f"{label} · {summary[label]}").classes("break-all")
                 with ui.row().classes("gap-2"):
                     async def accept():
