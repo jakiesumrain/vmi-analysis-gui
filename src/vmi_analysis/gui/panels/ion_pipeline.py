@@ -11,7 +11,7 @@ from nicegui import ui
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_pipeline import (
-    CSV_NAME, DEFAULT_PEAKS, FIGURE_NAME, GMD2_REFERENCE, RATIO_NAME, positions, validate_settings, yield_ratios,
+    CSV_NAME, DEFAULT_PEAKS, FIGURE_NAME, GMD2_REFERENCE, MM_PER_PS, RATIO_NAME, positions, validate_settings, yield_ratios,
 )
 from vmi_analysis.tpx3_analysis import UNWRAP_MODE
 from vmi_analysis.ion_pipeline_backend import DEFAULT_SHIFT, NAME, SHIFT_HELP, y_label
@@ -22,12 +22,11 @@ from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..jobs import Job
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist)
-from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, options_form
+from .ion_pipeline_options import ALGORITHMS, COUNT_SOURCES, LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
 
 
 JOB_NAME = "Ion Pipeline"
 FALLBACK_JOB_NAME = "Ion Pipeline (fallback)"
-MM_PER_PS = 0.15
 Y_SCALES = {"linear": "Linear", "log": "Logarithmic"}
 
 
@@ -35,9 +34,7 @@ RUN_DEFAULTS = {
     "gate_gmd": True, "gmd_min": 2, "gmd_max": 6, "gmd_shift": DEFAULT_SHIFT, "weight_by_gmd2": False,
     "fit_tof": "gated", "fit_bins": 60, "window_sigma": 3, "keep_dumps": False, "workers": 1,
 }
-COUNT_SOURCES = {"pixels": "Raw pixel hits", "clusters": "Clustered events"}
 FIT_SOURCES = {"gated": "GMD2-gated TOF", "ungated": "Ungated TOF"}
-ALGORITHMS = ("DFSCluster", "Kuttruff2024")
 
 
 def agent_operations():
@@ -80,13 +77,6 @@ def agent_operations():
                            outputs=("yield_csv", "yield_plot", "ratio_csv")),)
 
 
-def _integer(value, label):
-    value = number(value)
-    if value != int(value):
-        raise ValueError(f"Enter a whole number for {label}.")
-    return int(value)
-
-
 def _pipeline_settings(values, *, fallback):
     options = {**RUN_DEFAULTS, "fit_tof": "ungated" if fallback else "gated"}
     options.update({key: values[key] for key in options.keys() & values.keys()})
@@ -96,7 +86,7 @@ def _pipeline_settings(values, *, fallback):
         if options[key] is not None:
             options[key] = number(options[key])
     for key in ("fit_bins", "gmd_shift", "workers"):
-        options[key] = _integer(options[key], key.replace("_", " "))
+        options[key] = integer(options[key], key.replace("_", " "))
     options["window_sigma"] = number(options["window_sigma"])
     peaks = values.get("peaks", DEFAULT_PEAKS)
     if not isinstance(peaks, list):
@@ -111,28 +101,7 @@ def _pipeline_settings(values, *, fallback):
     if fallback:
         options.update(backend="fallback", source="pixels", unwrap=values.get("unwrap", UNWRAP_MODE))
     else:
-        options.update({key: values.get(key, default) for key, default in LUNA_DEFAULTS.items()})
-        if options["source"] not in tuple(COUNT_SOURCES) or options["clustering_algorithm"] not in ALGORITHMS:
-            raise ValueError("Choose a valid count source and clustering algorithm.")
-        for key in ("timewalk", "disable_clustering"):
-            options[key] = boolean(options[key])
-        if options["disable_clustering"] and (options["timewalk"] or options["source"] == "clusters"):
-            raise ValueError("Enable clustering for timewalk correction or clustered counts.")
-        gap = options["eps_t"]
-        if not isinstance(gap, str) or not gap.strip() or gap.strip().startswith("-") or "\x00" in gap:
-            raise ValueError("Enter a valid LUNA clustering time gap.")
-        options["eps_t"] = gap.strip()
-        for key, minimum in (("eps_s", 0), ("kuttruff_buffer_size", 1), ("ctot_cut", 0)):
-            options[key] = _integer(options[key], key.replace("_", " "))
-            if options[key] < minimum:
-                raise ValueError(f"{key.replace('_', ' ').capitalize()} must be at least {minimum}.")
-        if options["timewalk"] and options["ctot_cut"] % 25:
-            raise ValueError("Cluster ToT cut must be a multiple of 25 ns.")
-        for key in WSL_FIELDS:
-            value = "" if shared.SERVER else values.get(key, "")
-            if not isinstance(value, str) or "\x00" in value:
-                raise ValueError("Enter valid Windows WSL2 settings.")
-            options[key] = value.strip()
+        options.update(luna_settings(values))
     validate_settings(options)
     return options
 

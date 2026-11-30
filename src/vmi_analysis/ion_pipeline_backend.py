@@ -1,5 +1,6 @@
 """LUNA input for the Ion Pipeline."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -16,11 +17,17 @@ from vmi_analysis.ion_tof import ARRIVALS, DEFAULT_REFERENCE, _table, _tof_block
 
 
 NAME = "LUNA"
+LUNA_DEFAULTS = {
+    "source": "pixels", "timewalk": False, "clustering_algorithm": "DFSCluster",
+    "eps_t": "100ns", "eps_s": 1, "kuttruff_buffer_size": 10, "ctot_cut": 500,
+    "disable_clustering": False,
+}
 DEFAULT_SHIFT = -1
 SHIFT_HELP = "GMD2 row j selects frame j + shift within the same acquisition."
+
+
 def _decode_segment(paths, raw_tdc, target, options, log):
     windows = sys.platform == "win32"
-    source = options["source"]
     with TemporaryDirectory(dir=target.parent, prefix=".luna-segment-") as temporary:
         scratch = Path(temporary)
         metadata = scratch / "metadata.h5"
@@ -54,14 +61,12 @@ def _decode_segment(paths, raw_tdc, target, options, log):
         residual = (triggers.astype(float) - raw_tdc + TDC_PERIOD_TICKS / 2) % TDC_PERIOD_TICKS
         if np.any(np.abs(residual - TDC_PERIOD_TICKS / 2) > 50):
             raise ValueError("The LUNA trigger sequence does not match the acquisition frames.")
-        dataset, field = ARRIVALS[source]
-        chunks = list(_tof_blocks(_table(dump, dataset, field), field, triggers))
-    return (np.concatenate([values for values, _, _ in chunks]) if chunks else np.empty(0),
-            np.concatenate([indices for _, indices, _ in chunks]) if chunks else np.empty(0, dtype=np.int64),
-            gmd2)
+    return triggers, gmd2
 
 
-def decode(folder, delay, output, options):
+@contextmanager
+def decoded_position(folder, delay, output, options):
+    """Keep validated segment dumps available until the caller finishes reading them."""
     inputs = frame_order(input_files(folder))
     if inputs is None:
         raise ValueError("LUNA verification requires frame numbers in the input filenames.")
@@ -75,21 +80,34 @@ def decode(folder, delay, output, options):
     log_folder = output / "logs"
     log_folder.mkdir(exist_ok=True)
     log_file = log_folder / (folder.name + ".log")
-    tofs, frame_indices, gmd = [], [], []
     print(f"  Decoding {len(inputs):,} frames in {len(boundaries) - 1} acquisition segment(s).", flush=True)
     try:
         with TemporaryDirectory(dir=output, prefix=".ion-position-") as temporary, \
                 log_file.open("w", encoding="utf-8") as log:
-            for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
-                target = (paths or Path(temporary)) / f"segment-{i:03d}.h5"
-                tof, frames, gmd2 = _decode_segment(inputs[start:end], tdc[start:end], target, options, log)
-                tofs.append(tof)
-                frame_indices.append(frames + start)
-                gmd.append(gmd2)
+            def segments():
+                for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
+                    target = (paths or Path(temporary)) / f"segment-{i:03d}.h5"
+                    triggers, gmd2 = _decode_segment(inputs[start:end], tdc[start:end], target, options, log)
+                    yield target, triggers, gmd2, start
+
+            yield delay_from_files(inputs, delay), segments()
     except (OSError, ValueError, RuntimeError) as exc:
         raise ValueError(f"{exc} See {log_file.name} in the run's logs folder.") from exc
-    return PositionData(delay_from_files(inputs, delay), np.concatenate(tofs), np.concatenate(frame_indices),
-                        np.concatenate(gmd), np.diff(boundaries).tolist())
+
+
+def decode(folder, delay, output, options):
+    tofs, frame_indices, gmd = [], [], []
+    dataset, field = ARRIVALS[options["source"]]
+    with decoded_position(folder, delay, output, options) as (delay_mm, segments):
+        for target, triggers, gmd2, start in segments:
+            with h5py.File(target, "r") as dump:
+                for values, indices, _ in _tof_blocks(_table(dump, dataset, field), field, triggers):
+                    tofs.append(values)
+                    frame_indices.append(indices + start)
+            gmd.append(gmd2)
+    return PositionData(delay_mm, np.concatenate(tofs) if tofs else np.empty(0),
+                        np.concatenate(frame_indices) if frame_indices else np.empty(0, dtype=np.int64),
+                        np.concatenate(gmd), [len(values) for values in gmd])
 
 
 def gated_gmd2(data, options):

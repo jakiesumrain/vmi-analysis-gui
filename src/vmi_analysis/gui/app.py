@@ -19,7 +19,7 @@ from .jobs import MANAGER, ResourceBusyError
 from .panel_operations import build_registry
 from .startup import startup_port
 from .panels import (accumulate, agent, binning, calibration, centroid, circularize,
-                     dark, gmd_map, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
+                     dark, gmd_map, ion_delay_scan, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
                      ion_tof_fallback, ion_unpack, movie, pes, pes_julia)
 from .panels.common import file_url, init_zoom_overlay
 from .panels.picker import LocalFilePicker
@@ -122,6 +122,7 @@ TABS = [
     (ion_tof.JOB_NAME, ion_tof),
     (ion_momenta.JOB_NAME, ion_momenta),
     (ion_pipeline.JOB_NAME, ion_pipeline),
+    (ion_delay_scan.JOB_NAME, ion_delay_scan),
     (ion_live.JOB_NAME, ion_live),
     (ion_unpack.JOB_NAME, ion_unpack),
     (ion_tof_fallback.JOB_NAME, ion_tof_fallback),
@@ -141,6 +142,7 @@ TAB_ICONS = {
     ion_tof.JOB_NAME: "timer",
     ion_momenta.JOB_NAME: "open_with",
     ion_pipeline.JOB_NAME: "schema",
+    ion_delay_scan.JOB_NAME: "show_chart",
     ion_live.JOB_NAME: "sensors",
     ion_unpack.JOB_NAME: "memory",
     ion_tof_fallback.JOB_NAME: "timer",
@@ -152,7 +154,7 @@ SIDEBAR_GROUPS = (
         ("Acquire", ("GMD Map", "Movie", "Dark Frame", "Accumulate")),
         ("Analyze", ("Centroiding", "Binning", "Trig Calibration", "Circularize", "PES")),
     )),
-    ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
+    ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_delay_scan.JOB_NAME, ion_live.JOB_NAME)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 

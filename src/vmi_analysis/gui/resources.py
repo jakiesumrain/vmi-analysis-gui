@@ -187,7 +187,7 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             output = canonical_path(value("--output"), cwd)
             write(manifest_path(output))
             write(output.parent / (output.stem + "_segments"))
-    elif module == "vmi_analysis.ion_pipeline":
+    elif module in ("vmi_analysis.ion_pipeline", "vmi_analysis.ion_delay_scan"):
         read(value("--input"))
         write(value("--output-dir"))
     elif module == "vmi_analysis.ion_verification":

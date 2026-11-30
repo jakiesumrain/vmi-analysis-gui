@@ -1,0 +1,161 @@
+"""Measure gated transverse ion momenta across a TPX3 delay scan."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import json
+from math import isfinite
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from .ion_momenta import COORDINATES, MOMENTUM_BINS, SpeciesMomentum, momentum_components, position_blocks, valid_positions
+from .ion_pipeline import MM_PER_PS, positions
+from .ion_pipeline_backend import LUNA_DEFAULTS, decoded_position
+
+
+CSV_NAME = "ion-delay-energy.csv"
+FIGURE_NAME = "ion-delay-energy.png"
+ENERGY_LABEL = "Mean kinetic-energy proxy (momentum a.u. squared)"
+COLUMNS = ("folder", "delay_mm", "delay_ps", "count", "mean_energy_proxy", "image", "status")
+
+
+def validate(options):
+    fields = ("tof_low", "tof_high", "mass_u", "center_x", "center_y", "mm_per_pixel", "zero_mm")
+    if any(options.get(key) is None or not isfinite(options[key]) for key in fields):
+        raise ValueError("Enter finite TOF limits, ion mass, detector calibration, and delay zero.")
+    if not 0 < options["tof_low"] < options["tof_high"]:
+        raise ValueError("Enter an increasing positive TOF range.")
+    if min(options["mass_u"], options["mm_per_pixel"]) <= 0:
+        raise ValueError("Ion mass and detector scale must be positive.")
+    if options["source"] not in COORDINATES:
+        raise ValueError("Choose raw pixel hits or clustered events.")
+    if type(options["workers"]) is not int or not 1 <= options["workers"] <= 8:
+        raise ValueError("Choose between 1 and 8 parallel delay positions.")
+
+
+def momentum_blocks(segments, options):
+    low, high = options["tof_low"], options["tof_high"]
+    species = SpeciesMomentum(options["source"], (low, high), options["mass_u"], 1, 0)
+    center = options["center_x"], options["center_y"]
+    for path, triggers, _, _ in segments:
+        with h5py.File(path, "r") as dump:
+            for x, y, tof in position_blocks(dump, species.source, triggers):
+                keep = valid_positions(x, y) & (tof >= low) & (tof <= high)
+                if keep.any():
+                    px, py, _ = momentum_components(x[keep], y[keep], tof[keep], species,
+                                                     center, options["mm_per_pixel"])
+                    yield px, py
+
+
+def measure(segments, options):
+    count, sum_squared, extent = 0, 0.0, 1.0
+    for px, py in momentum_blocks(segments, options):
+        count += len(px)
+        sum_squared += np.dot(px, px) + np.dot(py, py)
+        extent = max(extent, np.abs(px).max(), np.abs(py).max())
+    if not isfinite(sum_squared):
+        raise ValueError("Momentum values overflowed. Check the detector calibration and ion mass.")
+    edges = np.linspace(-extent, extent, MOMENTUM_BINS + 1)
+    image = np.zeros((MOMENTUM_BINS, MOMENTUM_BINS), dtype=np.int64)
+    if count:
+        for px, py in momentum_blocks(segments, options):
+            image += np.histogram2d(py, px, bins=edges)[0].astype(np.int64)
+    return count, 0.75 * sum_squared / count if count else None, edges, image
+
+
+def new_figure(size):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=size, layout="constrained")
+    FigureCanvasAgg(figure)
+    return figure, figure.add_subplot()
+
+
+def save_map(path, row, edges, image, options):
+    figure, ax = new_figure((6.5, 5.8))
+    mapped = ax.pcolormesh(edges, edges, image, cmap="viridis")
+    figure.colorbar(mapped, ax=ax, label="Counts per bin")
+    ax.set(xlabel="pₓ (a.u.)", ylabel="pᵧ (a.u.)", aspect="equal")
+    energy = row["mean_energy_proxy"]
+    value = f"{energy:.6g} (momentum a.u. squared)" if energy is not None else "unavailable"
+    ax.set_title(f"{row['folder']} · {row['delay_mm']:.6g} mm · {row['delay_ps']:.6g} ps\n"
+                 f"N = {row['count']:,} · Mean kinetic-energy proxy = {value}\n"
+                 f"TOF gate {options['tof_low']:.6g}–{options['tof_high']:.6g} ns")
+    if not row["count"]:
+        ax.text(0.5, 0.5, "No hits in the TOF gate", transform=ax.transAxes,
+                ha="center", va="center", color="white")
+    figure.savefig(path, dpi=150)
+
+
+def save_scan(path, rows, zero_mm):
+    figure, ax = new_figure((9, 4.8))
+    ax.plot([row["delay_ps"] for row in rows],
+            [row.get("mean_energy_proxy") for row in rows], marker="o", markersize=4)
+    if not any(row.get("mean_energy_proxy") is not None for row in rows):
+        ax.set_xlim(rows[0]["delay_ps"] - 1, rows[-1]["delay_ps"] + 1)
+        ax.text(0.5, 0.5, "No gated momentum measurements", transform=ax.transAxes, ha="center")
+    ax.set(xlabel="Delay time (ps)", ylabel=ENERGY_LABEL)
+    top = ax.secondary_xaxis("top", functions=(lambda ps: ps * MM_PER_PS + zero_mm,
+                                                lambda mm: (mm - zero_mm) / MM_PER_PS))
+    top.set_xlabel("Delay position (mm)")
+    ax.grid(alpha=0.25)
+    figure.savefig(path, dpi=150)
+
+
+def run(root, output, options):
+    options = dict(LUNA_DEFAULTS, workers=1, keep_dumps=False, zero_mm=0,
+                   wsl_distribution="", wsl_executable="") | options
+    validate(options)
+    points = positions(root)
+    if not points:
+        raise ValueError("No delay-position folders were found.")
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "settings.json").write_text(json.dumps(options, indent=2, allow_nan=False), encoding="utf-8")
+
+    def process(task):
+        index, (delay, folder) = task
+        print(f"[{index}/{len(points)}] {folder.name}", flush=True)
+        row = {"folder": folder.name}
+        distribution = None
+        try:
+            with decoded_position(folder, delay, output, options) as (delay, segments):
+                count, energy, edges, image = measure(list(segments), options)
+            row.update(count=count, mean_energy_proxy=energy, image=f"momentum-{index:04d}.png",
+                       status="OK" if count else "No hits in the TOF gate.")
+            distribution = edges, image
+        except (OSError, ValueError, RuntimeError) as exc:
+            row["status"] = str(exc)
+        row.update(delay_mm=delay, delay_ps=(delay - options["zero_mm"]) / MM_PER_PS)
+        return row, distribution
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
+        for completed, (row, distribution) in enumerate(executor.map(process, enumerate(points, 1)), 1):
+            if distribution is not None:
+                save_map(output / row["image"], row, *distribution, options)
+            rows.append(row)
+            print(f"  {row['folder']}: {row['status']}", flush=True)
+            print(f"Delay positions processed: {completed}/{len(points)}", flush=True)
+    rows.sort(key=lambda row: (row["delay_mm"], row["folder"]))
+    with (output / CSV_NAME).open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    save_scan(output / FIGURE_NAME, rows, options["zero_mm"])
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True, help="New directory for run outputs")
+    parser.add_argument("--settings", type=json.loads, required=True, help="JSON run settings")
+    args = parser.parse_args()
+    run(args.input, args.output_dir, args.settings)
+
+
+if __name__ == "__main__":
+    main()

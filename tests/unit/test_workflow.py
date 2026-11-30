@@ -112,8 +112,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual({key.split(".", 1)[0] for key in values},
                                      {"gmd_map", "movie", "dark", "accumulate", "centroid", "binning",
                                       "calibration", "circularize", "pes", "pes_julia", "pes_julia_fit", "ion_luna",
-                                      "ion_tof", "ion_momenta", "ion_pipeline", "ion_live", "ion_unpack", "ion_tof_fallback",
-                                      "ion_pipeline_fallback"})
+                                      "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
+                                      "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")
@@ -132,6 +132,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["pes_julia.pbasex_repo"], "checkout")
                     self.assertEqual({key: values[key] for key in plot_limits}, plot_limits)
                     self.assertIsNone(values["pes_julia.uniform_pixel2_bin_width"])
+                    self.assertEqual(values["ion_delay_scan.zero_mm"], 0)
                     self.assertEqual(values["ion_live.endpoint"], "tcp://acquisition-host:5556")
                     self.assertNotIn(gui.KEEP_ALIVE_KEY, values)
 
