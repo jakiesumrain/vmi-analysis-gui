@@ -26,11 +26,11 @@ RESULT_COLUMNS = ("kind", "quantity", "order", "peak", "peak_name", "x", "lower"
                   "ci_lower", "ci_upper", "valid_replicates")
 
 
-def _read_fit(path, context):
+def read_checkpoint_fit(path, *, context=None):
     record = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(record, dict) or record.get("schema") != FIT_SCHEMA:
         raise ValueError("Choose a PyAbel checkpoint fit results file.")
-    if record.get("context") != context:
+    if context is not None and record.get("context") != context:
         raise ValueError("The fit file belongs to a different checkpoint or inversion settings.")
     return record
 
@@ -39,7 +39,7 @@ def save_checkpoint_fit(path, context, model, result):
     if path.suffix.lower() != ".json":
         raise ValueError("Choose a .json fit results file.")
     if path.exists():
-        _read_fit(path, context)
+        read_checkpoint_fit(path, context=context)
     x, _, background, _, _, peaks = result
     record = dict(schema=FIT_SCHEMA, context=context, baseline=model, fit_x=x.tolist(),
                   background=background.tolist(), peaks=peaks)
@@ -51,7 +51,7 @@ def save_checkpoint_fit(path, context, model, result):
 
 
 def load_checkpoint_fit(path, context, energy, intensity):
-    record = _read_fit(path, context)
+    record = read_checkpoint_fit(path, context=context)
     try:
         x, background = (np.asarray(record[key], dtype=float) for key in ("fit_x", "background"))
         peaks = record["peaks"]

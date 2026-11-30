@@ -32,7 +32,7 @@ from ..workflow import PES_UNIFORM_PREFIXES
 from .common import (GENERATED, REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid,
                      confirm_clear_outputs, field_grid, num_input, path_input, persist)
 from .pes_result_display import display_number, result_table
-from .pes_shot_results import load_checkpoint_fit, save_checkpoint_fit, show_shot_results
+from .pes_shot_results import load_checkpoint_fit, read_checkpoint_fit, save_checkpoint_fit, show_shot_results
 from .picker import LocalFilePicker
 
 JOB_NAME = "PES"
@@ -1234,6 +1234,15 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
         except (OSError, ValueError, ResourceBusyError) as exc:
             ui.notify(str(exc), type="warning")
 
+    def delete_fit():
+        try:
+            path = fit_file_path(write=True)
+            with jobs.preview_read_access([path]):
+                read_checkpoint_fit(path)
+                confirm_clear_outputs([path], "Delete this PyAbel fit results file?")
+        except (OSError, ValueError, ResourceBusyError) as exc:
+            ui.notify(str(exc), type="warning")
+
     def show_fits(results, model):
         ui.label(f"Fit coordinates in {state['units']} · unweighted least squares").classes("vmi-caption")
         peaks = [peak for result in results.values() for peak in result[-1]]
@@ -1350,6 +1359,9 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             save_fit_button = ui.button("Save fit results", icon="save", on_click=save_fit)
             save_fit_button.disable()
             ui.button("Open fit results", icon="folder_open", on_click=open_fit).props("flat")
+            ui.button("Delete fit results file", icon="delete", on_click=delete_fit) \
+                .props("flat color=negative").classes("vmi-action-danger") \
+                .bind_enabled_from(fit_file, "value", lambda value: bool((value or "").strip()))
         fit_file_row.set_visibility(False)
         fit_display = ui.column().classes("w-full")
 
