@@ -103,8 +103,7 @@ def _schedule_shutdown_after_last_client(client) -> None:
 
 PANEL_OPERATIONS = build_registry()
 ACTIVE_JOB_LABELS = {
-    pes.JOB_NAME: "PES (PyAbel)",
-    pes.SHOTS_JOB_NAME: "PES (PyAbel bootstrap)",
+    **dict.fromkeys(pes.JOB_NAMES, "PES (PyAbel)"),
     **dict.fromkeys(pes_julia.JOB_NAMES, "PES (PBASEX)"),
 }
 

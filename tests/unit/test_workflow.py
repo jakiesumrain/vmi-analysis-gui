@@ -22,7 +22,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(manager, "running", return_value=running)):
                 gui.index()
             labels = [element.text for element in client.elements.values() if isinstance(element, ui.label)]
-            self.assertIn("PES (PyAbel) · PES (PyAbel bootstrap) · PES (PBASEX) · Circularize", labels)
+            self.assertIn("PES (PyAbel) · PES (PyAbel) · PES (PBASEX) · Circularize", labels)
         finally:
             client.delete()
 
