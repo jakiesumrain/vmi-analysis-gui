@@ -1216,11 +1216,10 @@ def build(jobs, *, ask_agent=None):
         return persist(widget, f"ion_momenta.{key}")
 
     def use_latest():
-        candidates = [job for job in jobs.jobs() if job.name == ion_luna.JOB_NAME and job.status == "done"]
-        if not candidates:
+        latest = ion_luna.latest_science_dump(jobs)
+        if latest is None:
             ui.notify("Complete a TPX3 dump first or choose a saved collection.", type="warning")
             return
-        latest = max(candidates, key=lambda job: job.finished or job.created)
         input_file.value, _ = ion_luna.completed_dump_input(latest)
 
     def run():

@@ -98,7 +98,8 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(address, settings["endpoint"])
         np.testing.assert_array_equal(edges, [0, 10, 20])
         self.assertEqual(limits["GMD2"], (1, 3, 1))
-        for change in ({"endpoint": "http://127.0.0.1:5556"}, {"maximum_ns": 0}, {"bin_size_ns": 0},
+        for change in ({"endpoint": "http://127.0.0.1:5556"}, {"endpoint": None}, {"endpoint": []},
+                       {"maximum_ns": 0}, {"bin_size_ns": 0},
                        {"gmd": {"GMD1": [None, None, None]}},
                        {"gmd": settings["gmd"] | {"GMD1": [float("nan"), None, None]}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -476,6 +477,55 @@ class AgentPanelTests(unittest.TestCase):
                          if isinstance(element, ui.toggle) and ion_luna.CORRECT in element.options)
             self.assertEqual(stage.value, ion_luna.CORRECT)
             self.assertEqual(self.account.settings["ion_luna.correction_input"], str(source))
+
+    def test_calibration_stage_reruns_in_calibration_mode_and_stays_out_of_science_handoffs(self):
+        raw = self.datasets / "calibration.tpx3"
+        raw.touch()
+        workflow, _ = self.registry.prepare(self.jobs, "tpx3_timewalk_calibration", {
+            "recordings": ["/datasets/calibration.tpx3"], "output": "/workspace/master.h5",
+        })
+        calibration = workflow.stages[0].result
+        science_path = self.workspace / "science.h5"
+        science_path.touch()
+        science = Job(ion_luna.JOB_NAME, status="done", created=0, finished=1, owner=self.account.name,
+                      extra={"output": str(science_path)})
+        calibration.owner, calibration.status, calibration.finished = self.account.name, "done", 2
+        self.jobs._jobs.update({science.id: science, calibration.id: calibration})
+        self.assertIs(ion_luna.latest_science_dump(self.jobs), science)
+        for operation in ("ion_tof", "ion_momenta"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "Choose a science dump"):
+                self.registry.prepare(self.jobs, operation, {"dump_job_id": calibration.id})
+
+        buttons = {}
+        real_button = ui.button
+
+        def button(label="", **kwargs):
+            if callback := kwargs.get("on_click"):
+                buttons[label] = callback
+            return real_button(label, **kwargs)
+
+        for module, path in ((ion_tof, "/_test_calibration_tof"), (ion_momenta, "/_test_calibration_momenta")):
+            client = Client(ui.page(path))
+            self.addCleanup(client.delete)
+            with client, patch.object(ui, "button", button), patch.object(shared, "workspace_timer"):
+                module.build(self.jobs)
+                buttons["Use latest dump from TPX3 Dump"]()
+                selected = next(element for element in client.elements.values()
+                                if element._props.get("label") == "LUNA HDF5 file or acquisition collection")
+                self.assertEqual(selected.value, str(science_path))
+
+        client = Client(ui.page("/_test_calibration_rerun"))
+        self.addCleanup(client.delete)
+        with (client, patch.object(ui, "button", button), patch.object(shared, "workspace_timer"),
+              patch.object(self.jobs, "submit", side_effect=lambda job: job) as submit):
+            ion_luna.build(self.jobs)
+            stage = next(element for element in client.elements.values()
+                         if isinstance(element, ui.toggle) and ion_luna.CALIBRATE in element.options)
+            self.assertEqual(stage.value, ion_luna.CALIBRATE)
+            buttons["Run"]()
+            rerun = submit.call_args.args[0]
+            self.assertEqual(rerun.cmd, calibration.cmd)
+            self.assertTrue(rerun.extra["timewalk_calibration"])
 
     def test_discovery_exposes_typed_inputs_and_rejects_internal_builder_options(self):
         spectrum = self.registry.describe("ion_tof")

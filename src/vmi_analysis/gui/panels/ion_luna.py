@@ -23,6 +23,7 @@ from .hdf5_details import file_details
 JOB_NAME = "TPX3 Dump"
 TIMEWALK_WORKFLOW = "TPX3 Timewalk Calibration"
 DUMP = "Dump TPX3"
+CALIBRATE = "Build timewalk calibration"
 CORRECT = "Apply timewalk correction"
 HDF5_TYPES = [".h5", ".hdf5"]
 OPTIONS = {option.flag: option for option in PROCESS_OPTIONS}
@@ -49,7 +50,15 @@ def planned_dump_input(job):
 
 def completed_dump_input(job):
     extra = job.extra
+    if extra.get("timewalk_calibration"):
+        raise ValueError("Choose a science dump or supply the HDF5 file explicitly.")
     return extra.get("collection", extra["output"]), extra.get("collection", extra.get("metadata"))
+
+
+def latest_science_dump(jobs):
+    return max((job for job in jobs.jobs() if job.name == JOB_NAME and job.status == "done"
+                and not job.extra.get("timewalk_calibration")),
+               key=lambda job: job.finished or job.created, default=None)
 
 
 def correction_job(source, output=None, *, ctot_cut=500, wsl=(), pending_input=False):
@@ -170,8 +179,6 @@ def _prepare_dump(_jobs, params, *, calibration=False, pending_seed=False):
         values[key] = value
     values = _active_dump_options(values.__getitem__)
     matrix = resolve_path(params["timewalk"]) if params.get("timewalk") else None
-    if calibration and not values.get("calculate-timewalk-statistics"):
-        raise ValueError("Timewalk calibration requires clustering and timewalk statistics.")
     if matrix and (not values.get("calculate-timewalk-statistics") or (not pending_seed and not matrix.is_file())):
         raise ValueError("A timewalk seed requires statistics calculation and an existing HDF5 file.")
     wsl = wsl_settings()
@@ -321,6 +328,9 @@ def dump_job(source, output, *, prefixed=True, options=None, timewalk=None, wsl=
                                       cwd=cwd, output_label="HDF5 output")
     target = checked_path(target, write=True, cwd=cwd)
     options = options or {}
+    if calibration and (not options.get("calculate-timewalk-statistics")
+                        or options.get("raw-only") or options.get("disable-clustering")):
+        raise ValueError("Timewalk calibration requires clustering and timewalk statistics.")
     cmd = [sys.executable, "-m", "vmi_analysis.ion_luna", "--input", str(selected),
            "--output", str(target), *process_arguments(options)]
     extra = {"output": str(target)}
@@ -334,6 +344,7 @@ def dump_job(source, output, *, prefixed=True, options=None, timewalk=None, wsl=
         extra["metadata"] = str(metadata)
     if calibration:
         cmd.append("--timewalk-calibration")
+        extra["timewalk_calibration"] = True
     if matrix:
         cmd += ["--timewalk-file", str(matrix)]
     return Job(JOB_NAME, cmd=[*cmd, *wsl], cwd=str(cwd), extra=extra, consume_output=capture_command)
@@ -353,7 +364,11 @@ def build(jobs: JobManager):
                 document = json.loads(path.read_text(encoding="utf-8"))
                 for index, segment in enumerate(document["segments"], 1):
                     ui.label(f"Segment {index} · {segment['reason']}").classes("vmi-subtitle")
-            label = "Corrected HDF5" if job.extra.get("corrected") else "LUNA output"
+            label = "LUNA output"
+            if job.extra.get("timewalk_calibration"):
+                label = "Timewalk calibration HDF5"
+            elif job.extra.get("corrected"):
+                label = "Corrected HDF5"
             ui.label(f"{label}: {path}").classes("break-all")
             metadata = None if collection else job.extra.get("metadata")
             if metadata:
@@ -376,7 +391,10 @@ def build(jobs: JobManager):
         form = adopt_agent_form(job, "ion_luna")
         if not form:
             return
-        stage.value = CORRECT if job.extra.get("corrected") else DUMP
+        if job.extra.get("timewalk_calibration"):
+            stage.value = CALIBRATE
+        else:
+            stage.value = CORRECT if job.extra.get("corrected") else DUMP
         for key, widget in (("input_mode", file_mode), ("input", source), ("output", output),
                             ("acquisition_prefix", prefixed), ("timewalk_file", timewalk),
                             ("correction_input", correction_input),
@@ -449,6 +467,7 @@ def build(jobs: JobManager):
             arguments = _active_dump_options(option_value)
             job = dump_job(source.value.strip(), output.value.strip(), prefixed=prefixed.value,
                            options=arguments, wsl=wsl_options(),
+                           calibration=stage.value == CALIBRATE,
                            timewalk=timewalk.value.strip() if arguments.get("calculate-timewalk-statistics") else None)
             view.attach(jobs.submit(job))
         except (OSError, TypeError, ValueError) as exc:
@@ -465,8 +484,8 @@ def build(jobs: JobManager):
             source.value = chosen
 
     with theme.panel_card():
-        stage = ui.toggle([DUMP, CORRECT], value=DUMP)
-        with ui.column().classes("w-full").bind_visibility_from(stage, "value", lambda value: value == DUMP):
+        stage = ui.toggle([DUMP, CALIBRATE, CORRECT], value=DUMP)
+        with ui.column().classes("w-full").bind_visibility_from(stage, "value", lambda value: value != CORRECT):
             theme.form_section("Input and output")
             file_mode = save(ui.toggle(["File", "Folder"], value="File"), "input_mode")
             source = save(path_input("TPX3 input"), "input")
@@ -477,14 +496,18 @@ def build(jobs: JobManager):
                                      filters=HDF5_TYPES, default_name="ions.h5"), "output")
             ui.label("For split acquisitions, this name sets the collection name and segment folder. "
                      "For example, ions.h5 creates ions.segments.json and separate HDF5 files in ions_segments."
-                     ).classes("vmi-subtitle")
+                     ).classes("vmi-subtitle").bind_visibility_from(stage, "value", lambda value: value == DUMP)
             prefixed = save(ui.checkbox("Strip 32-byte acquisition prefix", value=True), "acquisition_prefix")
             prefixed.tooltip("For single-chip recordings with timestamp and GMD metadata. Clear for standard ASI Serval files.")
-            ui.label("Prefixed data are checked for acquisition restarts. A backward TDC clock jump starts "
-                     "a new LUNA stream when the rollover interval disagrees with wall time by more than 1 s. "
-                     "Each segment is saved as a separate HDF5 with matching metadata. Open the saved "
-                     ".segments.json collection in Ion TOF, or use its latest-dump button."
-                     ).classes("vmi-subtitle").bind_visibility_from(prefixed, "value")
+            split_notice = ui.label(
+                "Prefixed data are checked for acquisition restarts. A backward TDC clock jump starts "
+                "a new LUNA stream when the rollover interval disagrees with wall time by more than 1 s. "
+                "Each segment is saved as a separate HDF5 with matching metadata. Open the saved "
+                ".segments.json collection in Ion TOF, or use its latest-dump button."
+            ).classes("vmi-subtitle")
+            ui.label("Use one uninterrupted recording. Enable clustering and timewalk statistics to write "
+                     "a single calibration HDF5.").classes("vmi-subtitle").bind_visibility_from(
+                         stage, "value", lambda value: value == CALIBRATE)
             theme.form_section("Detector and timing")
             with field_grid():
                 option_field("layout")
@@ -520,13 +543,14 @@ def build(jobs: JobManager):
 
         def update_options():
             clustering = cluster_enabled()
+            split_notice.set_visibility(stage.value == DUMP and prefixed.value)
             clustering_options.set_visibility(clustering)
             reference.set_enabled(not fields["raw-only"].value)
             stats_options.set_visibility(clustering)
             stats_unavailable.set_visibility(not clustering)
             cut_options.set_visibility(stage.value == CORRECT or calculate_stats())
 
-        for widget in (stage, fields["raw-only"], fields["disable-clustering"], stats_checkbox):
+        for widget in (stage, prefixed, fields["raw-only"], fields["disable-clustering"], stats_checkbox):
             widget.on_value_change(update_options)
         update_options()
         if sys.platform == "win32" and not shared.SERVER:

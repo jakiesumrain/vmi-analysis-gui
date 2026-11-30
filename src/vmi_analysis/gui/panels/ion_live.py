@@ -35,11 +35,15 @@ def _fig(title, xlabel, ylabel, *, height=350):
 
 
 def _endpoint(value):
-    target = urlsplit(value.strip())
+    message = "Enter a TCP endpoint such as tcp://acquisition-host:5556."
+    if not isinstance(value, str):
+        raise ValueError(message)
+    address = value.strip()
+    target = urlsplit(address)
     if (target.scheme != "tcp" or not target.hostname or target.hostname == "*" or not target.port
             or target.username or target.password or target.path or target.query or target.fragment):
-        raise ValueError("Enter a TCP endpoint such as tcp://acquisition-host:5556.")
-    return value.strip()
+        raise ValueError(message)
+    return address
 
 
 def _valid_endpoint_setting(value):

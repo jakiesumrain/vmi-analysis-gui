@@ -24,6 +24,17 @@ and enter your model endpoint, model ID, API format, and key.
 
 **Settings → Save workflow** exports form values. A Trig Calibration session separately preserves ring selections, masks, and fits. Supply your own experiment files. Use the optional `live` dependency for Timepix3 preview.
 
+### Set up Julia pBASEX
+
+The **PES → PBASEX** tab runs on a local server with Julia 1.10 or newer on its PATH.
+Clone [PBASEX-Julia](https://github.com/jakiesumrain/PBASEX-Julia) and select its local folder in the **PBASEX-Julia checkout** field. The first run prepares its Julia environment in the GUI cache and can download missing dependencies.
+Select an existing pBASEX basis file and a Circularize export.
+Generate a spectrum from the integer count image. Open **Uniform-grid spectra** to resample the displayed spectrum and β.
+Fit peaks on the native spectrum. Use their saved FWHM windows for Poisson errors from the same count image or bootstrap errors from its matching shot checkpoint.
+For shot-bootstrap errors, **Ask Agent about block length** uses the
+[PBASEX-Julia §4.11 diagnostic](https://github.com/jakiesumrain/PBASEX-Julia/blob/main/docs/model-experiment.md#411-choosing-a-block-length-for-the-november-13-acquisition)
+to show shot-yield autocorrelation, bootstrap sensitivity, and a suggested block length.
+
 ## Choose a deployment
 
 | Mode | Use it when | Setup |
@@ -48,4 +59,4 @@ Agent from a saved profile. [Connection options](docs/shared-server.md#connect-f
 
 ## License
 
-VMI Analysis uses the [Apache License, Version 2.0](LICENSE). Bundled CPBASEX uses the [MIT license](vendor/pbasex-matlab/LICENSE.txt). See [NOTICE](NOTICE) for attribution.
+VMI Analysis uses the [Apache License, Version 2.0](LICENSE).

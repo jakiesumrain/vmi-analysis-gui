@@ -38,6 +38,7 @@ class PanelView:
     review_container: object
     run_interactive: Callable | None = None
     context: dict | None = None
+    prompt: str = ""
 
 
 @dataclass(frozen=True)
