@@ -53,6 +53,7 @@ ARCHIVE = "fit_archive"
 RESULT = "pes_julia_csv"
 BLOCK_RESULT = "pes_julia_block_diagnostics"
 BLOCK_REPLICATES = 5000
+BLOCK_DIAGNOSTIC_PLOT_HEIGHT = 400
 DEFAULT_WINDOW_BATCH = 8
 LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia environment."
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
@@ -601,7 +602,7 @@ def _show_block_diagnostics(jobs, job, apply):
     autocorrelation.update_xaxes(title_text="Shot separation (shots)")
     autocorrelation.update_yaxes(title_text="Autocorrelation")
     _style(autocorrelation, "Fitted shot-yield autocorrelation")
-    autocorrelation.update_layout(showlegend=True)
+    autocorrelation.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
     _chart().update_figure(_plot_data(autocorrelation))
     ui.label("The shaded band gives approximate pointwise 95% bounds under independent shots. "
              "The checkpoint is treated as one acquisition.").classes("vmi-caption")
@@ -623,7 +624,7 @@ def _show_block_diagnostics(jobs, job, apply):
             figure.add_vrect(x0=low, x1=high, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
             figure.add_vline(x=length, line_dash="dot")
         _style(figure, "Moving-block bootstrap sensitivity")
-        figure.update_layout(showlegend=True)
+        figure.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
         figure.update_xaxes(title_text="Block length (shots)")
         figure.update_yaxes(title_text="Standard error / standard error at length 1")
         chart.update_figure(_plot_data(figure))
