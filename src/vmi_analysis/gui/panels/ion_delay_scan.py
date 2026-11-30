@@ -271,13 +271,10 @@ def momentum_card(output, row, colormap, scale, color_fields, radial_fields, map
             maximum = num_input("Vmax (counts/bin)", None, step="any").props(f'placeholder="Auto ({limits[1]:,})"')
         warning = ui.label().classes("vmi-caption text-negative")
         warning.set_visibility(False)
-        figure = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits)
-        chart = ui.plotly(plot_options(figure)).classes("w-full")
-
         radial_limits = (None, None)
         map_limits = [(None, None), (None, None)]
 
-        def redraw():
+        def current_figure():
             nonlocal limits, displayed_scale, radial_limits
             logarithmic = scale.value == "log"
             auto_low, auto_high = auto_log if logarithmic else auto_linear
@@ -307,8 +304,13 @@ def momentum_card(output, row, colormap, scale, color_fields, radial_fields, map
                 bounds = tuple(field.value for field in fields)
                 if valid_axis_limits(*bounds):
                     map_limits[index] = bounds
-            updated = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits,
-                                      radial_limits, map_limits)
+            return momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits,
+                                   radial_limits, map_limits)
+
+        chart = ui.plotly(plot_options(current_figure())).classes("w-full")
+
+        def redraw():
+            updated = current_figure()
             chart.update_figure(plot_options(updated))
             if updated.layout.xaxis.range is not None:
                 # Plotly.react can retain the old aspect-ratio constraint. Relayout both ranges together.
@@ -467,18 +469,18 @@ def render_results(output, table, rows, settings):
         if gate:
             ui.label(gate).classes("vmi-caption")
         with field_grid(4):
-            colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
+            colormap = ui.select(list(COLORMAPS), label="Colormap", value="Turbo").props("outlined dense")
             scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
-                              value="linear").props("outlined dense")
+                              value="log").props("outlined dense")
             shared_minimum = num_input("All maps Vmin (counts/bin)", None, step="any")
-            shared_maximum = num_input("All maps Vmax (counts/bin)", None, step="any")
+            shared_maximum = num_input("All maps Vmax (counts/bin)", 8000, step="any")
         ui.label("Shared color limits override individual settings. Leave a shared field blank to use "
                  "each map’s setting or automatic limit."
                  ).classes("vmi-caption")
         with field_grid(4):
             map_fields = [
-                tuple(num_input(f"{axis} {bound} (a.u.)", None, step="any").props('placeholder="Auto"')
-                      for bound in ("min", "max"))
+                tuple(num_input(f"{axis} {bound} (a.u.)", value, step="any").props('placeholder="Auto"')
+                      for bound, value in (("min", -400), ("max", 400)))
                 for axis in ("pₓ", "pᵧ")
             ]
         map_warning = ui.label("Each momentum axis needs finite limits with min below max."
@@ -492,8 +494,8 @@ def render_results(output, table, rows, settings):
             for field in axis_fields:
                 field.on_value_change(update_map_warning)
         with field_grid():
-            radial_min = num_input("p⊥ X min (a.u.)", None, step="any").props('placeholder="Auto"')
-            radial_max = num_input("p⊥ X max (a.u.)", None, step="any").props('placeholder="Auto"')
+            radial_min = num_input("p⊥ X min (a.u.)", 0, step="any").props('placeholder="Auto"')
+            radial_max = num_input("p⊥ X max (a.u.)", 300, step="any").props('placeholder="Auto"')
         radial_warning = ui.label("Enter a nonnegative X min and a positive X max above it."
                                   ).classes("vmi-caption text-negative")
         radial_warning.set_visibility(False)
