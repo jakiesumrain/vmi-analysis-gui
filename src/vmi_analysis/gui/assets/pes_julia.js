@@ -2,19 +2,20 @@
 // while a tab or a results container is being removed.
 window.vmiObserveJuliaPesPlot = (component) => {
   const graph = component?.$el;
-  if (!graph?.isConnected || graph.vmiJuliaResizeObserver) return;
-  let previousWidth = graph._fullLayout?.width;
-  const observer = new ResizeObserver(() => {
-    if (!graph.isConnected) {
-      observer.disconnect();
-      delete graph.vmiJuliaResizeObserver;
-      return;
-    }
+  if (!graph?.isConnected) return;
+  const resize = () => {
     const width = graph.clientWidth;
-    if (!width || width === previousWidth) return;
-    previousWidth = width;
+    if (!width || !graph._fullLayout || width === graph._fullLayout.width) return;
     component.Plotly.relayout(graph, {width});
-  });
-  graph.vmiJuliaResizeObserver = observer;
-  observer.observe(graph);
+  };
+  if (!graph.vmiJuliaResizeObserver) {
+    const observer = new ResizeObserver(() => {
+      if (graph.isConnected) resize();
+      else observer.disconnect();
+    });
+    graph.vmiJuliaResizeObserver = observer;
+    observer.observe(graph);
+  }
+  // React can reset the canvas width even when the observed element has not resized.
+  resize();
 };

@@ -736,6 +736,9 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
   cursor: pointer;
   user-select: none;
 }
+.vmi-pbasex-block-console .vmi-console-head {
+  padding-inline-start: calc(50% + var(--vmi-space-2));
+}
 .vmi-console-chevron {
   color: var(--vmi-muted-soft);
   font-size: 1.1rem;
@@ -1152,6 +1155,7 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
   .vmi-panel-head { gap: var(--vmi-space-2); }
   .vmi-agent-connection .vmi-field-grid,
   .vmi-pes-julia .vmi-field-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  .vmi-pbasex-block-console .vmi-console-head { padding-inline-start: 0; }
   .vmi-agent-user { max-width: 92%; }
   .vmi-agent-review-details { grid-template-columns: minmax(0, 1fr); }
   .vmi-agent-review-details .vmi-agent-review-details { grid-template-columns: repeat(2, minmax(0, 1fr)); }
