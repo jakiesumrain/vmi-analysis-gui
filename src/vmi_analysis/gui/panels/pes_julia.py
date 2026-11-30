@@ -35,7 +35,7 @@ from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_output
                      persist)
 from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _csv_download, _style_comparison_plot
 
-from .pes_result_display import (UncertaintyPoint as _UncertaintyPoint, display_number as _display,
+from .pes_result_display import (UncertaintyPoint as _UncertaintyPoint, add_fit_overlay, display_number as _display,
                                  percentile_interval as _percentile_interval, result_table as _table, show_peak_plots)
 
 JOB_NAME = "PES (Julia)"
@@ -729,11 +729,7 @@ def build(jobs, *, status_slot, ask_agent=None):
         if record:
             x, total, _, _ = evaluate_fit_for_plot(np.asarray(record["fit_x"]),
                                                   np.asarray(record["background"]), record["peaks"])
-            fig.add_scatter(x=x.tolist(), y=total.tolist(), name="Peak fit", mode="lines",
-                            line_color=SERIES_COLORS[1])
-            for peak in record["peaks"]:
-                fig.add_vrect(x0=peak["window"][0], x1=peak["window"][1],
-                              fillcolor=SERIES_COLORS[1], line_width=0, opacity=0.10)
+            add_fit_overlay(fig, x, total, record["peaks"])
         _style_comparison_plot(fig, 402, beta_orders=beta)
         fig.update_layout(uirevision=revision, selectdirection="h", selections=[], selectionrevision=f"{low}:{high}",
                           dragmode="select" if selecting else "zoom")

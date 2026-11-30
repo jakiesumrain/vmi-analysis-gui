@@ -31,7 +31,7 @@ from ..resources import canonical_path
 from ..workflow import PES_UNIFORM_PREFIXES
 from .common import (GENERATED, REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid,
                      confirm_clear_outputs, field_grid, num_input, path_input, persist)
-from .pes_result_display import display_number, result_table
+from .pes_result_display import add_fit_overlay, display_number, result_table
 from .pes_shot_results import (checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
                                save_checkpoint_fit, show_shot_results)
 from .picker import LocalFilePicker
@@ -615,7 +615,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
     def reset():
         state.update(spectra={}, angular={}, beta_orders=(), plot=None, spectrum_axes=(), selecting=False)
         state.update(native_x_axis=None, native_y_axis=None, native_x_range=None, redraw_beta=None)
-        state.update(job=None, fit_context=None, checkpoint_fit=None)
+        state.update(job=None, fit_context=None, checkpoint_fit=None, fit_overlays={})
         fit_card.set_visibility(False)
         fit_display.clear()
         fit_file_row.set_visibility(False)
@@ -668,8 +668,15 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             fig.add_scatter(x=x, y=y, name=name, mode="lines+markers", marker=PES_SAMPLE_MARKER,
                             hovertemplate="%{x:.6g}, %{y:.6g}<extra>%{fullData.name}</extra>")
         if low is not None and high is not None and low < high:
-            fig.add_vrect(x0=low, x1=high, fillcolor="#1e40af",
+            fig.add_vrect(x0=low, x1=high, fillcolor=SERIES_COLORS[0],
                           opacity=0.14, line_width=0, layer="below")
+        for index, name in enumerate(state["spectra"]):
+            if overlay := state["fit_overlays"].get(name):
+                if len(state["spectra"]) == 1:
+                    add_fit_overlay(fig, *overlay)
+                else:
+                    add_fit_overlay(fig, *overlay, name=f"Peak fit · {name}",
+                                    color=SERIES_COLORS[index % len(SERIES_COLORS)], dash="dash")
         _style_comparison_plot(fig, 402, beta_orders=state["beta_orders"])
         fig.update_layout(uirevision=state["revision"], selectdirection="h",
                           selections=[], selectionrevision=f"{low}:{high}",
@@ -1111,6 +1118,9 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                     ui.label(f"Peak estimates detected automatically for each spectrum ({auto_profile}).") \
                         .classes("vmi-caption")
                 rows = present_fits(results, model)
+            else:
+                state["fit_overlays"] = {}
+                refresh_plot()
         return {"status": "done" if results else "failed", "panel": JOB_NAME, "units": state["units"],
                 "peak_table": rows, "errors": errors}
 
@@ -1194,10 +1204,15 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                             run_interactive=run, context=context))
 
     def present_fits(results, model):
-        for result in results.values():
-            for peak in result[-1]:
+        overlays = {}
+        for name, (x, _, background, _, _, peaks) in results.items():
+            for peak in peaks:
                 center, half = peak["center"], peak["fwhm"] / 2
                 peak.setdefault("window", [center - half, center + half])
+            grid, total, _, _ = evaluate_fit_for_plot(x, background, peaks)
+            overlays[name] = grid, total, peaks
+        state["fit_overlays"] = overlays
+        refresh_plot()
         if state.get("fit_context"):
             state["checkpoint_fit"] = next(iter(results.values())), model
             save_fit_button.enable()

@@ -280,12 +280,34 @@ class PyAbelBootstrapTests(unittest.TestCase):
                 patch("vmi_analysis.gui.panels.common.shared.settings_store", return_value=store), \
                 patch.object(ui.button, "on_click", lambda button, handler: callbacks.__setitem__(button.text, handler)), \
                 patch.object(ui.input, "on", track_input_event), \
+                patch.object(panel, "plot_options", wraps=panel.plot_options) as plot_options, \
                 patch.object(ui, "notify") as notify:
+            def native_spectrum():
+                return next(call.args[0] for call in reversed(plot_options.call_args_list)
+                            if call.args[0].layout.yaxis.title.text == "Intensity (arb. units)"
+                            and call.args[0].layout.height == 402)
+
             panel.build(manager)
             callbacks["Generate spectra"]()
+            original = native_spectrum()
+            self.assertEqual(len(original.data), 1)
             asyncio.run(callbacks["Fit peaks"]())
+            overlay = native_spectrum()
+            spectrum, curve = overlay.data
+            np.testing.assert_array_equal(spectrum.x, original.data[0].x)
+            np.testing.assert_array_equal(spectrum.y, original.data[0].y)
+            self.assertEqual(overlay.layout.uirevision, original.layout.uirevision)
+            self.assertEqual(curve.name, "Peak fit")
+            self.assertEqual(curve.line.color, panel.SERIES_COLORS[1])
+            self.assertEqual(len(overlay.layout.shapes), 2)
+            window = overlay.layout.shapes[1]
+            self.assertEqual(window.fillcolor, curve.line.color)
+            self.assertTrue(.5 <= curve.x[0] < curve.x[-1] <= 9)
             callbacks["Save fit results"]()
             self.assertTrue(Path(store["pes.checkpoint_fit_file"]).is_file())
+            archive = read_checkpoint_fit(Path(store["pes.checkpoint_fit_file"]))
+            peak = archive["fits"][0]["peaks"][0]
+            self.assertEqual([window.x0, window.x1], peak["window"])
             notify.assert_called_once_with("Saved fit results · added 1 · renamed 0", type="positive")
             upper = next(element for element in client.elements.values()
                          if getattr(element, "label", None) == "Fit X max (eV)")
@@ -297,7 +319,10 @@ class PyAbelBootstrapTests(unittest.TestCase):
             saved_fits = next(element for element in client.elements.values()
                               if isinstance(element, ui.select) and element.label == "Inspect saved fit")
             self.assertEqual(len(saved_fits.options), 2)
+            self.assertLess(native_spectrum().data[1].x[-1], curve.x[-1])
             saved_fits.value = 0
+            np.testing.assert_array_equal(native_spectrum().data[1].x, curve.x)
+            np.testing.assert_allclose(native_spectrum().data[1].y, curve.y)
             callbacks["Calculate uncertainties"]()
             self.assertEqual([job.name for job in jobs], [panel.JOB_NAME, panel.SHOTS_JOB_NAME])
             meta, _ = load_plot_data(jobs[-1].extra[panel.SHOTS_RESULT])
@@ -324,3 +349,5 @@ class PyAbelBootstrapTests(unittest.TestCase):
             self.assertFalse(saved.exists())
             self.assertTrue(Path(jobs[-1].extra[panel.SHOTS_RESULT]).is_file())
             self.assertTrue(unrelated.is_file())
+            callbacks["View latest spectra"]()
+            self.assertEqual(len(native_spectrum().data), 1)

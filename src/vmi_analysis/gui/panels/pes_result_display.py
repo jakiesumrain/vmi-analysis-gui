@@ -10,6 +10,14 @@ from nicegui import ui
 from ..centroid_plots import SERIES_COLORS, _style
 
 
+def add_fit_overlay(fig, x, total, peaks, *, name="Peak fit", color=SERIES_COLORS[1], dash="solid"):
+    fig.add_scatter(x=x.tolist(), y=total.tolist(), name=name, mode="lines",
+                    line={"color": color, "dash": dash})
+    for peak in peaks:
+        low, high = peak["window"]
+        fig.add_vrect(x0=low, x1=high, fillcolor=color, line_width=0, opacity=0.10)
+
+
 def result_table(headers, rows, *, compact_columns=()):
     columns = [dict(name=key, field=key, label=label) for key, label in headers.items()]
     for column in columns:
