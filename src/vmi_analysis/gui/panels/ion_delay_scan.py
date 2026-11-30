@@ -5,18 +5,21 @@ import json
 from pathlib import Path
 import sys
 
+import numpy as np
+import plotly.graph_objects as go
 from nicegui import ui
 
-from vmi_analysis.ion_delay_scan import CSV_NAME, FIGURE_NAME, validate
+from vmi_analysis.ion_delay_scan import CSV_NAME, ENERGY_LABEL, FIGURE_NAME, validate
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
+from ..centroid_plots import _style, plot_options
 from ..jobs import Job
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
-from .ion_pipeline import _capture_progress
+from .ion_pipeline import _capture_progress, delay_ticks
 from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
 
 
@@ -87,6 +90,75 @@ def agent_operations():
     return (PanelOperation(SETTINGS_KEY, description, prepare, (JOB_NAME,), outputs=("scan_csv", "scan_plot")),)
 
 
+def time_ticks(low, high, zero_mm):
+    positions_mm, labels = delay_ticks(low - zero_mm, high - zero_mm)
+    return [position + zero_mm for position in positions_mm], labels
+
+
+def scan_figure(rows, zero_mm):
+    positions_mm = [float(row["delay_mm"]) for row in rows]
+    energies = [float(row["mean_energy_proxy"]) if row["mean_energy_proxy"] else None for row in rows]
+    figure = go.Figure(go.Scatter(
+        x=positions_mm, y=energies, mode="lines+markers", connectgaps=False,
+        customdata=[[row["folder"], float(row["delay_ps"]), row["count"]] for row in rows],
+        hovertemplate="%{customdata[0]}<br>%{x:.6g} mm · %{customdata[1]:.6g} ps"
+                      "<br>Mean kinetic-energy proxy %{y:.6g}<br>N = %{customdata[2]}<extra></extra>",
+    ))
+    figure.add_scatter(x=[None], y=[None], xaxis="x2", hoverinfo="skip", showlegend=False)
+    _style(figure, "")
+    low, high = min(positions_mm), max(positions_mm)
+    padding = (high - low) * 0.06 or MM_PER_PS
+    bounds = [low - padding, high + padding]
+    tickvals, ticktext = time_ticks(*bounds, zero_mm)
+    figure.update_layout(
+        height=460, margin=dict(l=75, r=30, t=70, b=65),
+        xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, automargin=True),
+        xaxis2=dict(side="bottom", title_text="Delay time (ps)", overlaying="x", matches="x",
+                    showgrid=False, tickmode="array", tickvals=tickvals, ticktext=ticktext, automargin=True),
+        yaxis=dict(title_text=ENERGY_LABEL, automargin=True),
+    )
+    if all(energy is None for energy in energies):
+        figure.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
+                              text="No gated momentum measurements")
+    return figure
+
+
+def scan_plot(rows):
+    if not rows:
+        return
+    zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
+    chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
+
+    def update_ticks(event):
+        tickvals, ticktext = time_ticks(*event.args, zero_mm)
+        chart.run_plot_method("relayout", {"xaxis2.tickvals": tickvals, "xaxis2.ticktext": ticktext})
+
+    chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
+        if (event && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
+            emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
+        }}
+    }}""")
+
+
+def momentum_figure(row, edges, counts):
+    energy = row["mean_energy_proxy"]
+    value = f"{float(energy):.6g} (momentum a.u. squared)" if energy else "unavailable"
+    figure = go.Figure(go.Heatmap(
+        x=edges.tolist(), y=edges.tolist(), z=counts.tolist(), colorscale="Viridis", zmin=0,
+        colorbar=dict(title="Counts per bin"),
+        hovertemplate="pₓ %{x:.6g} a.u.<br>pᵧ %{y:.6g} a.u.<br>%{z:,} counts<extra></extra>",
+    ))
+    _style(figure, "")
+    figure.update_layout(height=550, margin=dict(l=65, r=35, t=25, b=55))
+    figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain")
+    figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1)
+    if not int(row["count"]):
+        figure.add_annotation(x=0, y=0, showarrow=False, text="No hits in the TOF gate", font=dict(color="white"))
+    title = (f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
+             f" · N = {int(row['count']):,} · Mean kinetic-energy proxy = {value}")
+    return title, figure
+
+
 def show_results(job):
     output = shared.checked_path(job.extra["output"])
     table = output / CSV_NAME
@@ -104,11 +176,14 @@ def show_results(job):
             open_folder_button(output, "Open output folder")
     with theme.panel_card():
         theme.form_section("Mean kinetic-energy proxy across the scan")
-        zoomable_image(file_url(output / FIGURE_NAME)).classes("w-full max-w-5xl")
+        scan_plot(rows)
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
         if not rows:
             return
+        settings = job.extra.get("panel_form", {})
+        if "tof_low" in settings and "tof_high" in settings:
+            ui.label(f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns").classes("vmi-caption")
         labels = {index: f"{float(row['delay_ps']):.6g} ps · {float(row['delay_mm']):.6g} mm · {row['folder']}"
                   for index, row in enumerate(rows)}
         selected = next((i for i, row in enumerate(rows) if row["status"] == "OK"), 0)
@@ -120,7 +195,15 @@ def show_results(job):
             preview.clear()
             with preview:
                 if row["image"]:
-                    zoomable_image(file_url(output / row["image"])).classes("w-full max-w-3xl")
+                    image_path = shared.checked_path(output / row["image"])
+                    histogram = shared.checked_path(image_path.with_suffix(".npz"))
+                    if histogram.is_file():
+                        with np.load(histogram, allow_pickle=False) as data:
+                            title, figure = momentum_figure(row, data["edges"], data["counts"])
+                        ui.label(title).classes("vmi-caption")
+                        ui.plotly(plot_options(figure)).classes("w-full max-w-4xl")
+                    else:
+                        zoomable_image(file_url(image_path)).classes("w-full max-w-3xl")
                 else:
                     ui.label(row["status"]).classes("vmi-caption")
 

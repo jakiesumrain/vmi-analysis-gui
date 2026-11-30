@@ -2573,19 +2573,6 @@ choose two peaks, view their ratio, and switch between linear and log
 scales. Delay-line position is in mm, with a displayed conversion of
 0.15 mm per ps.
 
-\subsection{Ion Delay Scan}
-
-Choose the scan root, enter an inclusive TOF gate in ns, and provide the ion
-mass, detector center, and detector scale. The panel uses the same delay
-folders and LUNA settings as Ion Pipeline. Each momentum map shows the delay
-position, delay time, hit count, and the mean kinetic-energy proxy
-$3\sum_i(p_{x,i}^2+p_{y,i}^2)/(4N)$ in squared atomic units of momentum.
-The scan plot shows time in ps on the bottom axis and position in mm on the
-top axis. Time is the position minus the specified zero-delay position,
-divided by 0.15 mm per ps. Empty gates leave gaps in the trace. Each run
-exports the summary CSV and PNG plots.
-
-
 \subsection{Live TPX3 and fallback tools}
 
 Install the optional receiver with \code{uv sync --extra live}. In local

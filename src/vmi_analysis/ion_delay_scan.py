@@ -135,7 +135,10 @@ def run(root, output, options):
     with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
         for completed, (row, distribution) in enumerate(executor.map(process, enumerate(points, 1)), 1):
             if distribution is not None:
-                save_map(output / row["image"], row, *distribution, options)
+                image_path = output / row["image"]
+                edges, counts = distribution
+                np.savez_compressed(image_path.with_suffix(".npz"), edges=edges, counts=counts)
+                save_map(image_path, row, edges, counts, options)
             rows.append(row)
             print(f"  {row['folder']}: {row['status']}", flush=True)
             print(f"Delay positions processed: {completed}/{len(points)}", flush=True)
