@@ -12,7 +12,7 @@ import plotly.graph_objects as go
 from nicegui import ui
 
 from vmi_analysis.centroiding.plot_data import load_plot_data
-from vmi_analysis.pes import BASELINE_PARAMETERS, evaluate_fit_for_plot
+from vmi_analysis.pes import BASELINE_PARAMETERS, evaluate_fit_for_plot, same_peak_window
 from vmi_analysis.pes_shots import peak_windows
 
 from .. import theme
@@ -21,37 +21,73 @@ from ..shared import checked_path
 from .pes_result_display import (UncertaintyPoint, display_number, percentile_interval, result_table,
                                  show_peak_plots)
 
-FIT_SCHEMA = "pyabel-checkpoint-fit-1"
+FIT_SCHEMA = "pyabel-checkpoint-fit-2"
+SINGLE_FIT_SCHEMA = "pyabel-checkpoint-fit-1"
 RESULT_COLUMNS = ("kind", "quantity", "order", "peak", "peak_name", "x", "lower", "upper", "value", "se",
                   "ci_lower", "ci_upper", "valid_replicates")
 
 
 def read_checkpoint_fit(path, *, context=None):
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(record, dict) or record.get("schema") != FIT_SCHEMA:
+    archive = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(archive, dict) or archive.get("schema") not in (FIT_SCHEMA, SINGLE_FIT_SCHEMA):
         raise ValueError("Choose a PyAbel checkpoint fit results file.")
-    if context is not None and record.get("context") != context:
+    if context is not None and archive.get("context") != context:
         raise ValueError("The fit file belongs to a different checkpoint or inversion settings.")
-    return record
+    if archive["schema"] == SINGLE_FIT_SCHEMA:
+        old = {key: value for key, value in archive.items() if key not in ("schema", "context")}
+        archive = dict(schema=FIT_SCHEMA, context=archive.get("context"), fits=[old])
+    if not isinstance(archive.get("fits"), list) or not archive["fits"]:
+        raise ValueError("The fit results file contains no saved fits.")
+    for record in archive["fits"]:
+        _fit_arrays(record)
+    return archive
+
+
+def checkpoint_archive_peaks(archive):
+    windows = []
+    for record in archive["fits"]:
+        for peak in record["peaks"]:
+            if not any(same_peak_window(peak, saved) for saved in windows):
+                windows.append(dict(peak, peak=len(windows) + 1))
+    return windows
 
 
 def save_checkpoint_fit(path, context, model, result):
     if path.suffix.lower() != ".json":
         raise ValueError("Choose a .json fit results file.")
-    if path.exists():
-        read_checkpoint_fit(path, context=context)
+    archive = (read_checkpoint_fit(path, context=context) if path.exists()
+               else dict(schema=FIT_SCHEMA, context=context, fits=[]))
     x, _, background, _, _, peaks = result
-    record = dict(schema=FIT_SCHEMA, context=context, baseline=model, fit_x=x.tolist(),
-                  background=background.tolist(), peaks=peaks)
+    record = dict(baseline=model, fit_x=x.tolist(), background=background.tolist(),
+                  peaks=[dict(peak) for peak in peaks])
+    _fit_arrays(record)
+    existing = [peak for fit in archive["fits"] for peak in fit["peaks"]]
+    added = renamed = 0
+    for peak in record["peaks"]:
+        matches = [saved for saved in existing if same_peak_window(peak, saved)]
+        if not matches:
+            added += 1
+            existing.append(peak)
+        elif "name" in peak and any(saved.get("name", "") != peak["name"] for saved in matches):
+            for saved in matches:
+                saved["name"] = peak["name"]
+            renamed += 1
+        elif "name" not in peak and matches[0].get("name"):
+            peak["name"] = matches[0]["name"]
+    if not (added or renamed):
+        return added, renamed
+    if added:
+        # Retain the full component model for the residuals, even when only some windows are new.
+        archive["fits"].append(record)
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".pyabel-fit-", dir=path.parent) as folder:
         pending = Path(folder) / "fit.json"
-        pending.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        pending.write_text(json.dumps(archive, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         pending.replace(path)
+    return added, renamed
 
 
-def load_checkpoint_fit(path, context, energy, intensity):
-    record = read_checkpoint_fit(path, context=context)
+def _fit_arrays(record):
     try:
         x, background = (np.asarray(record[key], dtype=float) for key in ("fit_x", "background"))
         peaks = record["peaks"]
@@ -59,9 +95,6 @@ def load_checkpoint_fit(path, context, energy, intensity):
         if (model not in BASELINE_PARAMETERS or x.ndim != 1 or len(x) < 2 or background.shape != x.shape
                 or not np.isfinite(x).all() or not np.isfinite(background).all() or np.any(np.diff(x) <= 0)
                 or not isinstance(peaks, list) or not peaks):
-            raise ValueError
-        positions = np.searchsorted(energy, x)
-        if np.any(positions >= len(energy)) or not np.array_equal(energy[positions], x):
             raise ValueError
         peak_windows(peaks)
         for peak in peaks:
@@ -71,12 +104,23 @@ def load_checkpoint_fit(path, context, energy, intensity):
                     or peak["gaussian_fwhm"] <= 0 or peak["lorentzian_fwhm"] < 0
                     or peak["window"] != [center - fwhm / 2, center + fwhm / 2]):
                 raise ValueError
+        return model, x, background, peaks
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("The fit file has invalid peak or spectrum records.") from exc
+
+
+def load_checkpoint_fits(path, context, energy, intensity):
+    fits = []
+    for record in read_checkpoint_fit(path, context=context)["fits"]:
+        model, x, background, peaks = _fit_arrays(record)
+        positions = np.searchsorted(energy, x)
+        if np.any(positions >= len(energy)) or not np.array_equal(energy[positions], x):
+            raise ValueError("The fit file contains coordinates outside the current native spectrum.")
         grid, total, _, components = evaluate_fit_for_plot(x, background, peaks)
         native = np.searchsorted(grid, x)
         fitted = total[native]
-        return model, (x, fitted, background, components[:, native], intensity[positions] - fitted, peaks)
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("The fit file has invalid peak or spectrum records.") from exc
+        fits.append((model, (x, fitted, background, components[:, native], intensity[positions] - fitted, peaks)))
+    return fits
 
 
 def _result_rows(meta, arrays):

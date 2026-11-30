@@ -15,7 +15,10 @@ from nicegui import Client, ui
 from vmi_analysis.centroiding.plot_data import load_plot_data
 from vmi_analysis.gui.jobs import JobManager
 from vmi_analysis.gui.panels import pes as panel
-from vmi_analysis.gui.panels.pes_shot_results import load_checkpoint_fit, save_checkpoint_fit, show_shot_results
+from vmi_analysis.gui.panels.pes_shot_results import (
+    SINGLE_FIT_SCHEMA, checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
+    save_checkpoint_fit, show_shot_results,
+)
 from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, main as image_main
 from vmi_analysis.pes_shots import bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities
 
@@ -176,12 +179,12 @@ class PyAbelBootstrapTests(unittest.TestCase):
         peak.update(name="Xe", window=[center - half, center + half])
         saved = self.root / "fit.json"
         save_checkpoint_fit(saved, meta, "None", result)
-        model, reopened = load_checkpoint_fit(saved, meta, x, y)
+        [(model, reopened)] = load_checkpoint_fits(saved, meta, x, y)
         self.assertEqual(model, "None")
         self.assertEqual(reopened[-1], [peak])
         np.testing.assert_allclose(reopened[4], result[4], atol=1e-12)
         with self.assertRaisesRegex(ValueError, "different checkpoint"):
-            load_checkpoint_fit(saved, dict(meta, alpha=2), x, y)
+            load_checkpoint_fits(saved, dict(meta, alpha=2), x, y)
         client = Client(ui.page("/_test_pyabel_shot_result"))
         self.addCleanup(client.delete)
         job = panel.Job(panel.SHOTS_JOB_NAME, status="done", extra={panel.SHOTS_RESULT: str(output)})
@@ -197,6 +200,36 @@ class PyAbelBootstrapTests(unittest.TestCase):
                           charts[2].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
             selector.value = "se"
             self.assertIn("error_y", charts[0].update_figure.call_args.args[0]["data"][0])
+
+    def test_fit_archive_appends_windows_renames_and_upgrades_single_fit_files(self):
+        meta, _ = load_plot_data(self.pooled)
+        x = np.linspace(0, 10, 201)
+        y = 3 * np.exp(-((x - 3) / .3) ** 2) + 4 * np.exp(-((x - 7) / .4) ** 2)
+        together = fit_peaks(x, y, [1, 9], [PeakGuess("Gaussian", 3, .6), PeakGuess("Gaussian", 7, .7)], "None")
+        first, second = together[-1]
+        for peak in first, second:
+            center, half = peak["center"], peak["fwhm"] / 2
+            peak["window"] = [center - half, center + half]
+        saved = self.root / "archive.json"
+        saved.write_text(json.dumps(dict(schema=SINGLE_FIT_SCHEMA, context=meta, baseline="None",
+                                         fit_x=together[0].tolist(), background=together[2].tolist(),
+                                         peaks=[dict(first, name="First")])), encoding="utf-8")
+        self.assertEqual(len(load_checkpoint_fits(saved, meta, x, y)), 1)
+        self.assertEqual(save_checkpoint_fit(saved, meta, "None", together), (1, 0))
+        archive = read_checkpoint_fit(saved, context=meta)
+        self.assertEqual([peak.get("name", "") for peak in checkpoint_archive_peaks(archive)], ["First", ""])
+        self.assertEqual([peak["peak"] for peak in checkpoint_archive_peaks(archive)], [1, 2])
+        self.assertEqual(len(archive["fits"]), 2)
+        _, restored = load_checkpoint_fits(saved, meta, x, y)[1]
+        np.testing.assert_allclose(restored[4], together[4], atol=1e-12)
+        before = saved.read_bytes()
+        self.assertEqual(save_checkpoint_fit(saved, meta, "None", together), (0, 0))
+        self.assertEqual(saved.read_bytes(), before)
+        first["name"] = "Renamed"
+        self.assertEqual(save_checkpoint_fit(saved, meta, "None", together), (0, 1))
+        archive = read_checkpoint_fit(saved, context=meta)
+        self.assertEqual([fit["peaks"][0]["name"] for fit in archive["fits"]], ["Renamed", "Renamed"])
+        self.assertEqual(len(checkpoint_archive_peaks(archive)), 2)
 
     def test_panel_builds_with_both_input_modes(self):
         client = Client(ui.page("/_test_pyabel_shot_panel"))
@@ -253,16 +286,25 @@ class PyAbelBootstrapTests(unittest.TestCase):
             asyncio.run(callbacks["Fit peaks"]())
             callbacks["Save fit results"]()
             self.assertTrue(Path(store["pes.checkpoint_fit_file"]).is_file())
+            notify.assert_called_once_with("Saved fit results · added 1 · renamed 0", type="positive")
+            upper = next(element for element in client.elements.values()
+                         if getattr(element, "label", None) == "Fit X max (eV)")
+            upper.value = 7
+            asyncio.run(callbacks["Fit peaks"]())
+            callbacks["Save fit results"]()
             self.assertNotIn("Open fit results", callbacks)
             callbacks["keydown.enter"]()
+            saved_fits = next(element for element in client.elements.values()
+                              if isinstance(element, ui.select) and element.label == "Inspect saved fit")
+            self.assertEqual(len(saved_fits.options), 2)
+            saved_fits.value = 0
             callbacks["Calculate uncertainties"]()
             self.assertEqual([job.name for job in jobs], [panel.JOB_NAME, panel.SHOTS_JOB_NAME])
             meta, _ = load_plot_data(jobs[-1].extra[panel.SHOTS_RESULT])
-            self.assertEqual(len(meta["peaks"]), 1)
+            self.assertEqual(len(meta["peaks"]), 2)
             self.assertEqual(meta["bootstrap"]["replicates"], 3)
             self.assertTrue(any(element.text == "Download uncertainty CSV" for element in client.elements.values()
                                 if isinstance(element, ui.button)))
-            notify.assert_called_once_with("Saved the fit results.", type="positive")
             saved = Path(store["pes.checkpoint_fit_file"])
             path_field = next(element for element in client.elements.values()
                               if getattr(element, "label", None) == "Fit results file (.json)")

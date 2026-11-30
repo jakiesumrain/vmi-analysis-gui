@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from math import isclose
 from pathlib import Path
 
 import abel
@@ -328,6 +329,10 @@ def fit_peaks(x, y, region, guesses=(), baseline="Constant", *, auto_profile="Ga
                          gaussian_fwhm=sigma * scale * span, lorentzian_fwhm=2 * gamma * span,
                          bound=bool(np.any(fit.active_mask[part]))))
     return x, total, background * yscale, np.asarray(components) * yscale, y - total, rows
+
+
+def same_peak_window(first, second):
+    return all(isclose(first[key], second[key], rel_tol=1e-9, abs_tol=1e-9) for key in ("center", "fwhm"))
 
 
 def evaluate_fit_for_plot(x, background, peaks):

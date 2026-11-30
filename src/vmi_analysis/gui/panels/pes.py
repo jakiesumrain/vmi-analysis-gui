@@ -32,7 +32,8 @@ from ..workflow import PES_UNIFORM_PREFIXES
 from .common import (GENERATED, REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid,
                      confirm_clear_outputs, field_grid, num_input, path_input, persist)
 from .pes_result_display import display_number, result_table
-from .pes_shot_results import load_checkpoint_fit, read_checkpoint_fit, save_checkpoint_fit, show_shot_results
+from .pes_shot_results import (checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
+                               save_checkpoint_fit, show_shot_results)
 from .picker import LocalFilePicker
 
 JOB_NAME = "PES"
@@ -1196,7 +1197,6 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
         for result in results.values():
             for peak in result[-1]:
                 center, half = peak["center"], peak["fwhm"] / 2
-                peak.setdefault("name", "")
                 peak.setdefault("window", [center - half, center + half])
         if state.get("fit_context"):
             state["checkpoint_fit"] = next(iter(results.values())), model
@@ -1217,8 +1217,11 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             path = fit_file_path(write=True)
             result, model = state["checkpoint_fit"]
             with jobs.write_access([path]):
-                save_checkpoint_fit(path, state["fit_context"], model, result)
-            ui.notify("Saved the fit results.", type="positive")
+                added, renamed = save_checkpoint_fit(path, state["fit_context"], model, result)
+            if added or renamed:
+                ui.notify(f"Saved fit results · added {added} · renamed {renamed}", type="positive")
+            else:
+                ui.notify("All fitted peaks are already saved in this file.", type="info")
         except (OSError, TypeError, ValueError, ResourceBusyError) as exc:
             ui.notify(str(exc), type="warning")
 
@@ -1227,10 +1230,26 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             path = fit_file_path()
             name, (_, energy, intensity) = next(iter(state["spectra"].items()))
             with jobs.preview_read_access([path]):
-                model, result = load_checkpoint_fit(path, state["fit_context"], energy, intensity)
+                fits = load_checkpoint_fits(path, state["fit_context"], energy, intensity)
             fit_display.clear()
             with fit_display:
-                present_fits({name: result}, model)
+                if len(fits) == 1:
+                    model, result = fits[0]
+                    present_fits({name: result}, model)
+                else:
+                    labels = {index: f"{index + 1}. {result[0][0]:.6g} to {result[0][-1]:.6g} {state['units']}"
+                              for index, (_, result) in enumerate(fits)}
+                    selected = ui.select(labels, value=len(fits) - 1, label="Inspect saved fit").props("outlined dense")
+                    inspection = ui.column().classes("w-full")
+
+                    def show_selected():
+                        model, result = fits[selected.value]
+                        inspection.clear()
+                        with inspection:
+                            present_fits({name: result}, model)
+
+                    selected.on_value_change(show_selected)
+                    show_selected()
         except (OSError, ValueError, ResourceBusyError) as exc:
             ui.notify(str(exc), type="warning")
 
@@ -1246,7 +1265,8 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
     def show_fits(results, model):
         ui.label(f"Fit coordinates in {state['units']} · unweighted least squares").classes("vmi-caption")
         peaks = [peak for result in results.values() for peak in result[-1]]
-        rows = [dict(spectrum=name, **row, peak_name=row["name"]) for name, result in results.items() for row in result[-1]]
+        rows = [dict(spectrum=name, **row, peak_name=row.get("name", ""))
+                for name, result in results.items() for row in result[-1]]
         unit = state["units"]
         fields = [("spectrum", "Spectrum"), ("peak", "Peak"), ("peak_name", "Peak name"),
                   ("profile", "Profile"), ("center", f"Center ({unit})"), ("fwhm", f"FWHM ({unit})"),
@@ -1375,6 +1395,9 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             if state["fit_busy"]:
                 raise ValueError("Wait for the current fit to finish.")
             peaks = fitted[0][-1] if fitted else []
+            if (fit_file.value or "").strip() and (path := fit_file_path()).exists():
+                with jobs.preview_read_access([path]):
+                    peaks = checkpoint_archive_peaks(read_checkpoint_fit(path, context=state["fit_context"]))
             settings = {key: field.value for key, field in shot_fields.items()}
             shots_view.attach(jobs.submit(shot_bootstrap_job(jobs, parent, peaks, **settings)))
         except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
@@ -1406,7 +1429,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                          results_builder=lambda job: show_shot_results(jobs, job, SHOTS_RESULT, _scientific_plot))
     with theme.panel_card() as shots_card:
         theme.form_section("Shot-bootstrap uncertainties")
-        ui.label("Calculates pointwise uncertainties and uses any fitted FWHM windows shown above. "
+        ui.label("Uses all FWHM windows in the selected fit results file. Without a saved file, it uses the current fit. "
                  "Each draw reruns the current spectrum’s PyAbel inversion.").classes("vmi-subtitle")
         with field_grid():
             shot_fields = {
