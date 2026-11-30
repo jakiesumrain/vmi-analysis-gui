@@ -17,7 +17,7 @@ from vmi_analysis.gui.jobs import JobManager
 from vmi_analysis.gui.panels import pes as panel
 from vmi_analysis.gui.panels.pes_shot_results import load_checkpoint_fit, save_checkpoint_fit, show_shot_results
 from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, main as image_main
-from vmi_analysis.pes_shots import bootstrap_settings, index_checkpoint, main, observables, shot_multiplicities
+from vmi_analysis.pes_shots import bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities
 
 
 class PyAbelBootstrapTests(unittest.TestCase):
@@ -160,6 +160,9 @@ class PyAbelBootstrapTests(unittest.TestCase):
         self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())
         with self.assertRaisesRegex(ValueError, "cannot exceed"):
             panel.shot_bootstrap_job(manager, parent, self.peaks, block_length=6)
+        windows = peak_windows([dict(self.peaks[0], peak=3), dict(center=2, window=[1, 3], peak=4)])
+        self.assertEqual([peak["peak"] for peak in windows], [4, 3])
+        self.assertEqual(peak_windows(windows), windows)
 
     def test_result_display_and_checkpoint_fit_roundtrip(self):
         output = self.root / "bootstrap.npz"

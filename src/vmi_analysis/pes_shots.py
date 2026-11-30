@@ -124,17 +124,19 @@ def peak_windows(peaks):
     if not isinstance(peaks, (list, tuple)):
         raise ValueError("Supply a list of peak windows.")
     result = []
-    for peak in peaks:
+    for index, peak in enumerate(peaks, 1):
         try:
             center = float(peak["center"])
             low, high = map(float, peak["window"])
             name = peak.get("name") or ""
-            if not (np.isfinite([low, center, high]).all() and low < center < high and isinstance(name, str)):
+            number = peak.get("peak", index)
+            if not (np.isfinite([low, center, high]).all() and low < center < high and isinstance(name, str)
+                    and type(number) is int and number > 0):
                 raise ValueError
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError("Each peak needs finite lower, center, and upper coordinates and an optional name.") from exc
-        result.append(dict(center=center, window=[low, high], name=name.strip()))
-    return [dict(peak, peak=index) for index, peak in enumerate(sorted(result, key=lambda peak: peak["center"]), 1)]
+        result.append(dict(peak=number, center=center, window=[low, high], name=name.strip()))
+    return sorted(result, key=lambda peak: peak["center"])
 
 
 def _window_integral(x, values, bounds):

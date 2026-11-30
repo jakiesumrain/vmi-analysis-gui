@@ -37,6 +37,7 @@ from .picker import LocalFilePicker
 
 JOB_NAME = "PES"
 SHOTS_JOB_NAME = "PES (PyAbel shot bootstrap)"
+JOB_NAMES = (JOB_NAME, SHOTS_JOB_NAME)
 SHOTS_OPERATION = "pes_shot_bootstrap"
 SHOTS_RESULT = "pes_shot_uncertainties"
 CHECKPOINT_SUFFIXES = (".h5", ".hdf5", ".hdf")
@@ -600,7 +601,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
 
     def clear():
         results = [job.extra[key] for job in jobs.jobs()
-                   if job.name in (JOB_NAME, SHOTS_JOB_NAME)
+                   if job.name in JOB_NAMES
                    for key in ("pes_spectra", SHOTS_RESULT) if key in job.extra]
         confirm_clear_outputs(results, "Delete generated PyAbel spectra and shot-bootstrap results from this session?",
                               on_cleared=clear_display)

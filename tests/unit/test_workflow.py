@@ -15,14 +15,14 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         manager = JobManager()
         self.addCleanup(manager.shutdown)
         running = [Job(name, status="running") for name in
-                   (gui.pes.JOB_NAME, gui.pes_julia.JOB_NAME, "Circularize")]
+                   (gui.pes.JOB_NAME, gui.pes.SHOTS_JOB_NAME, gui.pes_julia.JOB_NAME, "Circularize")]
         client = Client(ui.page("/_test_active_pes_jobs"))
         try:
             with (client, patch.object(gui, "MANAGER", manager),
                   patch.object(manager, "running", return_value=running)):
                 gui.index()
             labels = [element.text for element in client.elements.values() if isinstance(element, ui.label)]
-            self.assertIn("PES (PyAbel) · PES (PBASEX) · Circularize", labels)
+            self.assertIn("PES (PyAbel) · PES (PyAbel bootstrap) · PES (PBASEX) · Circularize", labels)
         finally:
             client.delete()
 
