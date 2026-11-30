@@ -10,7 +10,7 @@ All source paths below are relative to [`src/vmi_analysis`](../src/vmi_analysis/
 | --- | --- | --- |
 | Workbench and views | `gui/app.py`, `gui/panels/`, `gui/theme.py`, `gui/assets/` | Forms, plots, panel navigation, approvals, and rendering. |
 | Panel contract | `gui/agent_panels.py`, `gui/panel_operations.py` | Operation discovery, request validation, artifact discovery, and approved-run measurements. |
-| Interactive Agent | `agent_backend.py`, `gui/panels/agent.py`, `gui/assets/agent_panels.js` | Pi RPC session, tool requests, streamed messages, proposal review, and cleanup. |
+| Interactive Agent | `agent_backend.py`, `agent_history.py`, `gui/agent_api.py`, `gui/panels/agent.py` | Pi RPC sessions, saved chats and projects, provider connection, proposal review, and cleanup. |
 | Job execution | `gui/jobs.py`, `gui/resources.py`, `gui/job_sandbox.py` | Queue, owner checks, resource reservations, process launch, cancellation, and terminal state. |
 | Shared deployment | `gui/shared.py`, `gui/workspace_io.py` | Accounts, request policy, per-user settings, and protected file access. |
 | Reviewed Python | `gui/analysis_runs.py`, `gui/analysis_definition.py`, `analysis_worker.py`, `analysis_container.py` | Approved script snapshots, run records, artifact handling, and saved analysis forms. |
@@ -21,14 +21,20 @@ All source paths below are relative to [`src/vmi_analysis`](../src/vmi_analysis/
 ![Manual and Agent entry points converge at the panel builder, then share the scheduler and results](assets/execution.svg)
 
 1. A manual form invokes the panel's job builder. An Agent request uses `vmi_panel` and `PanelRegistry.prepare` to call the same builder with named parameters. The builder validates input and creates an unsubmitted `Job` with its CLI arguments, working directory, resolved form snapshot, and output references.
-2. The Agent's proposal presents the resolved run for review. Its submission happens after the user approves. A `PanelView` can bind permitted edits and rebuild against the original plot or run. Trig Calibration and PES also support reviewed interactive fitting in the web process.
+2. The Agent's proposal presents the resolved run for review. Its submission happens after the user approves. A `PanelView` can bind permitted edits and rebuild against the original plot or run. The same contract supports interactive actions such as Trig Calibration fitting, Ion momenta gates and reconstruction, and Live TPX3 receiver control.
 3. `JobManager.submit` records ownership and checks paths in shared mode. It queues the job and reserves input, output, and exclusive resources. Reads can overlap with reads. Conflicting writes wait. A workflow reserves all of its stages for the run.
 4. The runner starts the scientific subprocess and collects logs, progress, and terminal status. Cancellation stops the process tree. A workflow stage can provide a `Stage.result` for the ordinary panel to open. A `Checkpoint` can release the worker while waiting for a user decision.
 5. `JobView` renders the run. The panel reads outputs from the job snapshot so later edits to the form cannot redirect results. `attach_builder` and `adopt_agent_form` restore Agent-approved settings when the view attaches and preserve subsequent manual edits.
 
 ## Agent requests and evidence
 
-The browser Agent panel talks to the Pi RPC process through `AgentSession`. `vmi_panel` exposes `describe`, `propose`, `status`, `wait`, `inspect`, and `measure`. Inspection uses a `PanelInspection` tied to one browser tab. Exact measurements require a supported completed run visible to the current account. See the [capability matrix](agent-first-design.md#agent-capabilities).
+The browser Agent panel talks to the Pi RPC process through `AgentSession`. The launcher appends the VMI Analysis Agent identity and workbench instructions to Pi's system prompt. `vmi_panel` exposes `describe`, `propose`, `status`, `wait`, `inspect`, and `measure`. Inspection uses a `PanelInspection` tied to one browser tab. Exact measurements require a supported completed run visible to the current account. See the [capability matrix](agent-first-design.md#agent-capabilities).
+
+## Scientific handoffs
+
+- Circularize checkpoint export writes an integer NumPy histogram and a paired HDF5 file with corrected event coordinates, a complete processed-shot roster, and explicit histogram bin edges. PES → PBASEX uses the integer image for Poisson errors or the HDF5 checkpoint for shot-bootstrap errors.
+- PES → PBASEX is local-only. The Python runner launches Julia through the bridge script and links the selected PBASEX-Julia checkout into an environment under the GUI cache. A saved fit archive carries the FWHM windows and inversion settings for uncertainty analysis or a bootstrap block-length diagnostic.
+- The timewalk calibration workflow chains each LUNA statistics HDF5 into the next dump. It keeps the stage outputs and publishes the final master path. Optional target stages produce a separate seeded dump and corrected output. Ion TOF and Ion momenta select science dumps and corrected targets for their latest-dump shortcuts.
 
 The Agent's ordinary shell and file tools run inside its own session. A reviewed Python analysis takes a separate route through the queue and runs a saved script snapshot. The run record stores the script digest, input references and file metadata, parameters, runtime, logs, and outputs. A saved analysis form describes fields and result views for the approved script. The app renders those declarations with its own controls.
 

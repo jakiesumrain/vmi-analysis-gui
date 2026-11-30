@@ -39,7 +39,7 @@ The **TPX3 Dump → Ion TOF** workflow (`ion_dump_to_tof`) passes the exact plan
 Centroiding job ID. It requires the histogram shape, center, and both output
 paths. Set `coordinate_correction` to `none` to keep measured coordinates
 without a calibration file. With `circularize`, the default, the operation uses
-the same radial continuation as image correction. The HDF5 output includes
+the same radial continuation and optional radial reassignment as image correction. The HDF5 output includes
 successfully processed zero-hit shots. The NumPy output contains unweighted
 integer counts. See [Circularize in the user manual](manual.pdf).
 
@@ -48,6 +48,11 @@ order and an output path for the master HDF5. It uses the same dump options
 for each recording. The review shows the exact seed and output for each
 stage. An optional target is dumped with the master as its seed and corrected
 using the LUT in that target dump, which includes the target's statistics.
+Individual calibration stages reopen in **Build timewalk calibration**. The
+**Use latest dump from TPX3 Dump** shortcuts select science dumps or
+corrected targets. Ion momenta reconstruction requires user-supplied detector
+geometry, ion mass, and zero-momentum TOF. Its optional higher-order
+coefficients default to zero.
 
 ## Review and inspect a run
 

@@ -2690,10 +2690,11 @@ from the point of view of the detector. Plot \code{energy} against
 \section{Command-line reference}
 \label{sec:cli}
 
-Every stage is a standalone program. Run it from the repository root with
+Run the batch analysis modules from the repository root with
 \code{uv run python -\allowbreak{}m <module> -\allowbreak{}-\allowbreak{}help} to see all options, or with the
-virtual-environment interpreter directly. The interface only adds a web form,
-job control, and result display; it never passes a configuration file.
+virtual-environment interpreter directly. The GUI submits batch jobs with
+explicit arguments from the approved settings. Plot selections and
+interactive operations such as Trig Calibration fitting run in the workbench.
 
 \begin{center}
 \footnotesize
@@ -2744,6 +2745,7 @@ The current PES and Ion panels use the following command-line modules.
 Run each command with \code{--help} for its arguments and defaults.
 \begin{verbatim}
 uv run python -m vmi_analysis.pes --help
+uv run python -m vmi_analysis.pes_julia --help
 uv run python -m vmi_analysis.ion_luna --help
 uv run python -m vmi_analysis.ion_tof --help
 uv run python -m vmi_analysis.ion_momenta --help
