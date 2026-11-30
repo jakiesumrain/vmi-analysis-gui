@@ -343,9 +343,57 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             beta = chart.update_figure.call_args.args[0]["data"]
             self.assertEqual([trace["name"] for trace in beta], ["Inner", "Outer"])
             self.assertEqual([trace["y"][0] for trace in beta], [.1, .4])
+            self.assertEqual([trace["error_y"]["array"][0] for trace in beta], [.01, .04])
+            self.assertNotIn(False, [trace["error_y"].get("symmetric") for trace in beta])
+            self.assertFalse(any(isinstance(element, ui.select) for element in client.elements.values()))
             table = next(element for element in client.elements.values() if isinstance(element, ui.table))
             self.assertEqual([(row["peak"], row["peak_name"]) for row in table.rows],
                              [(1, "Outer"), (1, "Outer"), (2, "Inner"), (2, "Inner")])
+
+    def test_saved_shots_intervals_default_and_shared_standard_error_selector(self):
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / "uncertainties.csv"
+            output.write_text(
+                "kind,quantity,lower,upper,x,order,value,se,ci_lower,ci_upper,valid_replicates\n"
+                "window,yield,9,11,10,0,20,2,19,25,100\n"
+                "window,beta,9,11,10,2,0.8,0.1,0.2,0.4,100\n"
+                "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n",
+                encoding="utf-8",
+            )
+            job = Job(panel.ERROR_JOB_NAME, status="done", extra={
+                panel.RESULT: str(output), "panel_form": {"mode": "shots", "confidence": .925}, "alpha": None,
+                "peak_windows": [{"peak": 1, "name": "Xe", "center": 10}],
+            })
+            client = Client(ui.page("/_test_pbasex_percentile_display"))
+            self.addCleanup(client.delete)
+            yield_chart, beta_chart = Mock(), Mock()
+            with client, patch.object(panel, "_chart", side_effect=[yield_chart, beta_chart]):
+                panel._show_uncertainties(JobManager(), job)
+                selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
+                self.assertEqual(selector.value, "percentile")
+                self.assertIn("92.5% bootstrap percentile interval", selector.options.values())
+                for chart, values, bounds in ((yield_chart, [20], (19, 25)), (beta_chart, [.8, .1], (.2, .4))):
+                    marker, interval = chart.update_figure.call_args.args[0]["data"]
+                    self.assertEqual(list(marker["y"]), values)
+                    self.assertNotIn("error_y", marker)
+                    self.assertIn("92.5% bootstrap percentile interval", marker["hovertemplate"])
+                    self.assertEqual(marker["customdata"][0][1], f"{bounds[0]} to {bounds[1]}")
+                    self.assertEqual(len(interval["x"]), 1)
+                    self.assertAlmostEqual(interval["y"][0] - interval["error_y"]["arrayminus"][0], bounds[0])
+                    self.assertAlmostEqual(interval["y"][0] + interval["error_y"]["array"][0], bounds[1])
+                    self.assertEqual(interval["offsetgroup"], marker["offsetgroup"])
+                self.assertEqual(marker["customdata"][1][1], "unavailable")
+                selector.value = "se"
+                for chart, values, errors in ((yield_chart, [20], [2]), (beta_chart, [.8, .1], [.1, .02])):
+                    marker, = chart.update_figure.call_args.args[0]["data"]
+                    self.assertEqual(list(marker["y"]), values)
+                    self.assertEqual(list(marker["error_y"]["array"]), errors)
+
+    def test_missing_nonfinite_reversed_and_malformed_interval_endpoints(self):
+        for row in ({}, {"ci_lower": "nan", "ci_upper": "1"}, {"ci_lower": "0", "ci_upper": "inf"},
+                    {"ci_lower": "2", "ci_upper": "1"}, {"ci_lower": "unknown", "ci_upper": "1"}):
+            with self.subTest(row=row):
+                self.assertIsNone(panel._percentile_interval(row))
 
     def test_reattaching_agent_fit_preserves_saved_form_edits(self):
         job = Job(panel.FIT_JOB_NAME)
