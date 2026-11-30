@@ -506,8 +506,12 @@ def _show_uniform(energy, intensity, beta, unit, x_label, name):
     section.on_value_change(lambda event: redraw() if event.value and chart is None else None)
 
 
-def _table(headers, rows):
-    return ui.table(columns=[dict(name=key, field=key, label=label) for key, label in headers.items()],
+def _table(headers, rows, *, compact_columns=()):
+    columns = [dict(name=key, field=key, label=label) for key, label in headers.items()]
+    for column in columns:
+        if column["name"] in compact_columns:
+            column.update(classes="vmi-pbasex-fit-column", headerClasses="vmi-pbasex-fit-column")
+    return ui.table(columns=columns,
                     rows=[{"id": index, **row} for index, row in enumerate(rows)],
                     row_key="id", pagination=12).classes("w-full")
 
@@ -550,14 +554,14 @@ def _show_uncertainties(jobs, job):
     yields = []
     yield_names = []
     beta_by_peak = {}
-    peak_labels = {}
+    peaks = job.extra["peak_windows"]
     peak_index = -1
     for row in csv.DictReader(io.StringIO(content)):
         if row["kind"] != "window" or row["quantity"] == "spectrum":
             continue
         if row["quantity"] == "yield":
             peak_index += 1
-        peak = job.extra["peak_windows"][peak_index]
+        peak = peaks[peak_index]
         peak_number, center = peak["peak"], peak["center"]
         label = escape(peak.get("name") or f"Peak {peak_number}")
         value = float(row["value"] or "nan")
@@ -567,15 +571,14 @@ def _show_uncertainties(jobs, job):
             yields.append((center, *estimate))
             yield_names.append(label)
         else:
-            beta_by_peak.setdefault(peak_number, []).append((int(row["order"]), *estimate))
-            peak_labels[peak_number] = label
-        rows.append(dict(peak=peak_number,
+            beta_by_peak.setdefault(peak_index, []).append((int(row["order"]), *estimate))
+        rows.append(dict(peak=peak_number, peak_name=peak.get("name") or "—",
                          window=f"{_display(row['lower'])} to {_display(row['upper'])}",
                          quantity=f"β{row['order']}" if row["quantity"] == "beta" else "Yield",
                          value=_display(row["value"]), se=_display(row["se"]),
                          ci=f"{_display(row['ci_lower'])} to {_display(row['ci_upper'])}",
                          valid=row["valid_replicates"]))
-    headers = {"peak": "Peak", "window": f"FWHM window ({unit})", "quantity": "Quantity",
+    headers = {"peak": "Peak", "peak_name": "Peak name", "window": f"FWHM window ({unit})", "quantity": "Quantity",
                "value": "Estimate", "se": "Standard error"}
     if bootstrap:
         confidence = job.extra["panel_form"]["confidence"]
@@ -586,7 +589,8 @@ def _show_uncertainties(jobs, job):
             [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
             point_names=yield_names)))
     if beta_by_peak:
-        series = [(peak_labels[peak], points) for peak, points in beta_by_peak.items()]
+        series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
+                  for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
         orders = sorted({order for _, points in series for order, _, _ in points})
         _chart().update_figure(_plot_data(_uncertainty_figure(
             series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders)))
@@ -808,7 +812,8 @@ def build(jobs, *, status_slot, ask_agent=None):
                        [dict(peak=peak["peak"], peak_name=peak.get("name") or str(peak["peak"]),
                              profile=peak["profile"], center=_display(peak["center"]),
                              fwhm=_display(peak["fwhm"]), window=" to ".join(map(_display, peak["window"])),
-                             area=_display(peak["area"])) for peak in record["peaks"]])
+                             area=_display(peak["area"])) for peak in record["peaks"]],
+                       compact_columns=("peak_name", "profile"))
 
         def name_changed(event):
             index, value = event.args
@@ -1183,9 +1188,10 @@ def build(jobs, *, status_slot, ask_agent=None):
             if ask_agent:
                 block_view = JobView(jobs, job_name=BLOCK_JOB_NAME,
                                      results_builder=lambda job: _show_block_diagnostics(jobs, job, apply_block_length))
-                with ui.row().classes("w-full items-center gap-3"):
-                    block_view.run_button("Ask Agent about block length", on_click=request_block_length)
+                with ui.row().classes("w-full items-center justify-end gap-3"):
                     block_view.place_status()
+                    block_view.run_button("Ask Agent about block length", on_click=request_block_length) \
+                        .props("icon=smart_toy")
                 block_review = ui.column().classes("w-full gap-2")
                 block_view.place_console("Block-length diagnostic")
         uncertainty_error = error_label()

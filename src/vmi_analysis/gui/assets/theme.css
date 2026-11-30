@@ -988,6 +988,12 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
 .q-table th { color: var(--vmi-muted); font-weight: 600; font-size: 0.78rem; }
 .q-table td { color: var(--vmi-body); }
 .q-table tbody tr:hover { background: var(--vmi-canvas); }
+.q-table .vmi-pbasex-fit-column {
+  width: calc(4 * var(--vmi-space-8));
+}
+.vmi-pbasex-fit-column .q-field {
+  max-width: calc(4 * var(--vmi-space-8));
+}
 
 /* ---- status badges ---- */
 .q-badge {
