@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from nicegui import ui
 
 from vmi_analysis.ion_delay_scan import (
@@ -145,9 +146,21 @@ def scan_plot(rows):
     }}""")
 
 
-def momentum_figure(row, edges, counts, colormap, scale, limits):
+def radial_profile(edges, counts):
+    """Sum the square map bins into radial bins using their centers."""
+    centers = (edges[:-1] + edges[1:]) / 2
+    width = (edges[-1] - edges[0]) / len(centers)
+    radius = np.hypot(centers[:, None], centers)
+    indices = np.floor(radius / width).astype(np.intp)
+    totals = np.zeros(indices.max() + 1, dtype=np.int64)
+    np.add.at(totals, indices.ravel(), counts.ravel())
+    return (np.arange(len(totals)) + 0.5) * width, totals
+
+
+def momentum_figure(row, edges, counts, profile, colormap, scale, limits):
     low, high = limits
-    colorbar = dict(title="Counts per bin", thickness=14)
+    colorbar = dict(title=dict(text="Counts per bin", side="top"), thickness=10,
+                    orientation="h", len=0.52, x=0.26, xanchor="center", y=-0.22, yanchor="top")
     if scale == "log":
         positive = counts > 0
         values = counts[positive]
@@ -160,16 +173,25 @@ def momentum_figure(row, edges, counts, colormap, scale, limits):
         z = _compact_values(counts)
         zmin, zmax = limits
 
-    figure = go.Figure(go.Heatmap(
+    figure = make_subplots(rows=1, cols=2, column_widths=(0.62, 0.38), horizontal_spacing=0.12)
+    figure.add_trace(go.Heatmap(
         x=edges.tolist(), y=edges.tolist(), z=z, colorscale=colormap, zmin=zmin, zmax=zmax,
         customdata=_compact_values(counts) if scale == "log" else None, colorbar=colorbar, hoverongaps=False,
         hovertemplate=("pₓ %{x:.6g} a.u.<br>pᵧ %{y:.6g} a.u.<br>"
                        + ("%{customdata:,}" if scale == "log" else "%{z:,}") + " counts<extra></extra>"),
-    ))
+    ), row=1, col=1)
+    radius, radial_counts = profile
+    figure.add_scatter(
+        x=radius.tolist(), y=radial_counts.tolist(), mode="lines", line_shape="hvh",
+        hovertemplate="p⊥ %{x:.6g} a.u.<br>%{y:,} radial counts<extra></extra>",
+        row=1, col=2,
+    )
     _style(figure, "")
-    figure.update_layout(height=430, margin=dict(l=54, r=20, t=20, b=48), uirevision="momentum")
-    figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain")
-    figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1)
+    figure.update_layout(height=430, margin=dict(l=49, r=53, t=30, b=112), uirevision="momentum")
+    figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain", row=1, col=1)
+    figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1, row=1, col=1)
+    figure.update_xaxes(title_text="p⊥ (a.u.)", rangemode="tozero", row=1, col=2)
+    figure.update_yaxes(title_text="Counts per radial bin", side="right", rangemode="tozero", row=1, col=2)
     if not int(row["count"]):
         color = "white" if scale == "linear" else "#475569"
         figure.add_annotation(x=0, y=0, showarrow=False, text="No hits in the TOF gate", font=dict(color=color))
@@ -191,12 +213,13 @@ def momentum_card(output, row, colormap, scale):
         if not histogram.is_relative_to(output) or not histogram.is_file():
             if image_path.is_relative_to(output) and image_path.is_file():
                 zoomable_image(file_url(image_path)).classes("w-full")
-                ui.label("Color controls require saved histogram data.").classes("vmi-caption")
+                ui.label("Color controls and the radial profile require saved histogram data.").classes("vmi-caption")
             else:
                 ui.label("The saved momentum map is unavailable for this delay.").classes("vmi-caption")
             return
         with np.load(histogram, allow_pickle=False) as data:
             edges, counts = data["edges"], data["counts"]
+        profile = radial_profile(edges, counts)
         positive = counts[counts > 0]
         auto_linear = (0, max(1, int(counts.max())))
         auto_log = ((int(positive.min()), max(int(positive.max()), int(positive.min()) + 1))
@@ -208,7 +231,7 @@ def momentum_card(output, row, colormap, scale):
             maximum = num_input("Vmax (counts/bin)", None, step="any").props(f'placeholder="Auto ({limits[1]:,})"')
         warning = ui.label().classes("vmi-caption text-negative")
         warning.set_visibility(False)
-        figure = momentum_figure(row, edges, counts, colormap.value, displayed_scale, limits)
+        figure = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits)
         chart = ui.plotly(plot_options(figure)).classes("w-full")
 
         def redraw():
@@ -228,7 +251,7 @@ def momentum_card(output, row, colormap, scale):
             elif displayed_scale != scale.value:
                 limits = auto_low, auto_high
             displayed_scale = scale.value
-            updated = momentum_figure(row, edges, counts, colormap.value, displayed_scale, limits)
+            updated = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits)
             chart.update_figure(plot_options(updated))
 
         minimum.on_value_change(redraw)
@@ -329,7 +352,8 @@ def render_results(output, table, rows, settings):
             colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
             scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
                               value="linear").props("outlined dense")
-        ui.label("Leave Vmin or Vmax blank for an automatic limit. Log scale hides empty bins."
+        ui.label("Radial profiles sum the map counts by transverse momentum. "
+                 "Leave Vmin or Vmax blank for automatic color limits."
                  ).classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
             for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
