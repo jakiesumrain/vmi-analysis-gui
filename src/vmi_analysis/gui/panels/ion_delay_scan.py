@@ -9,18 +9,19 @@ import numpy as np
 import plotly.graph_objects as go
 from nicegui import ui
 
-from vmi_analysis.ion_delay_scan import CSV_NAME, ENERGY_LABEL, FIGURE_NAME, validate
+from vmi_analysis.ion_delay_scan import COLUMNS, CSV_NAME, ENERGY_LABEL, FIGURE_NAME, validate
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
 from ..centroid_plots import _style, plot_options
-from ..jobs import Job
+from ..jobs import TERMINAL, Job
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
 from .ion_pipeline import _capture_progress, delay_ticks
 from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
+from .picker import LocalFilePicker
 
 
 JOB_NAME = "Ion Delay Scan"
@@ -159,14 +160,39 @@ def momentum_figure(row, edges, counts):
     return title, figure
 
 
+def read_scan(output):
+    table = shared.checked_path(output / CSV_NAME)
+    if not table.is_relative_to(output) or not table.is_file():
+        raise ValueError(f"Select a scan run folder containing {CSV_NAME}.")
+    with table.open(encoding="utf-8", newline="") as file:
+        reader = csv.DictReader(file)
+        rows = list(reader)
+    if not rows or not set(COLUMNS).issubset(reader.fieldnames or ()):
+        raise ValueError("The saved scan CSV is empty or missing required columns.")
+    try:
+        for row in rows:
+            number(float(row["delay_mm"]))
+            number(float(row["delay_ps"]))
+            if row["mean_energy_proxy"]:
+                number(float(row["mean_energy_proxy"]))
+            if row["image"]:
+                image = Path(row["image"])
+                if image.name != row["image"] or image.suffix.lower() != ".png" or int(row["count"]) < 0:
+                    raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("The saved scan CSV contains invalid result values.") from exc
+    return table, rows
+
+
 def show_results(job):
     output = shared.checked_path(job.extra["output"])
-    table = output / CSV_NAME
-    if not table.is_file():
-        return
-    with table.open(encoding="utf-8", newline="") as file:
-        rows = list(csv.DictReader(file))
-    ui.label(f"{sum(row['status'] == 'OK' for row in rows):,} of {len(rows):,} delay positions "
+    if (output / CSV_NAME).is_file():
+        table, rows = read_scan(output)
+        render_results(output, table, rows, job.extra.get("panel_form", {}))
+
+
+def render_results(output, table, rows, settings):
+    ui.label(f"{output.name} · {sum(row['status'] == 'OK' for row in rows):,} of {len(rows):,} delay positions "
              "with gated measurements").classes("vmi-caption")
     with ui.row().classes("items-center"):
         url = file_url(table)
@@ -179,9 +205,6 @@ def show_results(job):
         scan_plot(rows)
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
-        if not rows:
-            return
-        settings = job.extra.get("panel_form", {})
         if "tof_low" in settings and "tof_high" in settings:
             ui.label(f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns").classes("vmi-caption")
         labels = {index: f"{float(row['delay_ps']):.6g} ps · {float(row['delay_mm']):.6g} mm · {row['folder']}"
@@ -196,14 +219,16 @@ def show_results(job):
             with preview:
                 if row["image"]:
                     image_path = shared.checked_path(output / row["image"])
-                    histogram = shared.checked_path(image_path.with_suffix(".npz"))
-                    if histogram.is_file():
+                    histogram = shared.checked_path((output / row["image"]).with_suffix(".npz"))
+                    if histogram.is_relative_to(output) and histogram.is_file():
                         with np.load(histogram, allow_pickle=False) as data:
                             title, figure = momentum_figure(row, data["edges"], data["counts"])
                         ui.label(title).classes("vmi-caption")
                         ui.plotly(plot_options(figure)).classes("w-full max-w-4xl")
-                    else:
+                    elif image_path.is_relative_to(output) and image_path.is_file():
                         zoomable_image(file_url(image_path)).classes("w-full max-w-3xl")
+                    else:
+                        ui.label("The saved momentum map is unavailable for this delay.").classes("vmi-caption")
                 else:
                     ui.label(row["status"]).classes("vmi-caption")
 
@@ -235,6 +260,34 @@ def build(jobs):
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
 
+    async def show_saved():
+        if view.job is not None and view.job.status not in TERMINAL:
+            ui.notify("Wait for the current scan to finish before loading saved results.", type="info")
+            return
+        start = view.job.extra["output"] if view.job else widgets["output"].value
+        chosen = await LocalFilePicker(start=start, mode="dir")
+        if not chosen or (view.job is not None and view.job.status not in TERMINAL):
+            return
+        try:
+            output = shared.checked_path(chosen)
+            table, rows = read_scan(output)
+            settings_path = shared.checked_path(output / "settings.json")
+            settings = {}
+            if settings_path.is_relative_to(output) and settings_path.is_file():
+                try:
+                    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                except (UnicodeError, json.JSONDecodeError):
+                    saved = {}
+                if isinstance(saved, dict) and all(type(saved.get(key)) in (int, float)
+                                                   for key in ("tof_low", "tof_high")):
+                    settings = saved
+            view.results.clear()
+            with view.results:
+                render_results(output, table, rows, settings)
+            view.open_console()
+        except (OSError, ValueError) as exc:
+            ui.notify(str(exc), type="warning")
+
     with theme.panel_card():
         theme.form_section("Delay scan")
         save(path_input("Dataset root (one subfolder per delay position)", browse="dir"), "input")
@@ -251,5 +304,6 @@ def build(jobs):
         ui.label(f"Both TOF limits are inclusive. Delay time = (position − zero position) / {MM_PER_PS:g} mm/ps."
                  ).classes("vmi-caption")
         with action_bar(view, "Run ion delay scan", on_click=submit):
-            pass
+            ui.button("View saved results", icon="insights",
+                      on_click=show_saved).props("flat color=secondary")
     view.place_console()
