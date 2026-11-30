@@ -2172,8 +2172,10 @@ corrected checkpoint. Fit one or more peaks in a selected interval.
   \item Enter $\alpha$ in eV per squared detector pixel if you have an
         energy calibration. The horizontal coordinate is $E=\alpha r^2$.
         With $\alpha$ blank, the plot uses detector pixel squared.
-        The same $\alpha$ applies to all images and scales the horizontal
-        coordinate only.
+        The same $\alpha$ applies to all images. PyAbel reports a signal
+        density per eV, or per detector pixel squared without $\alpha$.
+        It adjusts both axes so that integrating the spectrum over
+        corresponding windows gives the same yield.
   \item Choose an \emph{Abel method}. Hansen--Law is the default.
         Select a \emph{Maximum $\beta$ order} to extract even Legendre
         coefficients through $L=10$. The default is \emph{Off}.
@@ -2191,6 +2193,12 @@ and choose the HDF5 file exported by Circularize. PyAbel builds the pooled
 count image from the stored events and takes the center and resolution from
 the checkpoint. Set the rotation, optional $\alpha$, inversion method, and
 maximum $\beta$ order before generating the spectrum.
+
+For a checkpoint, the spectrum is in detected electrons per eV, or
+electrons per detector pixel squared without $\alpha$. Peak yields are
+integrals of this density in electrons. Generate a new pooled spectrum
+to run the density-based bootstrap. Use a new fit results file for fits
+on the new intensity scale.
 
 The original spectrum shows the total fitted curve and shades its FWHM
 windows. Review the named windows and residuals below. Save additional

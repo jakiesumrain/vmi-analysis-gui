@@ -20,6 +20,7 @@ from .settings import storage_key
 
 SCHEMA = "vmi-workflow/1"
 PES_UNIFORM_PREFIXES = {"eV": "pes.uniform_ev_", "pixel²": "pes.uniform_pixel2_"}
+PES_DENSITY_AXIS_PREFIXES = {"eV": "pes.density_ev_", "pixel²": "pes.density_pixel2_"}
 # The Julia basis determines the available Legendre orders after the spectrum runs.
 PBASEX_AXIS_KEY = re.compile(
     r"pes_julia\.(?:[xy]|beta_[1-9][0-9]*_y|uniform_(?:ev|pixel2)_(?:x|intensity_y|beta_[1-9][0-9]*_y))_(?:min|max)"
@@ -54,6 +55,10 @@ def result_fields(store):
             key = prefix + bound
             fields[key] = Field(lambda key=key: store.get(key),
                                 lambda value: value is None or _accepts_number(value))
+    for prefix in PES_DENSITY_AXIS_PREFIXES.values():
+        for bound in ("ymin", "ymax"):
+            key = prefix + bound
+            fields[key] = Field(lambda key=key: store.get(key), _accepts_limit)
     beta_axes = tuple(f"beta_{order}_y" for order in BETA_ORDERS if order)
     for key in (f"pes.{axis}_{bound}" for axis in beta_axes for bound in ("min", "max")):
         fields[key] = Field(lambda key=key: store.get(key), _accepts_limit)
@@ -61,7 +66,7 @@ def result_fields(store):
         key = prefix + "bin_width"
         fields[key] = Field(lambda key=key: store.get(key),
                             lambda value: value is None or (_accepts_number(value) and value > 0))
-        for axis in ("x", "intensity_y", *beta_axes):
+        for axis in ("x", "intensity_y", "density_y", *beta_axes):
             for bound in ("min", "max"):
                 key = f"{prefix}{axis}_{bound}"
                 fields[key] = Field(lambda key=key: store.get(key), _accepts_limit)

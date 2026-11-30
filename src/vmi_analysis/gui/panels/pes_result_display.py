@@ -7,7 +7,28 @@ import numpy as np
 import plotly.graph_objects as go
 from nicegui import ui
 
+from vmi_analysis.pes import SPECTRUM_DENSITY_VERSION
+
 from ..centroid_plots import SERIES_COLORS, _style
+
+
+def spectrum_density_units(meta):
+    x_unit = "eV" if meta.get("alpha") is not None else "detector pixel²"
+    if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
+        return "arb. units", f"arb. units × {x_unit}"
+    numerator = "electrons" if meta.get("checkpoint_stamp") else "signal"
+    return f"{numerator}/{x_unit}", numerator
+
+
+def spectrum_density_title(meta):
+    unit, numerator = spectrum_density_units(meta)
+    if unit == "arb. units":
+        quantity = "Intensity"
+    elif numerator == "electrons":
+        quantity = "dN/dE" if meta.get("alpha") is not None else "dN/d(r²)"
+    else:
+        quantity = "Signal density"
+    return f"{quantity} ({unit})"
 
 
 def add_fit_overlay(fig, x, total, peaks, *, name="Peak fit", color=SERIES_COLORS[1], dash="solid"):

@@ -11,7 +11,7 @@ from tqdm import tqdm
 
 from .centroiding.plot_data import load_plot_data, save_plot_data
 from .circularization.checkpoint import event_pixels
-from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SYMMETRY_AXES, Geometry,
+from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
                   _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
 
 DEFAULT_REPLICATES = 1000
@@ -195,12 +195,15 @@ def pooled_spectrum(path, output, rotation, settings):
     arrays = dict(r2_0=radius, x_0=energy, y_0=intensity)
     if angular is not None:
         arrays.update(beta_x_0=angular[0], moments_0=angular[1])
-    save_plot_data(output, {**settings, "images": [record], "shots": nshots, "checkpoint_stamp": stamp}, **arrays)
+    save_plot_data(output, {**settings, "images": [record], "shots": nshots, "checkpoint_stamp": stamp,
+                            "density_version": SPECTRUM_DENSITY_VERSION}, **arrays)
     print(f"[PES] {nshots:,} shots · {image.sum():,} electrons · {len(energy)} spectrum samples", flush=True)
 
 
 def bootstrap(path, output, pooled, peaks, settings):
     meta, arrays = load_plot_data(pooled)
+    if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
+        raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
     if (not meta.get("checkpoint_stamp") or Path(meta["images"][0]["path"]).resolve() != path.resolve()
             or meta["checkpoint_stamp"] != source_stamp(path)):
         raise ValueError("The corrected checkpoint changed. Generate its pooled spectrum and fit again.")

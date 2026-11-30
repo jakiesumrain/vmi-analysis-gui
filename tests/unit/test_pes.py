@@ -100,9 +100,31 @@ class SpectrumTests(unittest.TestCase):
         q2, e2, i2, _ = extract_spectrum(np.rot90(image), Geometry((32, 32), -90, 2), alpha=0.5)
         np.testing.assert_allclose(q2, q / 4)
         np.testing.assert_allclose(e2, q / 8)
-        np.testing.assert_allclose(i2, intensity)
+        np.testing.assert_allclose(i2, intensity * 8)
         with self.assertRaisesRegex(ValueError, "coverage"):
             extract_spectrum(image, Geometry((0, 32)))
+
+    def test_density_uses_first_positive_radius_and_preserves_yield_across_calibrations(self):
+        input_yield = 100_000
+        for resolution in (1, 2):
+            with self.subTest(resolution=resolution):
+                center = 64 * resolution
+                y, x = np.indices((2 * center + 1, 2 * center + 1)) - center
+                image = np.exp(-(x * x + y * y) / (2 * (14 * resolution)**2))
+                image *= input_yield / image.sum()
+                geometry = Geometry((center, center), resolution=resolution)
+                q, _, density, _ = extract_spectrum(image, geometry, method="three_point")
+                reconstructed = abel.Transform(image, method="three_point",
+                                               transform_options={"basis_dir": None}).transform
+                r, speed = abel.tools.vmi.angular_integration_3D(reconstructed)
+                self.assertEqual(r[0], 0)
+                self.assertAlmostEqual(density[0], speed[1] / (2 * r[1]) * resolution**2)
+                yield_from_q = np.trapezoid(density, q)
+                self.assertAlmostEqual(yield_from_q / input_yield, 1, delta=.001)
+                for alpha in (.01, .02):
+                    _, energy, dn_de, _ = extract_spectrum(image, geometry, alpha, method="three_point")
+                    np.testing.assert_allclose(dn_de, density / alpha)
+                    self.assertAlmostEqual(np.trapezoid(dn_de, energy), yield_from_q)
 
     def test_mixed_batch_skips_invalid_input(self):
         with tempfile.TemporaryDirectory() as folder:

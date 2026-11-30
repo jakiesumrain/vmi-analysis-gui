@@ -17,7 +17,7 @@ from plotly.subplots import make_subplots
 
 from vmi_analysis.centroiding.plot_data import load_plot_data
 from vmi_analysis.pes import (ABEL_METHODS, BASELINE_PARAMETERS, BETA_ORDERS, QUADRANT_LABELS,
-                              QUADRANT_ORDER, SYMMETRY_AXES, Geometry, PeakGuess, anisotropy_values,
+                              QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry, PeakGuess, anisotropy_values,
                               average_anisotropy, default_uniform_bin_width, evaluate_fit_for_plot,
                               fit_peaks, integrate_spectral_bins, uniform_bin_edges, uniform_grid_bounds)
 from vmi_analysis.pes_shots import DEFAULT_CONFIDENCE, DEFAULT_REPLICATES, DEFAULT_SEED, bootstrap_settings, peak_windows
@@ -28,10 +28,10 @@ from .. import theme
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, plot_options
 from ..jobs import Job, JobManager, ResourceBusyError
 from ..resources import canonical_path
-from ..workflow import PES_UNIFORM_PREFIXES
+from ..workflow import PES_DENSITY_AXIS_PREFIXES, PES_UNIFORM_PREFIXES
 from .common import (GENERATED, REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid,
                      confirm_clear_outputs, field_grid, num_input, path_input, persist)
-from .pes_result_display import add_fit_overlay, display_number, result_table
+from .pes_result_display import add_fit_overlay, display_number, result_table, spectrum_density_title, spectrum_density_units
 from .pes_shot_results import (checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
                                save_checkpoint_fit, show_shot_results)
 from .picker import LocalFilePicker
@@ -213,6 +213,8 @@ def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, se
     checkpoint = checked_path(parent.extra["checkpoint"])
     with jobs.preview_read_access([pooled]):
         meta, arrays = load_plot_data(pooled)
+    if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
+        raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
     if settings["block_length"] > meta["shots"]:
         raise ValueError("Block length cannot exceed the number of shots.")
     energy = arrays["x_0"]
@@ -363,6 +365,7 @@ def _measure_uniform_bin(jobs, job, parameters):
         moments = integrate_spectral_bins(arrays[f"beta_x_{i}"], arrays[f"moments_{i}"], bin_edges)
         beta = {f"beta_{order}": float(value) if np.isfinite(value) else None
                 for order, value in zip(orders, anisotropy_values(moments)[:, 0])}
+    density_unit, yield_unit = spectrum_density_units(meta)
     return {
         "method": "Piecewise-linear integration on the PES uniform grid. β is the ratio of the integrated Legendre moments.",
         "spectrum": names[i], "coordinate": coordinate, "unit": unit,
@@ -370,9 +373,9 @@ def _measure_uniform_bin(jobs, job, parameters):
         "bin_edges": bin_edges.tolist(), "bin_center": float(bin_edges[0] + width / 2),
         "measured_interval": list(map(float, coverage)) if coverage and coverage[0] < coverage[1] else None,
         "integrated_yield": float(integrated) if np.isfinite(integrated) else None,
-        "yield_unit": f"arbitrary units × {unit}",
+        "yield_unit": yield_unit,
         "bin_average_intensity": float(density) if np.isfinite(density) else None,
-        "intensity_unit": "arbitrary units",
+        "intensity_unit": density_unit,
         "beta": beta,
     }
 
@@ -682,15 +685,17 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                           selections=[], selectionrevision=f"{low}:{high}",
                           dragmode="select" if selecting else "zoom")
         fig.update_xaxes(title_text=f"{state['x_label']} ({state['units']})", **state["native_x_axis"])
-        fig.update_yaxes(title_text="Intensity (arb. units)", **state["native_y_axis"])
+        fig.update_yaxes(title_text=state["density_title"], **state["native_y_axis"])
         state["plot"].update_figure(plot_options(fig))
         if reset_axes and state["redraw_beta"]:
             state["redraw_beta"]()
 
     def spectrum_axis_fields():
+        y_prefix = PES_DENSITY_AXIS_PREFIXES[state["units"]] if state["density_scaled"] else "pes."
         with field_grid():
-            return [number(f"Spectrum {axis} {bound} (blank = auto)", f"{axis.lower()}{bound}")
-                    for axis in ("X", "Y") for bound in ("min", "max")]
+            return [persist(num_input(f"Spectrum {axis} {bound} (blank = auto)", None, step="any"),
+                            f"{prefix}{axis.lower()}{bound}")
+                    for axis, prefix in (("X", "pes."), ("Y", y_prefix)) for bound in ("min", "max")]
 
     def range_fields(label, *, key=None, values=(None, None)):
         with field_grid():
@@ -753,6 +758,9 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             ui.label(f"{name} · {image['path']}").classes("vmi-subtitle break-all")
         state["units"] = "eV" if meta["alpha"] is not None else "pixel²"
         state["x_label"] = "Kinetic energy" if meta["alpha"] is not None else "Squared detector radius"
+        state["density_scaled"] = meta.get("density_version") == SPECTRUM_DENSITY_VERSION
+        state["density_title"] = spectrum_density_title(meta)
+        state["density_unit"], state["yield_unit"] = spectrum_density_units(meta)
         ui.label(f"α = {meta['alpha']:g} eV/pixel²" if meta["alpha"] is not None else "Uncalibrated") \
             .classes("vmi-caption")
         ui.label(f"Abel inversion: {ABEL_METHODS[meta.get('abel_method', 'hansenlaw')]}").classes("vmi-caption")
@@ -790,9 +798,10 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
         fit_card.set_visibility(True)
 
     def download_spectra():
-        _csv_download(((name, q, x, y) for name, arrays in state["spectra"].items()
+        _csv_download(((name, q, x, y, state["density_unit"]) for name, arrays in state["spectra"].items()
                        for q, x, y in zip(*arrays)),
-                      ("spectrum", "r2_detector_px2", f"x ({state['units']})", "intensity"), "pes-spectra.csv")
+                      ("spectrum", "r2_detector_px2", f"x ({state['units']})", "intensity", "intensity_unit"),
+                      "pes-spectra.csv")
 
     def download_anisotropy():
         _csv_download(
@@ -849,6 +858,8 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
     def show_resampled(beta_spectrum):
         spectra, angular = state["spectra"], state["angular"]
         units, x_label = state["units"], state["x_label"]
+        density_title = state["density_title"]
+        intensity_key = "density_y" if state["density_scaled"] else "intensity_y"
         orders = state["beta_orders"]
         store = settings_store()
         prefix = PES_UNIFORM_PREFIXES[units]
@@ -878,7 +889,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                         x_low, x_high = saved_range("x")
                         x_min = num_input(f"{x_label} min ({units})", x_low, step="any").props('placeholder="Auto"')
                         x_max = num_input(f"{x_label} max ({units})", x_high, step="any").props('placeholder="Auto"')
-                    intensity_fields = range_fields("Bin-average intensity Y", values=saved_range("intensity_y"))
+                    intensity_fields = range_fields("Bin-average intensity Y", values=saved_range(intensity_key))
                     beta_fields = [range_fields(f"Resampled β{order} Y", values=saved_range(f"beta_{order}_y"))
                                    for order in orders]
                     ui.button("Apply plot settings", on_click=lambda: apply_settings()).props("flat")
@@ -900,7 +911,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                 new_beta = [read_range(f"Resampled β{order} Y limits", pair)
                             for order, pair in zip(orders, beta_fields)]
                 if save:
-                    fields = {"x": (x_min, x_max), "intensity_y": intensity_fields}
+                    fields = {"x": (x_min, x_max), intensity_key: intensity_fields}
                     fields.update((f"beta_{order}_y", pair) for order, pair in zip(orders, beta_fields))
                     values = {f"{prefix}{axis}_{bound}": field.value for axis, pair in fields.items()
                               for bound, field in zip(("min", "max"), pair)}
@@ -925,7 +936,7 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                 density = integrate_spectral_bins(x, y, edges) / step
                 fig.add_scatter(x=centers, y=density, name=name, mode="lines+markers", marker=PES_SAMPLE_MARKER,
                                 row=1, col=1)
-            fig.update_yaxes(title_text="Bin-average intensity", row=1, col=1, **intensity_axis)
+            fig.update_yaxes(title_text=f"Bin-averaged {density_title}", row=1, col=1, **intensity_axis)
             _style_comparison_plot(fig, 610 if beta_spectrum else 347, beta_orders=orders)
             if selected_beta is not None:
                 x, moments = angular[selected_beta]
@@ -1285,7 +1296,8 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
         unit = state["units"]
         fields = [("spectrum", "Spectrum"), ("peak", "Peak"), ("peak_name", "Peak name"),
                   ("profile", "Profile"), ("center", f"Center ({unit})"), ("fwhm", f"FWHM ({unit})"),
-                  ("window", f"Integration window ({unit})"), ("area", "Fit area"), ("gaussian_fwhm", "Gaussian FWHM"),
+                  ("window", f"Integration window ({unit})"), ("area", f"Fit area ({state['yield_unit']})"),
+                  ("gaussian_fwhm", "Gaussian FWHM"),
                   ("lorentzian_fwhm", "Lorentzian FWHM"), ("bound", "At bound")]
         if state["beta_orders"]:
             ui.label("β values summarize the measured signal within each fitted FWHM, including any overlapping peaks "
@@ -1347,8 +1359,8 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             fig.update_xaxes(automargin=True)
             fig.update_yaxes(automargin=True)
             fig.update_xaxes(title_text=f"{state['x_label']} ({state['units']})", row=2, col=1)
-            fig.update_yaxes(title_text="Intensity", row=1, col=1)
-            fig.update_yaxes(title_text="Residual", row=2, col=1)
+            fig.update_yaxes(title_text=state["density_title"], row=1, col=1)
+            fig.update_yaxes(title_text=f"Residual ({state['density_unit']})", row=2, col=1)
             chart.update_figure(plot_options(fig))
 
         display.on_value_change(lambda _: redraw())

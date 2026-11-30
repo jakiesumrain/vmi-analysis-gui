@@ -19,7 +19,7 @@ from .. import theme
 from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..shared import checked_path
 from .pes_result_display import (UncertaintyPoint, display_number, percentile_interval, result_table,
-                                 show_peak_plots)
+                                 show_peak_plots, spectrum_density_title, spectrum_density_units)
 
 FIT_SCHEMA = "pyabel-checkpoint-fit-2"
 SINGLE_FIT_SCHEMA = "pyabel-checkpoint-fit-1"
@@ -32,6 +32,9 @@ def read_checkpoint_fit(path, *, context=None):
     if not isinstance(archive, dict) or archive.get("schema") not in (FIT_SCHEMA, SINGLE_FIT_SCHEMA):
         raise ValueError("Choose a PyAbel checkpoint fit results file.")
     if context is not None and archive.get("context") != context:
+        saved_context = archive.get("context")
+        if isinstance(saved_context, dict) and saved_context.get("density_version") != context.get("density_version"):
+            raise ValueError("The fit file uses a different intensity scale. Fit the new spectrum and choose a new JSON file.")
         raise ValueError("The fit file belongs to a different checkpoint or inversion settings.")
     if archive["schema"] == SINGLE_FIT_SCHEMA:
         old = {key: value for key, value in archive.items() if key not in ("schema", "context")}
@@ -200,6 +203,7 @@ def show_shot_results(jobs, job, result_key, chart):
     pointwise = f"{confidence} pointwise percentile interval"
     unit = "eV" if meta["alpha"] is not None else "detector pixel²"
     x_label = f"Kinetic energy ({unit})" if meta["alpha"] is not None else f"Squared detector radius ({unit})"
+    density_unit, yield_unit = spectrum_density_units(meta)
     ui.label(meta["images"][0]["path"]).classes("vmi-caption break-all")
     ui.label(f"{settings['replicates']:,} draws · {meta['shots']:,} shots · "
              f"block length {settings['block_length']} · seed {settings['seed']}").classes("vmi-caption")
@@ -212,7 +216,7 @@ def show_shot_results(jobs, job, result_key, chart):
                         [escape(row["peak_name"] or f"Peak {row['peak']}") for row in yields],
                         {i: [_point(row, row["order"]) for row in rows] for i, rows in enumerate(window_beta) if rows},
                         meta["peaks"], unit, interval_label, chart=chart, plot_data=plot_options,
-                        yield_unit=f"Integrated intensity (arb. units × {unit})")
+                        yield_unit=f"Integrated yield ({yield_unit})")
         peak_rows = []
         for yield_row, beta_rows in zip(yields, window_beta, strict=True):
             for row in (yield_row, *beta_rows):
@@ -236,7 +240,7 @@ def show_shot_results(jobs, job, result_key, chart):
             return
         with pointwise_section:
             chart().update_figure(plot_options(_pointwise_plot(
-                [("Spectrum", spectrum)], "Spectrum uncertainty", x_label, "Intensity (arb. units)", pointwise)))
+                [("Spectrum", spectrum)], "Spectrum uncertainty", x_label, spectrum_density_title(meta), pointwise)))
             if beta:
                 chart().update_figure(plot_options(_pointwise_plot(
                     [(f"β{order}", rows) for order, rows in beta.items()], "Angular anisotropy uncertainty",
@@ -247,12 +251,14 @@ def show_shot_results(jobs, job, result_key, chart):
 
     def download():
         stream = io.StringIO(newline="")
-        writer = csv.DictWriter(stream, RESULT_COLUMNS)
+        writer = csv.DictWriter(stream, (*RESULT_COLUMNS, "x_unit", "value_unit"))
         writer.writeheader()
         windows = [row for group in zip(yields, window_beta, strict=True) for row in (group[0], *group[1])]
         for row in (*windows, *spectrum, *(row for rows in beta.values() for row in rows)):
-            writer.writerow({key: "" if isinstance(value, float) and not np.isfinite(value) else value
-                             for key, value in row.items()})
+            value_unit = {"spectrum": density_unit, "yield": yield_unit, "beta": "dimensionless"}[row["quantity"]]
+            values = {key: "" if isinstance(value, float) and not np.isfinite(value) else value
+                      for key, value in row.items()}
+            writer.writerow(dict(values, x_unit=unit, value_unit=value_unit))
         ui.download.content(stream.getvalue(), "pyabel-shot-uncertainties.csv", "text/csv")
 
     with ui.row().classes("gap-2"):

@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import io
 import json
 import subprocess
 import sys
@@ -12,7 +14,7 @@ import h5py
 import numpy as np
 from nicegui import Client, ui
 
-from vmi_analysis.centroiding.plot_data import load_plot_data
+from vmi_analysis.centroiding.plot_data import load_plot_data, save_plot_data
 from vmi_analysis.gui.jobs import JobManager
 from vmi_analysis.gui.panels import pes as panel
 from vmi_analysis.gui.panels.pes_shot_results import (
@@ -144,6 +146,25 @@ class PyAbelBootstrapTests(unittest.TestCase):
         result = observables(angular[0], np.ones(4), angular, [{"window": [1., 3.]}])
         self.assertTrue(np.isnan(result[-1]))
 
+    def test_bootstrap_energy_density_rescales_with_alpha_and_peak_yield_is_invariant(self):
+        meta, original = self.run_bootstrap(1, self.root / "bootstrap.npz")
+        self.assertEqual(meta["density_version"], 1)
+        pooled = self.root / "double-alpha.npz"
+        output = self.root / "double-alpha-shots.npz"
+        main([str(self.checkpoint), "--rotation", "90", "--output", str(pooled), *self.inversion, "--alpha", ".8"])
+        peaks = [dict(center=peak["center"] * 2, window=[bound * 2 for bound in peak["window"]])
+                 for peak in self.peaks]
+        main([str(self.checkpoint), "--pooled", str(pooled), "--peaks", json.dumps(peaks),
+              "--replicates", "12", "--seed", "3", "--confidence", "0.8", "--output", str(output)])
+        _, scaled = load_plot_data(output)
+        np.testing.assert_array_equal(scaled["energy"], original["energy"] * 2)
+        np.testing.assert_array_equal(scaled["beta_energy"], original["beta_energy"] * 2)
+        n = len(original["energy"])
+        for key in ("estimate", "se", "ci_lower", "ci_upper"):
+            np.testing.assert_allclose(scaled[key][:n], original[key][:n] / 2)
+            np.testing.assert_allclose(scaled[key][n:], original[key][n:])
+        np.testing.assert_array_equal(scaled["valid_replicates"], original["valid_replicates"])
+
     def test_agent_builders_use_the_same_reserved_subprocesses(self):
         manager = Mock(spec=JobManager)
         manager.preview_read_access.return_value = nullcontext()
@@ -163,6 +184,11 @@ class PyAbelBootstrapTests(unittest.TestCase):
         self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())
         with self.assertRaisesRegex(ValueError, "cannot exceed"):
             panel.shot_bootstrap_job(manager, parent, self.peaks, block_length=6)
+        old_meta, arrays = load_plot_data(self.pooled)
+        old_meta.pop("density_version")
+        save_plot_data(self.pooled, old_meta, **arrays)
+        with self.assertRaisesRegex(ValueError, "Generate a new pooled spectrum"):
+            panel.shot_bootstrap_job(manager, parent, self.peaks)
         windows = peak_windows([dict(self.peaks[0], peak=3), dict(center=2, window=[1, 3], peak=4)])
         self.assertEqual([peak["peak"] for peak in windows], [4, 3])
         self.assertEqual(peak_windows(windows), windows)
@@ -185,6 +211,10 @@ class PyAbelBootstrapTests(unittest.TestCase):
         np.testing.assert_allclose(reopened[4], result[4], atol=1e-12)
         with self.assertRaisesRegex(ValueError, "different checkpoint"):
             load_checkpoint_fits(saved, dict(meta, alpha=2), x, y)
+        old_context = dict(meta)
+        old_context.pop("density_version")
+        with self.assertRaisesRegex(ValueError, "different intensity scale"):
+            load_checkpoint_fits(saved, old_context, x, y)
         client = Client(ui.page("/_test_pyabel_shot_result"))
         self.addCleanup(client.delete)
         job = panel.Job(panel.SHOTS_JOB_NAME, status="done", extra={panel.SHOTS_RESULT: str(output)})
@@ -204,6 +234,10 @@ class PyAbelBootstrapTests(unittest.TestCase):
             section.open()
             self.assertIn("80% pointwise percentile interval",
                           charts[2].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
+            self.assertEqual(charts[2].update_figure.call_args.args[0]["layout"]["yaxis"]["title"]["text"],
+                             "dN/dE (electrons/eV)")
+            self.assertEqual(charts[0].update_figure.call_args.args[0]["layout"]["yaxis"]["title"]["text"],
+                             "Integrated yield (electrons)")
             self.assertEqual(charts[3].update_figure.call_args.args[0]["layout"]["title"]["text"],
                              "Angular anisotropy uncertainty")
             section.close()
@@ -265,6 +299,7 @@ class PyAbelBootstrapTests(unittest.TestCase):
             "pes.input_mode": "checkpoint", "pes.checkpoint": str(self.checkpoint), "pes.rotation": 90,
             "pes.alpha": .4, "pes.abel_method": "three_point", "pes.beta_order": 2,
             "pes.fit_xmin": .5, "pes.fit_xmax": 9,
+            "pes.ymin": -3, "pes.ymax": 3,
             "pes.peak_guesses": json.dumps([dict(profile="Gaussian", center=4, gaussian_fwhm=2)]),
             "pes.checkpoint_fit_file": str(self.root / "named.json"), "pes.shots.replicates": 3,
         }
@@ -295,13 +330,18 @@ class PyAbelBootstrapTests(unittest.TestCase):
                 patch.object(ui, "notify") as notify:
             def native_spectrum():
                 return next(call.args[0] for call in reversed(plot_options.call_args_list)
-                            if call.args[0].layout.yaxis.title.text == "Intensity (arb. units)"
+                            if call.args[0].layout.yaxis.title.text == "dN/dE (electrons/eV)"
                             and call.args[0].layout.height == 402)
 
             panel.build(manager)
             callbacks["Generate spectra"]()
             original = native_spectrum()
             self.assertEqual(len(original.data), 1)
+            self.assertTrue(original.layout.yaxis.autorange)
+            with patch.object(ui.download, "content") as download:
+                callbacks["Download spectra CSV"]()
+            spectrum_row = next(csv.DictReader(io.StringIO(download.call_args.args[0])))
+            self.assertEqual(spectrum_row["intensity_unit"], "electrons/eV")
             asyncio.run(callbacks["Fit peaks"]())
             overlay = native_spectrum()
             spectrum, curve = overlay.data
@@ -341,6 +381,11 @@ class PyAbelBootstrapTests(unittest.TestCase):
             self.assertEqual(meta["bootstrap"]["replicates"], 3)
             self.assertTrue(any(element.text == "Download uncertainty CSV" for element in client.elements.values()
                                 if isinstance(element, ui.button)))
+            with patch.object(ui.download, "content") as download:
+                callbacks["Download uncertainty CSV"]()
+            csv_units = {row["quantity"]: row["value_unit"]
+                         for row in csv.DictReader(io.StringIO(download.call_args.args[0]))}
+            self.assertEqual(csv_units, {"beta": "dimensionless", "yield": "electrons", "spectrum": "electrons/eV"})
             saved = Path(store["pes.checkpoint_fit_file"])
             path_field = next(element for element in client.elements.values()
                               if getattr(element, "label", None) == "Fit results file (.json)")
