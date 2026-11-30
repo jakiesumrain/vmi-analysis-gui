@@ -33,6 +33,7 @@ The browser Agent panel talks to the Pi RPC process through `AgentSession`. The 
 ## Scientific handoffs
 
 - Circularize checkpoint export writes an integer NumPy histogram and a paired HDF5 file with corrected event coordinates, a complete processed-shot roster, and explicit histogram bin edges. PES → PBASEX uses the integer image for Poisson errors or the HDF5 checkpoint for shot-bootstrap errors.
+- PES → PyAbel can build its pooled image from the corrected HDF5 checkpoint. Its bootstrap subprocess uses the full shot roster and runs the selected PyAbel inversion for each resampled image. It stores event indices and observable draws on disk and returns pointwise and fixed-window estimates with their uncertainties.
 - PES → PBASEX is local-only. The Python runner launches Julia through the bridge script and links the selected PBASEX-Julia checkout into an environment under the GUI cache. A saved fit archive carries the FWHM windows and inversion settings for uncertainty analysis or a bootstrap block-length diagnostic.
 - The timewalk calibration workflow chains each LUNA statistics HDF5 into the next dump. It keeps the stage outputs and publishes the final master path. Optional target stages produce a separate seeded dump and corrected output. Ion TOF and Ion momenta select science dumps and corrected targets for their latest-dump shortcuts.
 

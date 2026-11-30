@@ -114,12 +114,18 @@ class EventWarp:
         return corrected_x, corrected_y, status
 
 
-def _bin_events(histogram, x, y, x_edges, y_edges, include=True):
-    ny, nx = histogram.shape
+def event_pixels(x, y, x_edges, y_edges, include=True):
+    """Return the included events and their zero-based histogram rows and columns."""
+    nx, ny = len(x_edges) - 1, len(y_edges) - 1
     inside = include & (x >= x_edges[0]) & (x <= x_edges[-1]) & (y >= y_edges[0]) & (y <= y_edges[-1])
     # Interior edges enter the bin on their right. The final edge is inclusive.
     cols = np.minimum(np.searchsorted(x_edges, x[inside], side="right") - 1, nx - 1)
     rows = np.minimum(np.searchsorted(y_edges, y[inside], side="right") - 1, ny - 1)
+    return inside, rows, cols
+
+
+def _bin_events(histogram, x, y, x_edges, y_edges, include=True):
+    inside, rows, cols = event_pixels(x, y, x_edges, y_edges, include)
     np.add.at(histogram, (rows, cols), 1)
     return inside
 

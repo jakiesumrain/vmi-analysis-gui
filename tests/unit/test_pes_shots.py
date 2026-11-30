@@ -1,0 +1,253 @@
+import asyncio
+import json
+import subprocess
+import sys
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import h5py
+import numpy as np
+from nicegui import Client, ui
+
+from vmi_analysis.centroiding.plot_data import load_plot_data
+from vmi_analysis.gui.jobs import JobManager
+from vmi_analysis.gui.panels import pes as panel
+from vmi_analysis.gui.panels.pes_shot_results import load_checkpoint_fit, save_checkpoint_fit, show_shot_results
+from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, main as image_main
+from vmi_analysis.pes_shots import bootstrap_settings, index_checkpoint, main, observables, shot_multiplicities
+
+
+class PyAbelBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkpoint = self.root / "corrected.h5"
+        self.pooled = self.root / "pooled.npz"
+        self.x_edges = np.arange(38) / 2
+        self.y_edges = np.arange(34) / 2
+        self.geometry = Geometry((18, 15), 90, 2)
+        self.roster = [10, 0, 400, 13, 93]  # Shot 0 has no hits and IDs are not sorted.
+        rng = np.random.default_rng(314)
+        events = [(13, 0, 0), (93, self.x_edges[-1], self.y_edges[-1]), (400, 1.5, 2)]
+        for index, shot in enumerate((10, 400, 13, 93)):
+            angle = rng.uniform(0, 2 * np.pi, 300 + 72 * index)
+            r = rng.normal(6 + index * 0.2, 1.6, len(angle))
+            x = (18.5 + r * np.cos(angle)) / 2
+            y = (15.5 + r * np.sin(angle)) / 2
+            events.extend(zip(np.full(x.size, shot), x, y))
+        rng.shuffle(events)
+        self.ids, self.x, self.y = map(np.array, zip(*events, strict=True))
+        with h5py.File(self.checkpoint, "w") as source:
+            source.attrs["schema_version"] = 1
+            for path, data in (("shots/id", self.roster), ("events/shot_id", self.ids.astype("i8")),
+                               ("events/x_corrected", self.x), ("events/y_corrected", self.y),
+                               ("geometry/x_edges", self.x_edges), ("geometry/y_edges", self.y_edges)):
+                source.create_dataset(path, data=data, chunks=True)
+            source["geometry"].attrs.update(center_xy=(9.25, 7.75), resolution_factor=2,
+                                            x_direction="right", y_direction="down", coordinate_units="detector_pixel")
+        self.inversion = ["--alpha", "0.4", "--abel-method", "three_point", "--beta-order", "2",
+                          "--quadrants", "ur,ll", "--symmetry-axis", "both"]
+        main([str(self.checkpoint), "--rotation", "90", "--output", str(self.pooled), *self.inversion])
+        self.peaks = [{"name": "Xe", "center": 4, "window": [1.4, 5.6]}]
+
+    def histogram(self, indices):
+        x = np.concatenate([self.x[self.ids == self.roster[index]] for index in indices])
+        y = np.concatenate([self.y[self.ids == self.roster[index]] for index in indices])
+        return np.histogram2d(y, x, bins=(self.y_edges, self.x_edges))[0].astype(np.int64)
+
+    def test_pooled_matches_image_cli_including_checkpoint_bin_edges(self):
+        expected = self.histogram(range(len(self.roster)))
+        geometry, shots, image, _ = index_checkpoint(self.checkpoint, None, 90)
+        self.assertEqual(geometry, self.geometry)
+        self.assertEqual(shots, len(self.roster))
+        self.assertEqual(image.dtype, np.int64)
+        np.testing.assert_array_equal(image, expected)
+        self.assertEqual(image[-1, -1], 1)
+        self.assertEqual(image[4, 3], 1)
+        native = self.root / "counts.npy"
+        result = self.root / "image.npz"
+        np.save(native, expected)
+        image_main(["--image", str(native), "18", "15", "90", "2", "--output", str(result), *self.inversion])
+        _, arrays = load_plot_data(result)
+        _, actual = load_plot_data(self.pooled)
+        for name, expected_array in arrays.items():
+            np.testing.assert_array_equal(actual[name], expected_array)
+
+    def run_bootstrap(self, block_length, output):
+        main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),
+              "--replicates", "12", "--seed", "3", "--confidence", "0.8", "--block-length", str(block_length),
+              "--output", str(output)])
+        return load_plot_data(output)
+
+    def test_independent_and_moving_blocks_match_hand_built_histograms_and_repeat(self):
+        for length in (1, 2):
+            with self.subTest(length=length):
+                meta, result = self.run_bootstrap(length, self.root / "bootstrap.npz")
+                self.assertEqual(meta["bootstrap"], bootstrap_settings(12, 3, .8, length))
+                self.assertEqual(meta["peaks"][0]["name"], "Xe")
+                _, repeated = self.run_bootstrap(length, self.root / "repeated.npz")
+                for key, values in result.items():
+                    np.testing.assert_array_equal(values, repeated[key])
+                rng = np.random.default_rng(3)
+                actual_draws = np.random.default_rng(3)
+                samples = []
+                for _ in range(12):
+                    starts = rng.integers(6 - length, size=(5 + length - 1) // length)
+                    draws = [start + offset for start in starts for offset in range(length)][:5]
+                    np.testing.assert_array_equal(shot_multiplicities(actual_draws, 5, length),
+                                                  np.bincount(draws, minlength=5))
+                    sample = _analyze_image(self.histogram(draws), self.geometry, 0.4, "three_point", 2,
+                                            use_quadrants=(True, False, True, False), symmetry_axis=(0, 1))
+                    samples.append(self.measure(*sample[1:3], sample[4]))
+                central = _analyze_image(self.histogram(range(5)), self.geometry, 0.4, "three_point", 2,
+                                         use_quadrants=(True, False, True, False), symmetry_axis=(0, 1))
+                np.testing.assert_allclose(result["estimate"], self.measure(*central[1:3], central[4]), atol=1e-13)
+                for index, column in enumerate(np.asarray(samples).T):
+                    valid = column[np.isfinite(column)]
+                    self.assertEqual(result["valid_replicates"][index], len(valid))
+                    if len(valid) >= (2 if index <= len(result["energy"]) else 11):
+                        np.testing.assert_allclose(result["se"][index], valid.std(ddof=1), atol=1e-13)
+                        np.testing.assert_allclose([result["ci_lower"][index], result["ci_upper"][index]],
+                                                   np.quantile(valid, [0.1, 0.9]), atol=1e-13)
+                    else:
+                        self.assertTrue(np.isnan(result["ci_lower"][index]))
+
+    def measure(self, x, y, angular):
+        low, high = self.peaks[0]["window"]
+
+        def area(grid, values):
+            nodes = np.r_[low, grid[(grid > low) & (grid < high)], high]
+            return np.trapezoid(np.interp(nodes, grid, values), nodes)
+
+        grid, (isotropic, angular2) = angular
+        with np.errstate(divide="ignore", invalid="ignore"):
+            beta = np.where(isotropic > 0, angular2 / isotropic, np.nan)
+        denominator = area(grid, isotropic)
+        window_beta = area(grid, angular2) / denominator if denominator > 0 else np.nan
+        return np.r_[y, area(x, y), beta, window_beta]
+
+    def test_weak_or_unsampled_beta_window_has_no_interval(self):
+        self.peaks = [{"center": .6, "window": [.5, .7], "name": "Narrow"}]
+        _, result = self.run_bootstrap(1, self.root / "narrow.npz")
+        self.assertTrue(np.isfinite(result["estimate"][len(result["energy"])]))
+        self.assertEqual(result["valid_replicates"][-1], 0)
+        for key in ("estimate", "se", "ci_lower", "ci_upper"):
+            self.assertTrue(np.isnan(result[key][-1]))
+        angular = (np.arange(1., 5.), np.array([[0., 0., 0., 0.], [1., 1., 1., 1.]]))
+        result = observables(angular[0], np.ones(4), angular, [{"window": [1., 3.]}])
+        self.assertTrue(np.isnan(result[-1]))
+
+    def test_agent_builders_use_the_same_reserved_subprocesses(self):
+        manager = Mock(spec=JobManager)
+        manager.preview_read_access.return_value = nullcontext()
+        parent, _ = panel._prepare_spectra(manager, {"checkpoint": str(self.checkpoint), "rotation": 90})
+        self.assertEqual(parent.reads, [str(self.checkpoint)])
+        self.assertEqual(parent.extra["panel_form"]["input_mode"], "checkpoint")
+        self.assertEqual(parent.cmd[2], "vmi_analysis.pes_shots")
+        parent.status = "done"
+        parent.extra["pes_spectra"] = str(self.pooled)
+        manager.get.return_value = parent
+        with patch.object(panel, "generated_dir", return_value=self.root):
+            job, _ = panel._prepare_shot_bootstrap(
+                manager, {"spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 3})
+        self.assertEqual(job.reads, [str(self.checkpoint), str(self.pooled)])
+        self.assertEqual(job.writes, [job.extra[panel.SHOTS_RESULT]])
+        subprocess.run(job.cmd, cwd=self.root, check=True, capture_output=True, timeout=30)
+        self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())
+        with self.assertRaisesRegex(ValueError, "cannot exceed"):
+            panel.shot_bootstrap_job(manager, parent, self.peaks, block_length=6)
+
+    def test_result_display_and_checkpoint_fit_roundtrip(self):
+        output = self.root / "bootstrap.npz"
+        self.run_bootstrap(1, output)
+        meta, _ = load_plot_data(self.pooled)
+        x = np.linspace(0, 10, 201)
+        y = 4 * np.exp(-((x - 4.2) / .35) ** 2)
+        result = fit_peaks(x, y, [2, 7], [PeakGuess("Gaussian", 4.2, .8)], "None")
+        peak = result[-1][0]
+        center, half = peak["center"], peak["fwhm"] / 2
+        peak.update(name="Xe", window=[center - half, center + half])
+        saved = self.root / "fit.json"
+        save_checkpoint_fit(saved, meta, "None", result)
+        model, reopened = load_checkpoint_fit(saved, meta, x, y)
+        self.assertEqual(model, "None")
+        self.assertEqual(reopened[-1], [peak])
+        np.testing.assert_allclose(reopened[4], result[4], atol=1e-12)
+        with self.assertRaisesRegex(ValueError, "different checkpoint"):
+            load_checkpoint_fit(saved, dict(meta, alpha=2), x, y)
+        client = Client(ui.page("/_test_pyabel_shot_result"))
+        self.addCleanup(client.delete)
+        job = panel.Job(panel.SHOTS_JOB_NAME, status="done", extra={panel.SHOTS_RESULT: str(output)})
+        charts = [Mock() for _ in range(4)]
+        with client:
+            show_shot_results(JobManager(), job, panel.SHOTS_RESULT, Mock(side_effect=charts))
+            selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
+            table = next(element for element in client.elements.values() if isinstance(element, ui.table))
+            self.assertEqual(selector.value, "percentile")
+            self.assertIn("80% bootstrap percentile interval", selector.options.values())
+            self.assertEqual([(row["name"], row["quantity"]) for row in table.rows], [("Xe", "Yield"), ("Xe", "β2")])
+            self.assertIn("80% pointwise percentile interval",
+                          charts[2].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
+            selector.value = "se"
+            self.assertIn("error_y", charts[0].update_figure.call_args.args[0]["data"][0])
+
+    def test_panel_builds_with_both_input_modes(self):
+        client = Client(ui.page("/_test_pyabel_shot_panel"))
+        self.addCleanup(client.delete)
+        with client, patch("vmi_analysis.gui.panels.common.shared.settings_store", return_value={}):
+            panel.build(JobManager())
+            mode = next(element for element in client.elements.values()
+                        if isinstance(element, ui.select) and element.options == {
+                            "images": "VMI images", "checkpoint": "Corrected shot checkpoint"})
+            checkpoint = next(element for element in client.elements.values()
+                              if getattr(element, "label", "") == "Corrected Circularize checkpoint (.h5)")
+            self.assertFalse(checkpoint.visible)
+            mode.value = "checkpoint"
+            self.assertTrue(checkpoint.visible)
+
+    def test_manual_fit_and_uncertainty_buttons_use_the_pooled_checkpoint(self):
+        client = Client(ui.page("/_test_pyabel_manual_workflow"))
+        self.addCleanup(client.delete)
+        jobs = []
+        callbacks = {}
+        store = {
+            "pes.input_mode": "checkpoint", "pes.checkpoint": str(self.checkpoint), "pes.rotation": 90,
+            "pes.alpha": .4, "pes.abel_method": "three_point", "pes.beta_order": 2,
+            "pes.fit_xmin": .5, "pes.fit_xmax": 9,
+            "pes.peak_guesses": json.dumps([dict(profile="Gaussian", center=4, gaussian_fwhm=2)]),
+            "pes.checkpoint_fit_file": str(self.root / "named.json"), "pes.shots.replicates": 3,
+        }
+
+        def submit(job):
+            subprocess.run(job.cmd, cwd=self.root, check=True, capture_output=True, timeout=30)
+            job.status = "done"
+            jobs.append(job)
+            return job
+
+        manager = Mock(spec=JobManager)
+        manager.jobs.side_effect = lambda: jobs
+        manager.submit.side_effect = submit
+        manager.preview_read_access.return_value = nullcontext()
+        manager.write_access.return_value = nullcontext()
+        with client, patch.object(panel, "generated_dir", return_value=self.root), \
+                patch("vmi_analysis.gui.panels.common.shared.settings_store", return_value=store), \
+                patch.object(ui.button, "on_click", lambda button, handler: callbacks.__setitem__(button.text, handler)), \
+                patch.object(ui, "notify") as notify:
+            panel.build(manager)
+            callbacks["Generate spectra"]()
+            asyncio.run(callbacks["Fit peaks"]())
+            callbacks["Save fit results"]()
+            self.assertTrue(Path(store["pes.checkpoint_fit_file"]).is_file())
+            callbacks["Open fit results"]()
+            callbacks["Calculate uncertainties"]()
+            self.assertEqual([job.name for job in jobs], [panel.JOB_NAME, panel.SHOTS_JOB_NAME])
+            meta, _ = load_plot_data(jobs[-1].extra[panel.SHOTS_RESULT])
+            self.assertEqual(len(meta["peaks"]), 1)
+            self.assertEqual(meta["bootstrap"]["replicates"], 3)
+            self.assertTrue(any(element.text == "Download uncertainty CSV" for element in client.elements.values()
+                                if isinstance(element, ui.button)))
+            notify.assert_called_once_with("Saved the fit results.", type="positive")
