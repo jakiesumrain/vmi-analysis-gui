@@ -160,7 +160,7 @@ def radial_profile(edges, counts):
     return (np.arange(len(totals)) + 0.5) * width, totals
 
 
-def momentum_figure(row, edges, counts, profile, colormap, scale, limits):
+def momentum_figure(row, edges, counts, profile, colormap, scale, limits, radial_limits=(None, None)):
     low, high = limits
     colorbar = dict(title=dict(text="Counts per bin", side="top"), thickness=10,
                     orientation="h", len=0.52, x=0.26, xanchor="center", y=-0.22, yanchor="top")
@@ -193,7 +193,14 @@ def momentum_figure(row, edges, counts, profile, colormap, scale, limits):
     figure.update_layout(height=430, margin=dict(l=49, r=53, t=30, b=112), uirevision="momentum")
     figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain", row=1, col=1)
     figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1, row=1, col=1)
-    figure.update_xaxes(title_text="p⊥ (a.u.)", rangemode="tozero", row=1, col=2)
+    radial_low, radial_high = radial_limits
+    radial_range = None
+    if radial_low is not None or radial_high is not None:
+        left = 0 if radial_low is None else radial_low
+        right = max(radius[-1] + radius[0], left + 2 * radius[0]) if radial_high is None else radial_high
+        radial_range = [left, float(right)]
+    figure.update_xaxes(title_text="p⊥ (a.u.)", rangemode="tozero", range=radial_range,
+                        autorange=radial_range is None, uirevision=str(radial_limits), row=1, col=2)
     figure.update_yaxes(title_text="Counts per radial bin", side="right", rangemode="tozero", row=1, col=2)
     if not int(row["count"]):
         color = "white" if scale == "linear" else "#475569"
@@ -213,7 +220,8 @@ def momentum_caption(row):
     return f"N = {int(row['count']):,} · Estimated mean kinetic energy = {value}"
 
 
-def momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum):
+def momentum_card(output, row, colormap, scale, color_fields, radial_fields):
+    shared_minimum, shared_maximum = color_fields
     with ui.column().classes("w-full min-w-0 gap-2"):
         ui.label(delay_caption(row)).classes("vmi-caption")
         if not row["image"]:
@@ -247,8 +255,10 @@ def momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum):
         figure = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits)
         chart = ui.plotly(plot_options(figure)).classes("w-full")
 
+        radial_limits = (None, None)
+
         def redraw():
-            nonlocal limits, displayed_scale
+            nonlocal limits, displayed_scale, radial_limits
             logarithmic = scale.value == "log"
             auto_low, auto_high = auto_log if logarithmic else auto_linear
             minimum.props(f'placeholder="Auto ({auto_low:,})"')
@@ -270,7 +280,11 @@ def momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum):
             elif displayed_scale != scale.value:
                 limits = auto_low, auto_high
             displayed_scale = scale.value
-            updated = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits)
+            next_radial_limits = tuple(field.value for field in radial_fields)
+            if valid_radial_limits(*next_radial_limits):
+                radial_limits = next_radial_limits
+            updated = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits,
+                                      radial_limits)
             chart.update_figure(plot_options(updated))
 
         minimum.on_value_change(redraw)
@@ -279,7 +293,15 @@ def momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum):
         shared_maximum.on_value_change(redraw)
         colormap.on_value_change(redraw)
         scale.on_value_change(redraw)
+        for field in radial_fields:
+            field.on_value_change(redraw)
         return chart
+
+
+def valid_radial_limits(low, high):
+    return ((low is None or isfinite(low) and low >= 0)
+            and (high is None or isfinite(high) and high > 0)
+            and (low is None or high is None or low < high))
 
 
 def read_scan(output):
@@ -418,9 +440,22 @@ def render_results(output, table, rows, settings):
         ui.label("Shared color limits override individual settings. Leave a shared field blank to use "
                  "each map’s setting or automatic limit."
                  ).classes("vmi-caption")
+        with field_grid():
+            radial_min = num_input("p⊥ X min (a.u.)", None, step="any").props('placeholder="Auto"')
+            radial_max = num_input("p⊥ X max (a.u.)", None, step="any").props('placeholder="Auto"')
+        radial_warning = ui.label("Enter a nonnegative X min and a positive X max above it."
+                                  ).classes("vmi-caption text-negative")
+        radial_warning.set_visibility(False)
+
+        def update_radial_warning():
+            radial_warning.set_visibility(not valid_radial_limits(radial_min.value, radial_max.value))
+
+        radial_min.on_value_change(update_radial_warning)
+        radial_max.on_value_change(update_radial_warning)
         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
             for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
-                source = momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum)
+                source = momentum_card(output, row, colormap, scale, (shared_minimum, shared_maximum),
+                                       (radial_min, radial_max))
                 subtitle = (momentum_caption(row) if source is not None or not row["image"]
                             else "The saved momentum map is unavailable for this delay.")
                 slides.append((delay_caption(row), subtitle, source))
