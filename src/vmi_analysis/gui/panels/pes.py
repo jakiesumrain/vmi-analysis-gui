@@ -1356,9 +1356,10 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             fit_file = persist(path_input("Fit results file (.json)", browse="save", filters=[".json"],
                                           default_name="pyabel_peak_fit.json")
                                .classes(remove="w-full", add="grow min-w-0"), "pes.checkpoint_fit_file")
+            fit_file.on("keydown.enter", open_fit)
+            fit_file.props('aria-keyshortcuts="Enter"').tooltip("Press Enter to reopen a saved fit.")
             save_fit_button = ui.button("Save fit results", icon="save", on_click=save_fit)
             save_fit_button.disable()
-            ui.button("Open fit results", icon="folder_open", on_click=open_fit).props("flat")
             ui.button("Delete fit results file", icon="delete", on_click=delete_fit) \
                 .props("flat color=negative").classes("vmi-action-danger") \
                 .bind_enabled_from(fit_file, "value", lambda value: bool((value or "").strip()))

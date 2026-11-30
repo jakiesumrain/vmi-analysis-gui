@@ -2192,10 +2192,11 @@ count image from the stored events and takes the center and resolution from
 the checkpoint. Set the rotation, optional $\alpha$, inversion method, and
 maximum $\beta$ order before generating the spectrum.
 
-Fit peaks and review the named FWHM windows and residuals. Save the fit to a
-JSON file to reopen it after generating the same checkpoint spectrum with
-the same settings. Use \emph{Delete fit results file} to remove the saved
-JSON after confirming its path. The fitted area describes the model peak. The
+Fit peaks and review the named FWHM windows and residuals. Each JSON file
+stores one fit. Saving to the same file replaces that fit. To reopen a fit,
+generate the same checkpoint spectrum with the same settings, then press
+Enter in the fit results path field. Use \emph{Delete fit results file} to
+remove the saved JSON after confirming its path. The fitted area describes the model peak. The
 bootstrap yield integrates the PyAbel spectrum over the FWHM window and
 can include background and neighboring peaks.
 

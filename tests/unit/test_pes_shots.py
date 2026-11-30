@@ -236,16 +236,25 @@ class PyAbelBootstrapTests(unittest.TestCase):
         manager.submit.side_effect = submit
         manager.preview_read_access.return_value = nullcontext()
         manager.write_access.return_value = nullcontext()
+        bind_input_event = ui.input.on
+
+        def track_input_event(element, event_type, handler=None, *args, **kwargs):
+            if event_type == "keydown.enter":
+                callbacks[event_type] = handler
+            return bind_input_event(element, event_type, handler, *args, **kwargs)
+
         with client, patch.object(panel, "generated_dir", return_value=self.root), \
                 patch("vmi_analysis.gui.panels.common.shared.settings_store", return_value=store), \
                 patch.object(ui.button, "on_click", lambda button, handler: callbacks.__setitem__(button.text, handler)), \
+                patch.object(ui.input, "on", track_input_event), \
                 patch.object(ui, "notify") as notify:
             panel.build(manager)
             callbacks["Generate spectra"]()
             asyncio.run(callbacks["Fit peaks"]())
             callbacks["Save fit results"]()
             self.assertTrue(Path(store["pes.checkpoint_fit_file"]).is_file())
-            callbacks["Open fit results"]()
+            self.assertNotIn("Open fit results", callbacks)
+            callbacks["keydown.enter"]()
             callbacks["Calculate uncertainties"]()
             self.assertEqual([job.name for job in jobs], [panel.JOB_NAME, panel.SHOTS_JOB_NAME])
             meta, _ = load_plot_data(jobs[-1].extra[panel.SHOTS_RESULT])
