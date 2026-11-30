@@ -1,6 +1,8 @@
 """Workbench panel for a gated ion momentum delay scan."""
 
+from base64 import b64decode
 import csv
+from importlib.resources import files
 import json
 from math import isfinite
 from pathlib import Path
@@ -9,7 +11,7 @@ import sys
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from nicegui import ui
+from nicegui import run, ui
 
 from vmi_analysis.ion_delay_scan import (
     COLUMNS, CSV_NAME, ENERGY_LABEL, FIGURE_NAME, energy_ev_from_proxy, validate,
@@ -20,6 +22,7 @@ from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
 from ..centroid_plots import COLORMAPS, _compact_values, _style, plot_options
+from ..ion_delay_deck import POWERPOINT_MIME, plot_deck
 from ..jobs import TERMINAL, Job
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
@@ -30,6 +33,7 @@ from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_setti
 JOB_NAME = "Ion Delay Scan"
 SETTINGS_KEY = "ion_delay_scan"
 LEGACY_ENERGY_COLUMN = "mean_energy_proxy"
+PLOT_CAPTURE = files("vmi_analysis.gui.assets").joinpath("plot_export.js").read_text(encoding="utf-8")
 FIELDS = (
     ("tof_low", "TOF minimum (ns)", None),
     ("tof_high", "TOF maximum (ns)", None),
@@ -130,8 +134,6 @@ def scan_figure(rows, zero_mm):
 
 
 def scan_plot(rows):
-    if not rows:
-        return
     zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
     chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
 
@@ -144,6 +146,7 @@ def scan_plot(rows):
             emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
         }}
     }}""")
+    return chart
 
 
 def radial_profile(edges, counts):
@@ -198,22 +201,32 @@ def momentum_figure(row, edges, counts, profile, colormap, scale, limits):
     return figure
 
 
-def momentum_card(output, row, colormap, scale):
+def delay_caption(row):
+    return f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
+
+
+def momentum_caption(row):
+    if not row["image"]:
+        return row["status"]
     energy = row["mean_energy_ev"]
     value = f"{float(energy):.6g} eV" if energy not in ("", None) else "unavailable"
+    return f"N = {int(row['count']):,} · Estimated mean kinetic energy = {value}"
+
+
+def momentum_card(output, row, colormap, scale):
     with ui.column().classes("w-full min-w-0 gap-2"):
-        ui.label(f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
-                 ).classes("vmi-caption")
+        ui.label(delay_caption(row)).classes("vmi-caption")
         if not row["image"]:
             ui.label(row["status"]).classes("vmi-caption")
             return
-        ui.label(f"N = {int(row['count']):,} · Estimated mean kinetic energy = {value}").classes("vmi-caption")
+        ui.label(momentum_caption(row)).classes("vmi-caption")
         image_path = shared.checked_path(output / row["image"])
         histogram = shared.checked_path((output / row["image"]).with_suffix(".npz"))
         if not histogram.is_relative_to(output) or not histogram.is_file():
             if image_path.is_relative_to(output) and image_path.is_file():
                 zoomable_image(file_url(image_path)).classes("w-full")
                 ui.label("Color controls and the radial profile require saved histogram data.").classes("vmi-caption")
+                return image_path
             else:
                 ui.label("The saved momentum map is unavailable for this delay.").classes("vmi-caption")
             return
@@ -258,6 +271,7 @@ def momentum_card(output, row, colormap, scale):
         maximum.on_value_change(redraw)
         colormap.on_value_change(redraw)
         scale.on_value_change(redraw)
+        return chart
 
 
 def read_scan(output):
@@ -320,6 +334,14 @@ def show_results(job):
         render_results(output, table, rows, job.extra.get("panel_form", {}))
 
 
+async def capture_plot(chart):
+    result = await ui.run_javascript(f"return await ({PLOT_CAPTURE})({chart.id})", timeout=30)
+    if not isinstance(result, dict) or not result.get("image", "").startswith("data:image/png;base64,"):
+        raise ValueError(result.get("error", "Could not capture a plot.") if isinstance(result, dict)
+                         else "Could not capture a plot.")
+    return b64decode(result["image"].split(",", 1)[1], validate=True)
+
+
 def render_results(output, table, rows, settings):
     legacy = "mean_energy_ev" not in rows[0]
     if legacy:
@@ -335,19 +357,50 @@ def render_results(output, table, rows, settings):
         ui.label(message).classes("vmi-caption")
     ui.label(f"{output.name} · {sum(row['status'] == 'OK' for row in rows):,} of {len(rows):,} delay positions "
              "with gated measurements").classes("vmi-caption")
+    slides = []
+
+    async def export():
+        export_button.disable()
+        progress.set_visibility(True)
+        try:
+            images = []
+            for index, (title, subtitle, source) in enumerate(slides, 1):
+                progress.set_text(f"Preparing slide {index} of {len(slides)}…")
+                if isinstance(source, Path):
+                    png = await run.io_bound(source.read_bytes)
+                elif source is not None:
+                    png = await capture_plot(source)
+                else:
+                    png = None
+                images.append((title, subtitle, png))
+            deck = await run.io_bound(plot_deck, images)
+            ui.download.content(deck, f"{output.name}.pptx", POWERPOINT_MIME)
+        except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+            ui.notify(str(exc), type="warning")
+        finally:
+            if not export_button.is_deleted:
+                export_button.enable()
+                progress.set_visibility(False)
+
+    gate = ""
+    if all(type(settings.get(key)) in (int, float) for key in ("tof_low", "tof_high")):
+        gate = f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns"
     with ui.row().classes("items-center"):
         url = file_url(table)
         ui.button("Download original scan CSV" if legacy else "Download scan CSV", icon="download",
                   on_click=lambda: ui.download.from_url(url, filename=table.name)).props("flat")
+        export_button = ui.button("Export to PowerPoint", icon="slideshow", on_click=export).props("flat")
+        progress = ui.label().classes("vmi-caption").props("role=status")
+        progress.set_visibility(False)
         if not shared.SERVER:
             open_folder_button(output, "Open output folder")
     with theme.panel_card():
         theme.form_section("Estimated mean kinetic energy across the scan")
-        scan_plot(rows)
+        slides.append(("Estimated mean kinetic energy across the scan", gate, scan_plot(rows)))
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
-        if all(type(settings.get(key)) in (int, float) for key in ("tof_low", "tof_high")):
-            ui.label(f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns").classes("vmi-caption")
+        if gate:
+            ui.label(gate).classes("vmi-caption")
         with field_grid():
             colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
             scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
@@ -357,7 +410,10 @@ def render_results(output, table, rows, settings):
                  ).classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
             for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
-                momentum_card(output, row, colormap, scale)
+                source = momentum_card(output, row, colormap, scale)
+                subtitle = (momentum_caption(row) if source is not None or not row["image"]
+                            else "The saved momentum map is unavailable for this delay.")
+                slides.append((delay_caption(row), subtitle, source))
 
 
 def build(jobs):

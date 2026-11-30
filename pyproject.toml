@@ -23,6 +23,7 @@ dependencies = [
     "scienceplots>=2.1.1",
     "tomlkit>=0.15.2",
     "tqdm>=4.66.0",
+    "python-pptx>=1.0.2",
 ]
 
 [build-system]
