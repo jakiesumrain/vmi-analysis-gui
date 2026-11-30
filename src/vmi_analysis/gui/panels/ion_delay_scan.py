@@ -22,7 +22,6 @@ from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url
                      open_folder_button, path_input, persist, zoomable_image)
 from .ion_pipeline import _capture_progress, delay_ticks
 from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
-from .picker import LocalFilePicker
 
 
 JOB_NAME = "Ion Delay Scan"
@@ -258,6 +257,32 @@ def read_scan(output):
     return table, rows
 
 
+def latest_saved_scan(directory):
+    if not directory.is_dir():
+        raise ValueError("Choose an existing output directory to view saved results.")
+    if (directory / CSV_NAME).is_file():
+        return directory, *read_scan(directory)
+
+    scans = []
+    for child in directory.glob("ion-delay-scan-*"):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            output = shared.checked_path(child)
+            table = shared.checked_path(output / CSV_NAME)
+            if table.is_relative_to(output) and table.is_file():
+                scans.append((table.stat().st_mtime_ns, output))
+        except (OSError, ValueError):
+            continue
+
+    for _, output in sorted(scans, reverse=True):
+        try:
+            return output, *read_scan(output)
+        except (OSError, ValueError):
+            continue
+    raise ValueError("No saved ion delay scans were found in the output directory.")
+
+
 def show_results(job):
     output = shared.checked_path(job.extra["output"])
     if (output / CSV_NAME).is_file():
@@ -316,17 +341,15 @@ def build(jobs):
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
 
-    async def show_saved():
+    def show_saved():
         if view.job is not None and view.job.status not in TERMINAL:
             ui.notify("Wait for the current scan to finish before loading saved results.", type="info")
             return
-        start = view.job.extra["output"] if view.job else widgets["output"].value
-        chosen = await LocalFilePicker(start=start, mode="dir")
-        if not chosen or (view.job is not None and view.job.status not in TERMINAL):
-            return
         try:
-            output = shared.checked_path(chosen)
-            table, rows = read_scan(output)
+            directory = (widgets["output"].value or "").strip()
+            if not directory:
+                raise ValueError("Choose an output directory to view saved results.")
+            output, table, rows = latest_saved_scan(shared.checked_path(directory))
             settings_path = shared.checked_path(output / "settings.json")
             settings = {}
             if settings_path.is_relative_to(output) and settings_path.is_file():
