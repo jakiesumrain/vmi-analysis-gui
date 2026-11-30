@@ -160,7 +160,7 @@ def radial_profile(edges, counts):
     return (np.arange(len(totals)) + 0.5) * width, totals
 
 
-def axis_view(limits, full_range, bin_width):
+def axis_view(limits, full_range, bin_width, revision):
     low, high = limits
     bounds = None
     if low is not None or high is not None:
@@ -169,7 +169,7 @@ def axis_view(limits, full_range, bin_width):
         if high is None:
             high = full_range[1] if low < full_range[1] else low + bin_width
         bounds = [float(low), float(high)]
-    return dict(range=bounds, autorange=bounds is None, uirevision=str(limits))
+    return dict(range=bounds, autorange=bounds is None, uirevision=str(revision))
 
 
 def momentum_figure(row, edges, counts, profile, colormap, scale, limits, radial_limits=(None, None),
@@ -207,12 +207,19 @@ def momentum_figure(row, edges, counts, profile, colormap, scale, limits, radial
     bin_width = 2 * radius[0]
     map_range = (edges[0], edges[-1])
     x_limits, y_limits = map_limits
+    # Plotly adjusts the linked axes together. Reset both when either requested range changes.
+    map_revision = (x_limits, y_limits)
+    if any(bound is not None for limits in map_revision for bound in limits):
+        if x_limits == (None, None):
+            x_limits = map_range
+        if y_limits == (None, None):
+            y_limits = map_range
     figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain", row=1, col=1,
-                        **axis_view(x_limits, map_range, bin_width))
+                        **axis_view(x_limits, map_range, bin_width, map_revision))
     figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1, row=1, col=1,
-                        **axis_view(y_limits, map_range, bin_width))
+                        **axis_view(y_limits, map_range, bin_width, map_revision))
     figure.update_xaxes(title_text="p⊥ (a.u.)", rangemode="tozero", row=1, col=2,
-                        **axis_view(radial_limits, (0, radius[-1] + radius[0]), bin_width))
+                        **axis_view(radial_limits, (0, radius[-1] + radius[0]), bin_width, radial_limits))
     figure.update_yaxes(title_text="Counts per radial bin", side="right", rangemode="tozero", row=1, col=2)
     if not int(row["count"]):
         color = "white" if scale == "linear" else "#475569"
@@ -303,6 +310,14 @@ def momentum_card(output, row, colormap, scale, color_fields, radial_fields, map
             updated = momentum_figure(row, edges, counts, profile, colormap.value, displayed_scale, limits,
                                       radial_limits, map_limits)
             chart.update_figure(plot_options(updated))
+            if updated.layout.xaxis.range is not None:
+                # Plotly.react can retain the old aspect-ratio constraint. Relayout both ranges together.
+                chart.run_plot_method("relayout", {
+                    "xaxis.range": list(updated.layout.xaxis.range),
+                    "yaxis.range": list(updated.layout.yaxis.range),
+                    "xaxis.autorange": False,
+                    "yaxis.autorange": False,
+                })
 
         minimum.on_value_change(redraw)
         maximum.on_value_change(redraw)
