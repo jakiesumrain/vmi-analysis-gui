@@ -593,45 +593,47 @@ def _show_block_diagnostics(jobs, job, apply):
         ui.label("No block length suggested. The tested lengths did not show a stable range "
                  "across the usable peak yields.").classes("vmi-caption")
 
-    autocorrelation = go.Figure()
-    for peak, series in acf.items():
-        autocorrelation.add_scatter(x=list(series), y=list(series.values()), name=escape(names[peak]),
-                                    mode="lines", connectgaps=False)
-    band = 1.96 / np.sqrt(shots)
-    autocorrelation.add_hrect(y0=-band, y1=band, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
-    autocorrelation.update_xaxes(title_text="Shot separation (shots)")
-    autocorrelation.update_yaxes(title_text="Autocorrelation")
-    _style(autocorrelation, "Fitted shot-yield autocorrelation")
-    autocorrelation.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
-    _chart().update_figure(_plot_data(autocorrelation))
-    ui.label("The shaded band gives approximate pointwise 95% bounds under independent shots. "
-             "The checkpoint is treated as one acquisition.").classes("vmi-caption")
-    choice = ui.select(names, value=next(iter(names)), label="Peak for bootstrap sensitivity").props("outlined dense")
-    chart = _chart()
+    with ui.expansion("Diagnostic plots", icon="show_chart", value=False).classes("w-full").props(
+            'header-class="vmi-section-toggle text-primary" expand-icon-class="text-primary"'):
+        autocorrelation = go.Figure()
+        for peak, series in acf.items():
+            autocorrelation.add_scatter(x=list(series), y=list(series.values()), name=escape(names[peak]),
+                                        mode="lines", connectgaps=False)
+        band = 1.96 / np.sqrt(shots)
+        autocorrelation.add_hrect(y0=-band, y1=band, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
+        autocorrelation.update_xaxes(title_text="Shot separation (shots)")
+        autocorrelation.update_yaxes(title_text="Autocorrelation")
+        _style(autocorrelation, "Fitted shot-yield autocorrelation")
+        autocorrelation.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
+        _chart().update_figure(_plot_data(autocorrelation))
+        ui.label("The shaded band gives approximate pointwise 95% bounds under independent shots. "
+                 "The checkpoint is treated as one acquisition.").classes("vmi-caption")
+        choice = ui.select(names, value=next(iter(names)), label="Peak for bootstrap sensitivity").props("outlined dense")
+        chart = _chart()
 
-    def sensitivity():
-        figure = go.Figure()
-        for (peak, order), series in errors.items():
-            if peak != choice.value:
-                continue
-            baseline = series.get(1)
-            if baseline is None or baseline <= 0:
-                continue
-            figure.add_scatter(x=list(series), y=[value / baseline if value is not None else None
-                                                  for value in series.values()],
-                               name=f"β{order}" if order else "Yield", mode="lines+markers", connectgaps=False)
-        if suggestion:
-            figure.add_vrect(x0=low, x1=high, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
-            figure.add_vline(x=length, line_dash="dot")
-        _style(figure, "Moving-block bootstrap sensitivity")
-        figure.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
-        figure.update_xaxes(title_text="Block length (shots)")
-        figure.update_yaxes(title_text="Standard error / standard error at length 1")
-        chart.update_figure(_plot_data(figure))
+        def sensitivity():
+            figure = go.Figure()
+            for (peak, order), series in errors.items():
+                if peak != choice.value:
+                    continue
+                baseline = series.get(1)
+                if baseline is None or baseline <= 0:
+                    continue
+                figure.add_scatter(x=list(series), y=[value / baseline if value is not None else None
+                                                      for value in series.values()],
+                                   name=f"β{order}" if order else "Yield", mode="lines+markers", connectgaps=False)
+            if suggestion:
+                figure.add_vrect(x0=low, x1=high, fillcolor="gray", opacity=0.15, line_width=0, layer="below")
+                figure.add_vline(x=length, line_dash="dot")
+            _style(figure, "Moving-block bootstrap sensitivity")
+            figure.update_layout(height=BLOCK_DIAGNOSTIC_PLOT_HEIGHT, margin_t=60, showlegend=True)
+            figure.update_xaxes(title_text="Block length (shots)")
+            figure.update_yaxes(title_text="Standard error / standard error at length 1")
+            chart.update_figure(_plot_data(figure))
 
-    choice.on_value_change(lambda _: sensitivity())
-    sensitivity()
-    ui.label("A curve is omitted when its independent-shot standard error is zero or unavailable.").classes("vmi-caption")
+        choice.on_value_change(lambda _: sensitivity())
+        sensitivity()
+        ui.label("A curve is omitted when its independent-shot standard error is zero or unavailable.").classes("vmi-caption")
 
 
 def build(jobs, *, status_slot, ask_agent=None):
