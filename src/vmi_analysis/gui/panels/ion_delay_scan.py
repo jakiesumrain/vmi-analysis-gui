@@ -15,7 +15,7 @@ from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
-from ..centroid_plots import _style, plot_options
+from ..centroid_plots import COLORMAPS, _compact_values, _style, plot_options
 from ..jobs import TERMINAL, Job
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
@@ -141,23 +141,87 @@ def scan_plot(rows):
     }}""")
 
 
-def momentum_figure(row, edges, counts):
-    energy = row["mean_energy_proxy"]
-    value = f"{float(energy):.6g} (momentum a.u. squared)" if energy else "unavailable"
+def momentum_figure(row, edges, counts, colormap, scale, percentiles):
+    colorbar = dict(title="Counts per bin", thickness=14)
+    if scale == "log":
+        positive = counts > 0
+        values = counts[positive]
+        z = np.full(counts.shape, np.nan, dtype=np.float32)
+        z[positive] = np.log10(values)
+        low, high = np.percentile(values, percentiles) if values.size else (1, 10)
+        if low == high:
+            high = 2 * low
+        zmin, zmax = np.log10([low, high])
+        ticks = np.unique([zmin, *range(int(np.ceil(zmin)), int(np.floor(zmax)) + 1), zmax])
+        colorbar.update(tickvals=ticks.tolist(), ticktext=[f"{10**tick:.4g}" for tick in ticks])
+    else:
+        z = _compact_values(counts)
+        zmin, zmax = np.percentile(counts, percentiles)
+        if zmin == zmax:
+            zmax = zmin + 1
+
     figure = go.Figure(go.Heatmap(
-        x=edges.tolist(), y=edges.tolist(), z=counts.tolist(), colorscale="Viridis", zmin=0,
-        colorbar=dict(title="Counts per bin"),
-        hovertemplate="pₓ %{x:.6g} a.u.<br>pᵧ %{y:.6g} a.u.<br>%{z:,} counts<extra></extra>",
+        x=edges.tolist(), y=edges.tolist(), z=z, colorscale=colormap, zmin=zmin, zmax=zmax,
+        customdata=_compact_values(counts) if scale == "log" else None, colorbar=colorbar, hoverongaps=False,
+        hovertemplate=("pₓ %{x:.6g} a.u.<br>pᵧ %{y:.6g} a.u.<br>"
+                       + ("%{customdata:,}" if scale == "log" else "%{z:,}") + " counts<extra></extra>"),
     ))
     _style(figure, "")
-    figure.update_layout(height=550, margin=dict(l=65, r=35, t=25, b=55))
+    figure.update_layout(height=430, margin=dict(l=54, r=20, t=20, b=48), uirevision="momentum")
     figure.update_xaxes(title_text="pₓ (a.u.)", constrain="domain")
     figure.update_yaxes(title_text="pᵧ (a.u.)", constrain="domain", scaleanchor="x", scaleratio=1)
     if not int(row["count"]):
-        figure.add_annotation(x=0, y=0, showarrow=False, text="No hits in the TOF gate", font=dict(color="white"))
-    title = (f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
-             f" · N = {int(row['count']):,} · Mean kinetic-energy proxy = {value}")
-    return title, figure
+        color = "white" if scale == "linear" else "#475569"
+        figure.add_annotation(x=0, y=0, showarrow=False, text="No hits in the TOF gate", font=dict(color=color))
+    return figure
+
+
+def momentum_card(output, row, colormap, scale):
+    energy = row["mean_energy_proxy"]
+    value = f"{float(energy):.6g} (momentum a.u. squared)" if energy else "unavailable"
+    with ui.column().classes("w-full min-w-0 gap-2"):
+        ui.label(f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
+                 ).classes("vmi-caption")
+        if not row["image"]:
+            ui.label(row["status"]).classes("vmi-caption")
+            return
+        ui.label(f"N = {int(row['count']):,} · Mean kinetic-energy proxy = {value}").classes("vmi-caption")
+        image_path = shared.checked_path(output / row["image"])
+        histogram = shared.checked_path((output / row["image"]).with_suffix(".npz"))
+        if not histogram.is_relative_to(output) or not histogram.is_file():
+            if image_path.is_relative_to(output) and image_path.is_file():
+                zoomable_image(file_url(image_path)).classes("w-full")
+                ui.label("Color controls require saved histogram data.").classes("vmi-caption")
+            else:
+                ui.label("The saved momentum map is unavailable for this delay.").classes("vmi-caption")
+            return
+        with np.load(histogram, allow_pickle=False) as data:
+            edges, counts = data["edges"], data["counts"]
+        with field_grid():
+            minimum = num_input("Vmin percentile", 0, min=0, max=100, step="any")
+            maximum = num_input("Vmax percentile", 100, min=0, max=100, step="any")
+        warning = ui.label("Enter percentiles with 0 ≤ Vmin < Vmax ≤ 100.").classes("vmi-caption text-negative")
+        warning.set_visibility(False)
+        limits = (0, 100)
+        figure = momentum_figure(row, edges, counts, colormap.value, scale.value, limits)
+        chart = ui.plotly(plot_options(figure)).classes("w-full")
+
+        def redraw():
+            chart.update_figure(plot_options(momentum_figure(row, edges, counts, colormap.value, scale.value, limits)))
+
+        def update_limits():
+            nonlocal limits
+            low, high = minimum.value, maximum.value
+            valid = low is not None and high is not None and 0 <= low < high <= 100
+            warning.set_visibility(not valid)
+            if valid:
+                limits = low, high
+                redraw()
+
+        minimum.on_value_change(update_limits)
+        maximum.on_value_change(update_limits)
+        colormap.on_value_change(redraw)
+        scale.on_value_change(redraw)
 
 
 def read_scan(output):
@@ -207,33 +271,15 @@ def render_results(output, table, rows, settings):
         theme.form_section("Transverse momentum by delay")
         if "tof_low" in settings and "tof_high" in settings:
             ui.label(f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns").classes("vmi-caption")
-        labels = {index: f"{float(row['delay_ps']):.6g} ps · {float(row['delay_mm']):.6g} mm · {row['folder']}"
-                  for index, row in enumerate(rows)}
-        selected = next((i for i, row in enumerate(rows) if row["status"] == "OK"), 0)
-        control = ui.select(labels, value=selected, label="Delay position").props("outlined dense").classes("w-full")
-        preview = ui.column().classes("w-full")
-
-        def draw():
-            row = rows[control.value]
-            preview.clear()
-            with preview:
-                if row["image"]:
-                    image_path = shared.checked_path(output / row["image"])
-                    histogram = shared.checked_path((output / row["image"]).with_suffix(".npz"))
-                    if histogram.is_relative_to(output) and histogram.is_file():
-                        with np.load(histogram, allow_pickle=False) as data:
-                            title, figure = momentum_figure(row, data["edges"], data["counts"])
-                        ui.label(title).classes("vmi-caption")
-                        ui.plotly(plot_options(figure)).classes("w-full max-w-4xl")
-                    elif image_path.is_relative_to(output) and image_path.is_file():
-                        zoomable_image(file_url(image_path)).classes("w-full max-w-3xl")
-                    else:
-                        ui.label("The saved momentum map is unavailable for this delay.").classes("vmi-caption")
-                else:
-                    ui.label(row["status"]).classes("vmi-caption")
-
-        control.on_value_change(draw)
-        draw()
+        with field_grid():
+            colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
+            scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
+                              value="linear").props("outlined dense")
+        ui.label("Percentiles use all bins on the linear scale and occupied bins on the log scale."
+                 ).classes("vmi-caption")
+        with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
+            for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
+                momentum_card(output, row, colormap, scale)
 
 
 def build(jobs):
