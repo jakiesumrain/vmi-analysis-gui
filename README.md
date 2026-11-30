@@ -3,7 +3,7 @@
 VMI Analysis is an **Agent-native scientific workbench** for electron and ion velocity-map imaging. Run an analysis from its panel or ask the embedded Agent to prepare a supported operation. Review the inputs before approval, then follow the same queue, logs, and results in the workbench.
 
 - **Electron** covers camera frames, dark subtraction, accumulation, spot localization, GMD binning, ring calibration, circularization, and photoelectron spectra.
-- **Ion** covers Timepix3 unpacking with LUNA, time-of-flight spectra, detector positions and momentum analysis, delay-scan yields, and live monitoring.
+- **Ion** covers Timepix3 unpacking with LUNA, sequential timewalk calibration and correction, time-of-flight spectra, detector positions and momentum analysis, delay-scan yields, and live monitoring.
 - **Agent** can prepare registered jobs, inspect supported live views and completed runs, interpret screenshots, and propose Python analyses that can be saved as reusable workspace forms.
 
 ## Run locally
@@ -28,12 +28,16 @@ and enter your model endpoint, model ID, API format, and key.
 
 The **PES → PBASEX** tab runs on a local server with Julia 1.10 or newer on its PATH.
 Clone [PBASEX-Julia](https://github.com/jakiesumrain/PBASEX-Julia) and select its local folder in the **PBASEX-Julia checkout** field. The first run prepares its Julia environment in the GUI cache and can download missing dependencies.
-Select an existing pBASEX basis file and a Circularize export.
-Generate a spectrum from the integer count image. Open **Uniform-grid spectra** to resample the displayed spectrum and β.
+In **Circularize**, open a Centroiding localization checkpoint to export the integer count image and matching shot checkpoint. Under **Coordinate correction**, choose **Keep measured coordinates** to export the original centroids, or choose **Apply circularization** and supply the calibration and any radial reassignment file.
+In **PES → PBASEX**, select an existing basis and generate a spectrum from the integer count image. Open **Uniform-grid spectra** to resample the displayed spectrum and β.
 Fit peaks on the native spectrum. Use their saved FWHM windows for Poisson errors from the same count image or bootstrap errors from its matching shot checkpoint.
 For shot-bootstrap errors, **Ask Agent about block length** uses the
 [PBASEX-Julia §4.11 diagnostic](https://github.com/jakiesumrain/PBASEX-Julia/blob/main/docs/model-experiment.md#411-choosing-a-block-length-for-the-november-13-acquisition)
 to show shot-yield autocorrelation, bootstrap sensitivity, and a suggested block length.
+
+### Build a Timepix3 timewalk calibration
+
+Ask the Agent to build a master timewalk LUT from an ordered list of uninterrupted recordings. Review the per-recording input, seed, and output paths before approving. You can also ask it to dump and correct a separate target in the same workflow. The target is seeded with the master, then corrected with its own updated LUT. [Timewalk procedure](docs/agent-first-design.md#agent-capabilities)
 
 ## Choose a deployment
 
