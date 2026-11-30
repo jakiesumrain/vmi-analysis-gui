@@ -213,7 +213,7 @@ def momentum_caption(row):
     return f"N = {int(row['count']):,} · Estimated mean kinetic energy = {value}"
 
 
-def momentum_card(output, row, colormap, scale):
+def momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum):
     with ui.column().classes("w-full min-w-0 gap-2"):
         ui.label(delay_caption(row)).classes("vmi-caption")
         if not row["image"]:
@@ -253,8 +253,14 @@ def momentum_card(output, row, colormap, scale):
             auto_low, auto_high = auto_log if logarithmic else auto_linear
             minimum.props(f'placeholder="Auto ({auto_low:,})"')
             maximum.props(f'placeholder="Auto ({auto_high:,})"')
-            low = auto_low if minimum.value is None else minimum.value
-            high = auto_high if maximum.value is None else maximum.value
+            minimum.set_enabled(shared_minimum.value is None)
+            maximum.set_enabled(shared_maximum.value is None)
+            low = minimum.value if shared_minimum.value is None else shared_minimum.value
+            high = maximum.value if shared_maximum.value is None else shared_maximum.value
+            if low is None:
+                low = high / 2 if logarithmic and high is not None and 0 < high <= auto_low else auto_low
+            if high is None:
+                high = max(auto_high, low + max(1, low * 0.01)) if low >= auto_high else auto_high
             valid = isfinite(low) and isfinite(high) and 0 <= low < high and (not logarithmic or low > 0)
             warning.set_text("Enter 0 < Vmin < Vmax for a log scale." if logarithmic
                              else "Enter 0 ≤ Vmin < Vmax.")
@@ -269,6 +275,8 @@ def momentum_card(output, row, colormap, scale):
 
         minimum.on_value_change(redraw)
         maximum.on_value_change(redraw)
+        shared_minimum.on_value_change(redraw)
+        shared_maximum.on_value_change(redraw)
         colormap.on_value_change(redraw)
         scale.on_value_change(redraw)
         return chart
@@ -401,16 +409,18 @@ def render_results(output, table, rows, settings):
         theme.form_section("Transverse momentum by delay")
         if gate:
             ui.label(gate).classes("vmi-caption")
-        with field_grid():
+        with field_grid(4):
             colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
             scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
                               value="linear").props("outlined dense")
-        ui.label("Radial profiles sum the map counts by transverse momentum. "
-                 "Leave Vmin or Vmax blank for automatic color limits."
+            shared_minimum = num_input("All maps Vmin (counts/bin)", None, step="any")
+            shared_maximum = num_input("All maps Vmax (counts/bin)", None, step="any")
+        ui.label("Shared color limits override individual settings. Leave a shared field blank to use "
+                 "each map’s setting or automatic limit."
                  ).classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
             for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
-                source = momentum_card(output, row, colormap, scale)
+                source = momentum_card(output, row, colormap, scale, shared_minimum, shared_maximum)
                 subtitle = (momentum_caption(row) if source is not None or not row["image"]
                             else "The saved momentum map is unavailable for this delay.")
                 slides.append((delay_caption(row), subtitle, source))
