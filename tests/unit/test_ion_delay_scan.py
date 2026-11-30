@@ -11,9 +11,9 @@ class IonDelayScanTests(unittest.TestCase):
         blocks = [(np.array([3., 0.]), np.array([4., 0.])),
                   (np.array([-4.]), np.array([1.]))]
         with patch("vmi_analysis.ion_delay_scan.momentum_blocks", side_effect=lambda *_: iter(blocks)):
-            count, energy, edges, image = measure([], {})
+            count, energy, edges, image = measure([], {"mass_u": 131.293})
         self.assertEqual(count, 3)
-        self.assertEqual(energy, 10.5)
+        self.assertAlmostEqual(energy, 0.0011938185, places=10)
         self.assertEqual(image.sum(), count)
         self.assertEqual((edges[0], edges[-1]), (-4, 4))
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+from scipy.constants import atomic_mass, electron_mass, physical_constants
 
 from .ion_momenta import COORDINATES, MOMENTUM_BINS, SpeciesMomentum, momentum_components, position_blocks, valid_positions
 from .ion_pipeline import MM_PER_PS, positions
@@ -17,8 +18,8 @@ from .ion_pipeline_backend import LUNA_DEFAULTS, decoded_position
 
 CSV_NAME = "ion-delay-energy.csv"
 FIGURE_NAME = "ion-delay-energy.png"
-ENERGY_LABEL = "Mean kinetic-energy proxy (momentum a.u. squared)"
-COLUMNS = ("folder", "delay_mm", "delay_ps", "count", "mean_energy_proxy", "image", "status")
+ENERGY_LABEL = "Estimated mean kinetic energy (eV)"
+COLUMNS = ("folder", "delay_mm", "delay_ps", "count", "mean_energy_ev", "image", "status")
 
 
 def validate(options):
@@ -49,6 +50,12 @@ def momentum_blocks(segments, options):
                     yield px, py
 
 
+def energy_ev_from_proxy(proxy, mass_u):
+    """Convert 3/4 of mean squared transverse momentum in a.u. to eV."""
+    mass_in_electron_masses = mass_u * (atomic_mass / electron_mass)
+    return (proxy / mass_in_electron_masses) * physical_constants["Hartree energy in eV"][0]
+
+
 def measure(segments, options):
     count, sum_squared, extent = 0, 0.0, 1.0
     for px, py in momentum_blocks(segments, options):
@@ -62,7 +69,8 @@ def measure(segments, options):
     if count:
         for px, py in momentum_blocks(segments, options):
             image += np.histogram2d(py, px, bins=edges)[0].astype(np.int64)
-    return count, 0.75 * sum_squared / count if count else None, edges, image
+    energy_ev = energy_ev_from_proxy(0.75 * (sum_squared / count), options["mass_u"]) if count else None
+    return count, energy_ev, edges, image
 
 
 def new_figure(size):
@@ -79,10 +87,10 @@ def save_map(path, row, edges, image, options):
     mapped = ax.pcolormesh(edges, edges, image, cmap="viridis")
     figure.colorbar(mapped, ax=ax, label="Counts per bin")
     ax.set(xlabel="pₓ (a.u.)", ylabel="pᵧ (a.u.)", aspect="equal")
-    energy = row["mean_energy_proxy"]
-    value = f"{energy:.6g} (momentum a.u. squared)" if energy is not None else "unavailable"
+    energy = row["mean_energy_ev"]
+    value = f"{energy:.6g} eV" if energy is not None else "unavailable"
     ax.set_title(f"{row['folder']} · {row['delay_mm']:.6g} mm · {row['delay_ps']:.6g} ps\n"
-                 f"N = {row['count']:,} · Mean kinetic-energy proxy = {value}\n"
+                 f"N = {row['count']:,} · Estimated mean kinetic energy = {value}\n"
                  f"TOF gate {options['tof_low']:.6g}–{options['tof_high']:.6g} ns")
     if not row["count"]:
         ax.text(0.5, 0.5, "No hits in the TOF gate", transform=ax.transAxes,
@@ -93,8 +101,8 @@ def save_map(path, row, edges, image, options):
 def save_scan(path, rows, zero_mm):
     figure, ax = new_figure((9, 4.8))
     ax.plot([row["delay_ps"] for row in rows],
-            [row.get("mean_energy_proxy") for row in rows], marker="o", markersize=4)
-    if not any(row.get("mean_energy_proxy") is not None for row in rows):
+            [row.get("mean_energy_ev") for row in rows], marker="o", markersize=4)
+    if not any(row.get("mean_energy_ev") is not None for row in rows):
         ax.set_xlim(rows[0]["delay_ps"] - 1, rows[-1]["delay_ps"] + 1)
         ax.text(0.5, 0.5, "No gated momentum measurements", transform=ax.transAxes, ha="center")
     ax.set(xlabel="Delay time (ps)", ylabel=ENERGY_LABEL)
@@ -123,7 +131,7 @@ def run(root, output, options):
         try:
             with decoded_position(folder, delay, output, options) as (delay, segments):
                 count, energy, edges, image = measure(list(segments), options)
-            row.update(count=count, mean_energy_proxy=energy, image=f"momentum-{index:04d}.png",
+            row.update(count=count, mean_energy_ev=energy, image=f"momentum-{index:04d}.png",
                        status="OK" if count else "No hits in the TOF gate.")
             distribution = edges, image
         except (OSError, ValueError, RuntimeError) as exc:

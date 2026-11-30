@@ -10,7 +10,9 @@ import numpy as np
 import plotly.graph_objects as go
 from nicegui import ui
 
-from vmi_analysis.ion_delay_scan import COLUMNS, CSV_NAME, ENERGY_LABEL, FIGURE_NAME, validate
+from vmi_analysis.ion_delay_scan import (
+    COLUMNS, CSV_NAME, ENERGY_LABEL, FIGURE_NAME, energy_ev_from_proxy, validate,
+)
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
@@ -26,6 +28,7 @@ from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_setti
 
 JOB_NAME = "Ion Delay Scan"
 SETTINGS_KEY = "ion_delay_scan"
+LEGACY_ENERGY_COLUMN = "mean_energy_proxy"
 FIELDS = (
     ("tof_low", "TOF minimum (ns)", None),
     ("tof_high", "TOF maximum (ns)", None),
@@ -87,7 +90,7 @@ def agent_operations():
            for key, default in LUNA_DEFAULTS.items()},
     }
     description = {"panel": JOB_NAME, "manual": JOB_NAME, "parameters": parameters,
-                   "summary": "Dump a TPX3 delay scan and plot gated transverse momentum and mean energy proxy."}
+                   "summary": "Dump a TPX3 delay scan and plot gated transverse momentum and estimated mean kinetic energy."}
     return (PanelOperation(SETTINGS_KEY, description, prepare, (JOB_NAME,), outputs=("scan_csv", "scan_plot")),)
 
 
@@ -98,12 +101,13 @@ def time_ticks(low, high, zero_mm):
 
 def scan_figure(rows, zero_mm):
     positions_mm = [float(row["delay_mm"]) for row in rows]
-    energies = [float(row["mean_energy_proxy"]) if row["mean_energy_proxy"] else None for row in rows]
+    energies = [float(row["mean_energy_ev"]) if row["mean_energy_ev"] not in ("", None) else None
+                for row in rows]
     figure = go.Figure(go.Scatter(
         x=positions_mm, y=energies, mode="lines+markers", connectgaps=False,
         customdata=[[row["folder"], float(row["delay_ps"]), row["count"]] for row in rows],
         hovertemplate="%{customdata[0]}<br>%{x:.6g} mm · %{customdata[1]:.6g} ps"
-                      "<br>Mean kinetic-energy proxy %{y:.6g}<br>N = %{customdata[2]}<extra></extra>",
+                      "<br>Estimated mean kinetic energy %{y:.6g} eV<br>N = %{customdata[2]}<extra></extra>",
     ))
     figure.add_scatter(x=[None], y=[None], xaxis="x2", hoverinfo="skip", showlegend=False)
     _style(figure, "")
@@ -173,15 +177,15 @@ def momentum_figure(row, edges, counts, colormap, scale, limits):
 
 
 def momentum_card(output, row, colormap, scale):
-    energy = row["mean_energy_proxy"]
-    value = f"{float(energy):.6g} (momentum a.u. squared)" if energy else "unavailable"
+    energy = row["mean_energy_ev"]
+    value = f"{float(energy):.6g} eV" if energy not in ("", None) else "unavailable"
     with ui.column().classes("w-full min-w-0 gap-2"):
         ui.label(f"{row['folder']} · {float(row['delay_mm']):.6g} mm · {float(row['delay_ps']):.6g} ps"
                  ).classes("vmi-caption")
         if not row["image"]:
             ui.label(row["status"]).classes("vmi-caption")
             return
-        ui.label(f"N = {int(row['count']):,} · Mean kinetic-energy proxy = {value}").classes("vmi-caption")
+        ui.label(f"N = {int(row['count']):,} · Estimated mean kinetic energy = {value}").classes("vmi-caption")
         image_path = shared.checked_path(output / row["image"])
         histogram = shared.checked_path((output / row["image"]).with_suffix(".npz"))
         if not histogram.is_relative_to(output) or not histogram.is_file():
@@ -240,14 +244,17 @@ def read_scan(output):
     with table.open(encoding="utf-8", newline="") as file:
         reader = csv.DictReader(file)
         rows = list(reader)
-    if not rows or not set(COLUMNS).issubset(reader.fieldnames or ()):
+    fields = set(reader.fieldnames or ())
+    energy_column = "mean_energy_ev" if "mean_energy_ev" in fields else LEGACY_ENERGY_COLUMN
+    required = (set(COLUMNS) - {"mean_energy_ev"}) | {energy_column}
+    if not rows or not required.issubset(fields):
         raise ValueError("The saved scan CSV is empty or missing required columns.")
     try:
         for row in rows:
             number(float(row["delay_mm"]))
             number(float(row["delay_ps"]))
-            if row["mean_energy_proxy"]:
-                number(float(row["mean_energy_proxy"]))
+            if row[energy_column]:
+                number(float(row[energy_column]))
             if row["image"]:
                 image = Path(row["image"])
                 if image.name != row["image"] or image.suffix.lower() != ".png" or int(row["count"]) < 0:
@@ -291,20 +298,32 @@ def show_results(job):
 
 
 def render_results(output, table, rows, settings):
+    legacy = "mean_energy_ev" not in rows[0]
+    if legacy:
+        mass = settings.get("mass_u")
+        valid_mass = type(mass) in (int, float) and isfinite(mass) and mass > 0
+        rows = [
+            dict(row, mean_energy_ev=energy_ev_from_proxy(float(row[LEGACY_ENERGY_COLUMN]), mass)
+                 if valid_mass and row[LEGACY_ENERGY_COLUMN] else None)
+            for row in rows
+        ]
+        message = ("Energy converted to eV using the saved ion mass. Original exports retain the old values."
+                   if valid_mass else "Energy is unavailable because this run has no saved ion mass.")
+        ui.label(message).classes("vmi-caption")
     ui.label(f"{output.name} · {sum(row['status'] == 'OK' for row in rows):,} of {len(rows):,} delay positions "
              "with gated measurements").classes("vmi-caption")
     with ui.row().classes("items-center"):
         url = file_url(table)
-        ui.button("Download scan CSV", icon="download",
+        ui.button("Download original scan CSV" if legacy else "Download scan CSV", icon="download",
                   on_click=lambda: ui.download.from_url(url, filename=table.name)).props("flat")
         if not shared.SERVER:
             open_folder_button(output, "Open output folder")
     with theme.panel_card():
-        theme.form_section("Mean kinetic-energy proxy across the scan")
+        theme.form_section("Estimated mean kinetic energy across the scan")
         scan_plot(rows)
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
-        if "tof_low" in settings and "tof_high" in settings:
+        if all(type(settings.get(key)) in (int, float) for key in ("tof_low", "tof_high")):
             ui.label(f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns").classes("vmi-caption")
         with field_grid():
             colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
@@ -330,7 +349,7 @@ def build(jobs):
             widgets[key].value = form[key]
 
     view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results, attach_builder=restore)
-    theme.panel_header(JOB_NAME, "Track the transverse momentum and mean kinetic-energy proxy of a TOF-gated ion.", view=view)
+    theme.panel_header(JOB_NAME, "Track the transverse momentum and estimated mean kinetic energy of a TOF-gated ion.", view=view)
 
     def submit():
         try:
@@ -357,8 +376,7 @@ def build(jobs):
                     saved = json.loads(settings_path.read_text(encoding="utf-8"))
                 except (UnicodeError, json.JSONDecodeError):
                     saved = {}
-                if isinstance(saved, dict) and all(type(saved.get(key)) in (int, float)
-                                                   for key in ("tof_low", "tof_high")):
+                if isinstance(saved, dict):
                     settings = saved
             view.results.clear()
             with view.results:
