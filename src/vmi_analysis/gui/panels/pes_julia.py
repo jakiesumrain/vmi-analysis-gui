@@ -147,7 +147,7 @@ def _fit_panel_settings(job):
 
 
 def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
-                    window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False, **settings):
+                    basis=None, window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False, **settings):
     _local()
     if not isinstance(mode, str) or mode not in MODES:
         raise ValueError("Choose an integer count image or shot-resolved checkpoint.")
@@ -180,6 +180,8 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
                 peak["name"] = names[peak["peak"]]
         arguments = ("--fit-record", record_path)
         links = dict(spectrum_job_id=parent.id, fit_job_id=fit_job.id)
+    basis = input_file(_path(form["basis"] if basis is None else basis, cwd=cwd, label="pBASEX basis"),
+                       HDF5_SUFFIXES, "pBASEX basis")
     source = form["counts"]
     if mode == "shots":
         source = input_file(_path(shots, cwd=cwd, label="matching shot-resolved checkpoint"),
@@ -194,15 +196,16 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
                                windows=[peak["window"] for peak in peaks],
                                window_batch=window_batch, **settings)
     if block_diagnostics:
-        job = _julia_job(BLOCK_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
+        job = _julia_job(BLOCK_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
                          (*arguments, "--block-diagnostics"), BLOCK_RESULT, cwd=cwd, reads=(record_path,))
     else:
-        job = _julia_job(ERROR_JOB_NAME, mode, source, form["basis"], form["pbasex_repo"], options,
+        job = _julia_job(ERROR_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
                          arguments, RESULT, cwd=cwd, reads=(record_path,))
     panel_form = dict(mode=mode, fit_archive=str(record_path) if fit_archive else "")
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
-    job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form, fit_record=str(record_path))
+    job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form,
+                     fit_record=str(record_path), basis=str(basis))
     return job
 
 
@@ -234,6 +237,7 @@ def _prepare_uncertainty(jobs, params):
     job = uncertainty_job(jobs, fit_job, **settings)
     form = job.extra["panel_form"]
     return job, {"Estimator": MODES[form["mode"]], "Input": job.reads[0], "Fit": job.extra["fit_record"],
+                 "Basis": job.extra["basis"],
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  **{key: form[key] for key in _BOOTSTRAP if key in form}}
 
@@ -244,7 +248,7 @@ def _prepare_block_length(jobs, params):
     fit_job = require_completed_job(jobs, fit_id, name=FIT_JOB_NAME) if fit_id is not None else None
     job = uncertainty_job(jobs, fit_job, mode="shots", block_diagnostics=True, **settings)
     form = job.extra["panel_form"]
-    return job, {"Checkpoint": form["shots"], "Fit": job.extra["fit_record"],
+    return job, {"Checkpoint": form["shots"], "Fit": job.extra["fit_record"], "Basis": job.extra["basis"],
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  "Replicates per block length": form["replicates"], "Random seed": form["seed"],
                  "Confidence level": form["confidence"], "Windows per batch": form["window_batch"]}
@@ -300,6 +304,7 @@ def agent_operations():
         operation(ERROR_OPERATION, ERROR_JOB_NAME, "Calculate yield and β uncertainties in saved fitted FWHM windows.", {
             "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit job. Supply this or fit_archive."},
             ARCHIVE: {"type": "path", "description": "Saved .json fit results file. Supply this or fit_job_id."},
+            "basis": {"type": "path", "description": "Optional pBASEX basis. Defaults to the basis used for the fit."},
             "mode": {"type": "string", "choices": list(MODES), "default": "counts",
                      "description": "Use counts for Poisson errors or shots for shot bootstrap."},
             "shots": {"type": "path", "description": "Required in shot mode. Remind the user to choose the HDF5 "
@@ -315,6 +320,7 @@ def agent_operations():
                   "Diagnose shot-yield autocorrelation and moving-block bootstrap sensitivity for fitted peaks.", {
             "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit. Supply this or fit_archive."},
             ARCHIVE: {"type": "path", "description": "Saved pBASEX fit archive. Supply this or fit_job_id."},
+            "basis": {"type": "path", "description": "Optional pBASEX basis. Defaults to the basis used for the fit."},
             "shots": {"type": "path", "required": True, "description": "Matching shot-resolved HDF5 checkpoint."},
             "replicates": {"type": "integer", "default": BLOCK_REPLICATES},
             "confidence": {"type": "number", "default": DEFAULT_CONFIDENCE},
@@ -506,8 +512,12 @@ def _show_uniform(energy, intensity, beta, unit, x_label, name):
     section.on_value_change(lambda event: redraw() if event.value and chart is None else None)
 
 
-def _table(headers, rows):
-    return ui.table(columns=[dict(name=key, field=key, label=label) for key, label in headers.items()],
+def _table(headers, rows, *, compact_columns=()):
+    columns = [dict(name=key, field=key, label=label) for key, label in headers.items()]
+    for column in columns:
+        if column["name"] in compact_columns:
+            column.update(classes="vmi-pbasex-fit-column", headerClasses="vmi-pbasex-fit-column")
+    return ui.table(columns=columns,
                     rows=[{"id": index, **row} for index, row in enumerate(rows)],
                     row_key="id", pagination=12).classes("w-full")
 
@@ -546,18 +556,20 @@ def _show_uncertainties(jobs, job):
     bootstrap = job.extra["panel_form"]["mode"] == "shots"
     unit = "eV" if job.extra["alpha"] is not None else "detector pixel²"
     theme.form_section("Shot-bootstrap errors" if bootstrap else "Poisson counting errors")
+    if basis := job.extra.get("basis"):
+        ui.label(f"Basis · {basis}").classes("vmi-caption break-all")
     rows = []
     yields = []
     yield_names = []
     beta_by_peak = {}
-    peak_labels = {}
+    peaks = job.extra["peak_windows"]
     peak_index = -1
     for row in csv.DictReader(io.StringIO(content)):
         if row["kind"] != "window" or row["quantity"] == "spectrum":
             continue
         if row["quantity"] == "yield":
             peak_index += 1
-        peak = job.extra["peak_windows"][peak_index]
+        peak = peaks[peak_index]
         peak_number, center = peak["peak"], peak["center"]
         label = escape(peak.get("name") or f"Peak {peak_number}")
         value = float(row["value"] or "nan")
@@ -567,15 +579,14 @@ def _show_uncertainties(jobs, job):
             yields.append((center, *estimate))
             yield_names.append(label)
         else:
-            beta_by_peak.setdefault(peak_number, []).append((int(row["order"]), *estimate))
-            peak_labels[peak_number] = label
-        rows.append(dict(peak=peak_number,
+            beta_by_peak.setdefault(peak_index, []).append((int(row["order"]), *estimate))
+        rows.append(dict(peak=peak_number, peak_name=peak.get("name") or "—",
                          window=f"{_display(row['lower'])} to {_display(row['upper'])}",
                          quantity=f"β{row['order']}" if row["quantity"] == "beta" else "Yield",
                          value=_display(row["value"]), se=_display(row["se"]),
                          ci=f"{_display(row['ci_lower'])} to {_display(row['ci_upper'])}",
                          valid=row["valid_replicates"]))
-    headers = {"peak": "Peak", "window": f"FWHM window ({unit})", "quantity": "Quantity",
+    headers = {"peak": "Peak", "peak_name": "Peak name", "window": f"FWHM window ({unit})", "quantity": "Quantity",
                "value": "Estimate", "se": "Standard error"}
     if bootstrap:
         confidence = job.extra["panel_form"]["confidence"]
@@ -586,7 +597,8 @@ def _show_uncertainties(jobs, job):
             [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
             point_names=yield_names)))
     if beta_by_peak:
-        series = [(peak_labels[peak], points) for peak, points in beta_by_peak.items()]
+        series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
+                  for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
         orders = sorted({order for _, points in series for order, _, _ in points})
         _chart().update_figure(_plot_data(_uncertainty_figure(
             series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders)))
@@ -808,7 +820,8 @@ def build(jobs, *, status_slot, ask_agent=None):
                        [dict(peak=peak["peak"], peak_name=peak.get("name") or str(peak["peak"]),
                              profile=peak["profile"], center=_display(peak["center"]),
                              fwhm=_display(peak["fwhm"]), window=" to ".join(map(_display, peak["window"])),
-                             area=_display(peak["area"])) for peak in record["peaks"]])
+                             area=_display(peak["area"])) for peak in record["peaks"]],
+                       compact_columns=("peak_name", "profile"))
 
         def name_changed(event):
             index, value = event.args
@@ -1044,10 +1057,12 @@ def build(jobs, *, status_slot, ask_agent=None):
         settings = {key: field.value for key, field in error_fields.items()}
         settings[ARCHIVE] = settings[ARCHIVE].strip()
         parent = None if settings[ARCHIVE] else state.get("fit")
-        report(uncertainty_error, lambda: uncertainty_job(jobs, parent, **settings), uncertainty_view)
+        report(uncertainty_error, lambda: uncertainty_job(
+            jobs, parent, basis=generation_fields["basis"].value, **settings), uncertainty_view)
 
     def diagnostic_source():
         settings = {key: error_fields[key].value for key in ("shots", ARCHIVE, "seed", "window_batch", "confidence")}
+        settings["basis"] = generation_fields["basis"].value
         settings[ARCHIVE] = settings[ARCHIVE].strip()
         if not settings[ARCHIVE] and state.get("fit") is not None:
             settings["fit_job_id"] = state["fit"].id
@@ -1065,7 +1080,7 @@ def build(jobs, *, status_slot, ask_agent=None):
             block_review.clear()
             with block_review:
                 theme.form_section("Review Agent block-length diagnostic")
-                for label in ("Checkpoint", "Fit", "Replicates per block length", "Confidence level",
+                for label in ("Checkpoint", "Fit", "Basis", "Replicates per block length", "Confidence level",
                               "Random seed", "Windows per batch"):
                     ui.label(f"{label} · {summary[label]}").classes("break-all")
                 with ui.row().classes("gap-2"):
@@ -1168,6 +1183,8 @@ def build(jobs, *, status_slot, ask_agent=None):
         form_field(error_fields, ARCHIVE,
                    path_input("Saved fit results (.json)", browse="file", filters=[".json"]))
         ui.label("Leave blank to use the current fit. Select a file to use all peaks saved in it.").classes("vmi-caption")
+        ui.label("Uncertainties and block-length diagnostics use the selected pBASEX basis. "
+                 "The fit supplies the integration windows and their coordinate settings.").classes("vmi-caption")
         mode = form_field(error_fields, "mode", ui.select(
             MODES, value="counts", label="Uncertainty input").props("outlined dense").classes("w-full"))
         with ui.column().classes("w-full").bind_visibility_from(mode, "value", lambda value: value == "shots"):
@@ -1177,15 +1194,17 @@ def build(jobs, *, status_slot, ask_agent=None):
                 for key, label, value in (
                     ("replicates", "Replicates", DEFAULT_REPLICATES), ("confidence", "Confidence level", DEFAULT_CONFIDENCE),
                     ("block_length", "Block length (shots)", 1), ("seed", "Random seed", DEFAULT_SEED),
-                    ("window_batch", "Windows per batch", DEFAULT_WINDOW_BATCH),
                 ):
                     form_field(error_fields, key, num_input(label, value, step="any" if key == "confidence" else 1))
+                form_field(error_fields, "window_batch", num_input("Windows per batch", DEFAULT_WINDOW_BATCH, step=1))
+                if ask_agent:
+                    block_view = JobView(jobs, job_name=BLOCK_JOB_NAME,
+                                         results_builder=lambda job: _show_block_diagnostics(jobs, job, apply_block_length))
+                    with ui.row().classes("w-full min-w-0 items-center gap-3"):
+                        block_view.run_button("Ask Agent about block length", on_click=request_block_length) \
+                            .props("icon=smart_toy")
+                        block_view.place_status()
             if ask_agent:
-                block_view = JobView(jobs, job_name=BLOCK_JOB_NAME,
-                                     results_builder=lambda job: _show_block_diagnostics(jobs, job, apply_block_length))
-                with ui.row().classes("w-full items-center gap-3"):
-                    block_view.run_button("Ask Agent about block length", on_click=request_block_length)
-                    block_view.place_status()
                 block_review = ui.column().classes("w-full gap-2")
                 block_view.place_console("Block-length diagnostic")
         uncertainty_error = error_label()

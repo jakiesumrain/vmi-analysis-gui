@@ -5,10 +5,11 @@ from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
+from nicegui import Client, ui
 
 from vmi_analysis import pes_julia
 from vmi_analysis import pes_julia_fit
@@ -191,17 +192,21 @@ class JuliaPESBridgeTests(unittest.TestCase):
             geometry.attrs["resolution_factor"] = 2
         jobs = JobManager()
         registry = build_registry()
+        alternate_basis = root / "alternate-basis.h5"
+        alternate_basis.touch()
         with (patch.object(panel, "julia_executable", return_value="julia"),
               patch.object(shared, "generated_dir", return_value=root)):
             job, review = registry.prepare(jobs, panel.ERROR_OPERATION, {"fit_archive": str(archive)})
             shot_job, _ = registry.prepare(jobs, panel.ERROR_OPERATION, {
-                "fit_archive": str(archive), "mode": "shots", "shots": str(shots)})
+                "fit_archive": str(archive), "mode": "shots", "shots": str(shots), "basis": str(alternate_basis)})
         self.assertEqual(job.extra["peak_windows"], fits)
         self.assertEqual(review["FWHM windows"], [p["window"] for p in fits])
         self.assertIn(str(archive), job.reads)
         self.assertIn(digest, job.cmd)
         self.assertEqual(shot_job.extra["peak_windows"], fits)
         self.assertEqual(shot_job.reads[0], str(shots))
+        self.assertEqual(shot_job.cmd[5], str(alternate_basis))
+        self.assertEqual(shot_job.reads[1], str(alternate_basis))
         self.assertEqual(jobs.jobs(), [])
 
         def julia(command, *, check, env):
@@ -314,6 +319,34 @@ class JuliaBlockLengthTests(unittest.TestCase):
 
 
 class JuliaAgentOperationsTests(unittest.TestCase):
+    def test_uncertainty_plot_orders_peaks_by_center_and_table_shows_names(self):
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / "uncertainties.csv"
+            output.write_text(
+                "kind,quantity,lower,upper,x,order,value,se,ci_lower,ci_upper,valid_replicates\n"
+                "window,yield,39,41,40,0,300,3,,,\n"
+                "window,beta,39,41,40,2,0.4,0.04,,,\n"
+                "window,yield,9,11,10,0,200,2,,,\n"
+                "window,beta,9,11,10,2,0.1,0.01,,,\n",
+                encoding="utf-8",
+            )
+            job = Job(panel.ERROR_JOB_NAME, status="done", extra={
+                panel.RESULT: str(output), "panel_form": {"mode": "counts"}, "alpha": None,
+                "peak_windows": [{"peak": 1, "name": "Outer", "center": 40},
+                                 {"peak": 2, "name": "Inner", "center": 10}],
+            })
+            client = Client(ui.page("/_test_pbasex_uncertainty_display"))
+            self.addCleanup(client.delete)
+            chart = Mock()
+            with client, patch.object(panel, "_chart", return_value=chart):
+                panel._show_uncertainties(JobManager(), job)
+            beta = chart.update_figure.call_args.args[0]["data"]
+            self.assertEqual([trace["name"] for trace in beta], ["Inner", "Outer"])
+            self.assertEqual([trace["y"][0] for trace in beta], [.1, .4])
+            table = next(element for element in client.elements.values() if isinstance(element, ui.table))
+            self.assertEqual([(row["peak"], row["peak_name"]) for row in table.rows],
+                             [(1, "Outer"), (1, "Outer"), (2, "Inner"), (2, "Inner")])
+
     def test_reattaching_agent_fit_preserves_saved_form_edits(self):
         job = Job(panel.FIT_JOB_NAME)
         job.extra.update(agent_panel=True, panel_form=dict(
@@ -376,8 +409,10 @@ class JuliaAgentOperationsTests(unittest.TestCase):
                           region=request["region"], baseline=review["baseline"])
         fit.status = "done"
         jobs._jobs[fit.id] = fit
+        alternate_basis = root / "alternate-basis.h5"
+        alternate_basis.touch()
         for mode, source_path in (("counts", counts), ("shots", shots)):
-            params = {"fit_job_id": fit.id, "mode": mode}
+            params = {"fit_job_id": fit.id, "mode": mode, "basis": str(alternate_basis)}
             if mode == "shots":
                 params["shots"] = str(shots)
             errors, review = registry.prepare(jobs, panel.ERROR_OPERATION, params)
@@ -385,10 +420,14 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertTrue(errors.extra["agent_panel"])
             self.assertEqual(errors.extra["spectrum_job_id"], spectrum.id)
             self.assertEqual(errors.reads[0], str(source_path))
+            self.assertEqual(errors.reads[1], str(alternate_basis))
+            self.assertEqual(errors.cmd[5], str(alternate_basis))
+            self.assertEqual(review["Basis"], str(alternate_basis))
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
         diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
-                                               {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99})
+                                               {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99,
+                                                "basis": str(alternate_basis)})
         self.assertEqual(summary["Replicates per block length"], 5000)
         self.assertEqual(summary["Confidence level"], .99)
         self.assertEqual(diagnostic.extra["panel_form"]["confidence"], .99)

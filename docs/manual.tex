@@ -2286,9 +2286,11 @@ radial grid and Legendre orders for the inversion.
         select the matching \code{localizations\_circularized.h5} checkpoint.
         To use all peaks in a results file, choose it under
         \emph{Saved fit results (.json)}. This works after a restart without
-        regenerating the spectrum or refitting. The panel uses the archived
-        inversion settings and FWHM windows. Leave the field blank to use
-        the current fit.
+        regenerating the spectrum or refitting. Leave the field blank to use
+        the current fit. Uncertainties and block-length diagnostics use
+        \emph{Existing pBASEX basis}. The fit supplies the FWHM windows
+        and the other inversion settings. The selected basis must support
+        the input geometry and cover the fitted windows.
 \end{enumerate}
 
 The uncertainty table reports integrated yield and $\beta$ with standard
