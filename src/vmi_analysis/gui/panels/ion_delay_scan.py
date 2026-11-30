@@ -2,6 +2,7 @@
 
 import csv
 import json
+from math import isfinite
 from pathlib import Path
 import sys
 
@@ -141,24 +142,20 @@ def scan_plot(rows):
     }}""")
 
 
-def momentum_figure(row, edges, counts, colormap, scale, percentiles):
+def momentum_figure(row, edges, counts, colormap, scale, limits):
+    low, high = limits
     colorbar = dict(title="Counts per bin", thickness=14)
     if scale == "log":
         positive = counts > 0
         values = counts[positive]
         z = np.full(counts.shape, np.nan, dtype=np.float32)
         z[positive] = np.log10(values)
-        low, high = np.percentile(values, percentiles) if values.size else (1, 10)
-        if low == high:
-            high = 2 * low
         zmin, zmax = np.log10([low, high])
         ticks = np.unique([zmin, *range(int(np.ceil(zmin)), int(np.floor(zmax)) + 1), zmax])
         colorbar.update(tickvals=ticks.tolist(), ticktext=[f"{10**tick:.4g}" for tick in ticks])
     else:
         z = _compact_values(counts)
-        zmin, zmax = np.percentile(counts, percentiles)
-        if zmin == zmax:
-            zmax = zmin + 1
+        zmin, zmax = limits
 
     figure = go.Figure(go.Heatmap(
         x=edges.tolist(), y=edges.tolist(), z=z, colorscale=colormap, zmin=zmin, zmax=zmax,
@@ -197,29 +194,42 @@ def momentum_card(output, row, colormap, scale):
             return
         with np.load(histogram, allow_pickle=False) as data:
             edges, counts = data["edges"], data["counts"]
+        positive = counts[counts > 0]
+        auto_linear = (0, max(1, int(counts.max())))
+        auto_log = ((int(positive.min()), max(int(positive.max()), int(positive.min()) + 1))
+                    if positive.size else (1, 10))
+        displayed_scale = scale.value
+        limits = auto_linear if displayed_scale == "linear" else auto_log
         with field_grid():
-            minimum = num_input("Vmin percentile", 0, min=0, max=100, step="any")
-            maximum = num_input("Vmax percentile", 100, min=0, max=100, step="any")
-        warning = ui.label("Enter percentiles with 0 ≤ Vmin < Vmax ≤ 100.").classes("vmi-caption text-negative")
+            minimum = num_input("Vmin (counts/bin)", None, step="any").props(f'placeholder="Auto ({limits[0]:,})"')
+            maximum = num_input("Vmax (counts/bin)", None, step="any").props(f'placeholder="Auto ({limits[1]:,})"')
+        warning = ui.label().classes("vmi-caption text-negative")
         warning.set_visibility(False)
-        limits = (0, 100)
-        figure = momentum_figure(row, edges, counts, colormap.value, scale.value, limits)
+        figure = momentum_figure(row, edges, counts, colormap.value, displayed_scale, limits)
         chart = ui.plotly(plot_options(figure)).classes("w-full")
 
         def redraw():
-            chart.update_figure(plot_options(momentum_figure(row, edges, counts, colormap.value, scale.value, limits)))
-
-        def update_limits():
-            nonlocal limits
-            low, high = minimum.value, maximum.value
-            valid = low is not None and high is not None and 0 <= low < high <= 100
+            nonlocal limits, displayed_scale
+            logarithmic = scale.value == "log"
+            auto_low, auto_high = auto_log if logarithmic else auto_linear
+            minimum.props(f'placeholder="Auto ({auto_low:,})"')
+            maximum.props(f'placeholder="Auto ({auto_high:,})"')
+            low = auto_low if minimum.value is None else minimum.value
+            high = auto_high if maximum.value is None else maximum.value
+            valid = isfinite(low) and isfinite(high) and 0 <= low < high and (not logarithmic or low > 0)
+            warning.set_text("Enter 0 < Vmin < Vmax for a log scale." if logarithmic
+                             else "Enter 0 ≤ Vmin < Vmax.")
             warning.set_visibility(not valid)
             if valid:
                 limits = low, high
-                redraw()
+            elif displayed_scale != scale.value:
+                limits = auto_low, auto_high
+            displayed_scale = scale.value
+            updated = momentum_figure(row, edges, counts, colormap.value, displayed_scale, limits)
+            chart.update_figure(plot_options(updated))
 
-        minimum.on_value_change(update_limits)
-        maximum.on_value_change(update_limits)
+        minimum.on_value_change(redraw)
+        maximum.on_value_change(redraw)
         colormap.on_value_change(redraw)
         scale.on_value_change(redraw)
 
@@ -275,7 +285,7 @@ def render_results(output, table, rows, settings):
             colormap = ui.select(list(COLORMAPS), label="Colormap", value="Viridis").props("outlined dense")
             scale = ui.select({"linear": "Linear", "log": "Logarithmic"}, label="Color scale",
                               value="linear").props("outlined dense")
-        ui.label("Percentiles use all bins on the linear scale and occupied bins on the log scale."
+        ui.label("Leave Vmin or Vmax blank for an automatic limit. Log scale hides empty bins."
                  ).classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 lg:grid-cols-2 gap-4 w-full"):
             for row in sorted(rows, key=lambda item: (float(item["delay_ps"]), item["folder"])):
