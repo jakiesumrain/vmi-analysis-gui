@@ -226,12 +226,24 @@ def show_shot_results(jobs, job, result_key, chart):
         result_table({"peak": "Peak", "name": "Peak name", "window": f"FWHM window ({unit})", "quantity": "Quantity",
                       "value": "Estimate", "se": "Standard error", "interval": interval_label,
                       "valid": "Valid draws"}, peak_rows)
-    chart().update_figure(plot_options(_pointwise_plot(
-        [("Spectrum", spectrum)], "Spectrum uncertainty", x_label, "Intensity (arb. units)", pointwise)))
-    if beta:
-        chart().update_figure(plot_options(_pointwise_plot(
-            [(f"β{order}", rows) for order, rows in beta.items()], "Angular anisotropy uncertainty",
-            x_label, "β (dimensionless)", pointwise)))
+    pointwise_section = ui.expansion("Pointwise uncertainties", icon="show_chart", value=False).classes("w-full").props(
+        'header-class="vmi-section-toggle text-primary" expand-icon-class="text-primary"')
+    rendered = False
+
+    def show_pointwise(event):
+        nonlocal rendered
+        if not event.value or rendered:
+            return
+        with pointwise_section:
+            chart().update_figure(plot_options(_pointwise_plot(
+                [("Spectrum", spectrum)], "Spectrum uncertainty", x_label, "Intensity (arb. units)", pointwise)))
+            if beta:
+                chart().update_figure(plot_options(_pointwise_plot(
+                    [(f"β{order}", rows) for order, rows in beta.items()], "Angular anisotropy uncertainty",
+                    x_label, "β (dimensionless)", pointwise)))
+        rendered = True
+
+    pointwise_section.on_value_change(show_pointwise)
 
     def download():
         stream = io.StringIO(newline="")

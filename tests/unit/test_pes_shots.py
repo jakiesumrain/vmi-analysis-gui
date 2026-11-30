@@ -189,15 +189,26 @@ class PyAbelBootstrapTests(unittest.TestCase):
         self.addCleanup(client.delete)
         job = panel.Job(panel.SHOTS_JOB_NAME, status="done", extra={panel.SHOTS_RESULT: str(output)})
         charts = [Mock() for _ in range(4)]
+        create_chart = Mock(side_effect=charts)
         with client:
-            show_shot_results(JobManager(), job, panel.SHOTS_RESULT, Mock(side_effect=charts))
+            show_shot_results(JobManager(), job, panel.SHOTS_RESULT, create_chart)
             selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
             table = next(element for element in client.elements.values() if isinstance(element, ui.table))
             self.assertEqual(selector.value, "percentile")
             self.assertIn("80% bootstrap percentile interval", selector.options.values())
             self.assertEqual([(row["name"], row["quantity"]) for row in table.rows], [("Xe", "Yield"), ("Xe", "β2")])
+            section = next(element for element in client.elements.values()
+                           if isinstance(element, ui.expansion) and element.text == "Pointwise uncertainties")
+            self.assertFalse(section.value)
+            self.assertEqual(create_chart.call_count, 2)
+            section.open()
             self.assertIn("80% pointwise percentile interval",
                           charts[2].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
+            self.assertEqual(charts[3].update_figure.call_args.args[0]["layout"]["title"]["text"],
+                             "Angular anisotropy uncertainty")
+            section.close()
+            section.open()
+            self.assertEqual(create_chart.call_count, 4)
             selector.value = "se"
             self.assertIn("error_y", charts[0].update_figure.call_args.args[0]["data"][0])
 
