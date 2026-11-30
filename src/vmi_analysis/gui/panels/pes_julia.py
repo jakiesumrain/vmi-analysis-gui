@@ -1206,8 +1206,7 @@ def build(jobs, *, status_slot, ask_agent=None):
                         block_view.place_status()
             if ask_agent:
                 block_review = ui.column().classes("w-full gap-2")
-                with ui.column().classes("w-full min-w-0 vmi-pbasex-block-console"):
-                    block_view.place_console("Block-length diagnostic")
+                block_view.place_console("Block-length diagnostic")
         uncertainty_error = error_label()
         with action_bar(uncertainty_view, "Calculate peak uncertainties", on_click=calculate_errors):
             pass
