@@ -1,7 +1,7 @@
 """Build matched detector-position and TOF views for ion momentum analysis."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import tempfile
@@ -22,9 +22,12 @@ DEFAULT_MM_PER_PIXEL = 75 / 180
 TRANSVERSE_CONVERSION = 839.3094724161837
 LONGITUDINAL_CONVERSION = 1.784795
 MOMENTUM_BINS = 161
-OXYGEN_MASS_U = 16.0
-OXYGEN_TOF_NS = 4885.76
-POLYNOMIAL_LIMIT_AU = 160.0
+# Exponents of (Δt in μs, R² in mm²). The transverse correction also multiplies X or Y.
+TRANSVERSE_TERMS = {"xy_dt": (1, 0), "xy_r2": (0, 1), "xy_dt2": (2, 0),
+                    "xy_r2_dt": (1, 1), "xy_dt3": (3, 0)}
+LONGITUDINAL_TERMS = {"z_r2": (0, 1), "z_dt2": (2, 0), "z_r2_dt": (1, 1),
+                      "z_dt3": (3, 0), "z_r4": (0, 2), "z_r2_dt2": (2, 1), "z_dt4": (4, 0)}
+MOMENTUM_TERMS = TRANSVERSE_TERMS | LONGITUDINAL_TERMS
 
 
 @dataclass(frozen=True)
@@ -35,56 +38,39 @@ class SpeciesMomentum:
     charge: int
     t0_ns: float
     pz_scale: float = 1.0
+    coefficients: dict[str, float] = field(default_factory=dict)
 
 
 def momentum_components(x, y, tof, species, center, mm_per_pixel):
     """Return the three momentum components in atomic units for positive TOF."""
     transverse = TRANSVERSE_CONVERSION * species.mass_u * mm_per_pixel / tof
-    return (transverse * (x.astype(float) - center[0]), transverse * (y.astype(float) - center[1]),
-            LONGITUDINAL_CONVERSION * species.charge * species.pz_scale * (species.t0_ns - tof))
+    dx, dy = x.astype(float) - center[0], y.astype(float) - center[1]
+    delta_ns = species.t0_ns - tof
+    longitudinal = LONGITUDINAL_CONVERSION * species.charge * species.pz_scale * delta_ns
+    if any(species.coefficients.values()):
+        delta_us = delta_ns / 1000
+        radius_sq = (dx * mm_per_pixel)**2 + (dy * mm_per_pixel)**2
+
+        def correction(terms):
+            return sum(value * delta_us**time_power * radius_sq**radius_power
+                       for key, (time_power, radius_power) in terms.items()
+                       if (value := species.coefficients.get(key, 0)))
+
+        transverse = transverse + mm_per_pixel * correction(TRANSVERSE_TERMS)
+        longitudinal = longitudinal + correction(LONGITUDINAL_TERMS)
+    return transverse * dx, transverse * dy, longitudinal
 
 
-def oxygen_scaled_t0(mass_u, charge):
-    return OXYGEN_TOF_NS * np.sqrt(mass_u / (OXYGEN_MASS_U * charge))
-
-
-def polynomial_momentum_components(x, y, tof, species, center, mm_per_pixel):
-    """Evaluate the supplied oxygen-reference model with mm and μs inputs."""
-    a = species.mass_u / OXYGEN_MASS_U
-    b = species.charge
-    scale = np.sqrt(a * b)
-    tau = np.sqrt(b / a) * (tof - species.t0_ns) / 1000
-    X = (x.astype(float) - center[0]) * mm_per_pixel
-    Y = (y.astype(float) - center[1]) * mm_per_pixel
-    radius_sq = X**2 + Y**2
-    longitudinal = scale * (
-        312.68 * tau + 0.011545 * radius_sq + 6.8175 * tau**2
-        - 0.0016119 * radius_sq * tau - 0.61458 * tau**3 + 3.2141e-7 * radius_sq**2
-        - 0.010424 * radius_sq * tau**2 - 5.2163 * tau**4
-    )
-    # Factor R out of F_perp and cancel it against X/R or Y/R, including at R=0.
-    transverse = scale * (
-        4.5586 - 0.097123 * tau + 1.1114e-4 * radius_sq - 0.025513 * tau**2
-        + 1.7719e-4 * radius_sq * tau - 0.25058 * tau**3
-    )
-    return transverse * X, transverse * Y, longitudinal
-
-
-def momentum_projections(path, reference, species, center, mm_per_pixel, triggers, offsets, *,
-                         stopped, model="simple", outside_domain=None):
+def momentum_projections(path, reference, species, center, mm_per_pixel, triggers, offsets, *, stopped):
     """Accumulate both projections with the same bin scale, using bounded working memory."""
     paths = segment_files(path)
     if len(paths) + 1 != len(offsets):
         raise ValueError("The acquisition segments changed. Plot positions and TOF again.")
     by_source = {source: [] for source in ARRIVALS}
-    polynomial = model == "oxygen"
-    convert = polynomial_momentum_components if polynomial else momentum_components
     for index, item in enumerate(species):
-        if polynomial and item.charge <= 0:
-            raise ValueError("The O⁺ reference model requires positive ion charge.")
         by_source[item.source].append((index, item))
 
-    def blocks(outside=None):
+    def blocks():
         for (data, _), start, stop in zip(paths, offsets[:-1], offsets[1:], strict=True):
             with h5py.File(data, "r") as file:
                 actual = _trigger_times(file, reference)
@@ -101,22 +87,14 @@ def momentum_projections(path, reference, species, center, mm_per_pixel, trigger
                             low, high = item.window_ns
                             mask = valid & (tof >= low) & (tof <= high)
                             if np.any(mask):
-                                values = convert(x[mask], y[mask], tof[mask], item, center, mm_per_pixel)
+                                values = momentum_components(x[mask], y[mask], tof[mask], item, center, mm_per_pixel)
                                 if not np.isfinite(values).all():
-                                    raise ValueError("Momentum values overflowed. Check the scales and ion mass.")
-                                if polynomial:
-                                    px, py, pz = values
-                                    inside = np.hypot(np.hypot(px, py), pz) <= POLYNOMIAL_LIMIT_AU
-                                    if outside is not None:
-                                        outside[index] += np.count_nonzero(~inside)
-                                    if not np.any(inside):
-                                        continue
-                                    values = tuple(axis[inside] for axis in values)
+                                    raise ValueError("Momentum values overflowed. Check the calibration and coefficients.")
                                 yield index, values
 
     extents = np.zeros(len(species))
     totals = np.zeros(len(species), dtype=np.int64)
-    for index, values in blocks(outside_domain):
+    for index, values in blocks():
         extents[index] = max(extents[index], *(np.max(np.abs(axis)) for axis in values))
         totals[index] += len(values[0])
     edges = [np.linspace(-bound, bound, MOMENTUM_BINS + 1) for bound in np.maximum(extents, 1)]

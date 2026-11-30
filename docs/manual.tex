@@ -2430,10 +2430,24 @@ position or TOF plot, or type bounds, to link the two views. Fit Gaussian
 TOF peaks and assign their identity, charge, TOF window, and zero-momentum
 reference. Save or load species assignments as JSON.
 
-Enter the detector center, detector scale, and species parameters before
-plotting momenta. Choose the reconstruction model that matches your
-calibration. The Agent can prepare the initial histograms. Use \emph{Ask Agent}
-in the result view to review gates, fits, species assignments, or reconstruction.
+Enter the detector center in pixels, detector scale in mm per pixel,
+and each species' ion mass and zero-momentum TOF $t_0$ before plotting
+momenta. The fit suggests a species TOF window. An assignment can be saved
+before you enter $t_0$.
+
+The default uses the simple momentum formula. For calibrated corrections,
+expand \emph{Higher-order coefficients} for each species. Let $X$ and $Y$
+be detector offsets from the center in mm, $R^2=X^2+Y^2$, and
+$\Delta t=(t_0-t)/1000$ in microseconds when both TOFs are in ns.
+The transverse polynomial is multiplied by $X$ for the $p_x$ correction
+and $Y$ for the $p_y$ correction. The longitudinal polynomial is added
+directly to $p_z$. Choose coefficient units so the resulting corrections
+are in atomic units. All additional coefficients default to zero.
+
+The Agent can prepare the initial histograms. Use \emph{Ask Agent} in
+the result view to review gates, fits, species assignments, or
+reconstruction. Enter any missing reference values before approving
+reconstruction.
 
 \subsection{Ion Pipeline}
 

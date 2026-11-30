@@ -860,7 +860,7 @@ class AgentPanelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "from your workspace"):
                 self.registry.prepare(self.jobs, "ion_momenta", params)
 
-    def test_ion_momenta_context_operations_validate_models_and_require_panel_views(self):
+    def test_ion_momenta_context_operations_validate_calibration_and_require_panel_views(self):
         for operation in (ion_momenta.GATE_OPERATION, ion_momenta.FIT_OPERATION,
                           ion_momenta.SPECIES_OPERATION, ion_momenta.MOMENTUM_OPERATION):
             with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "Ask Agent"):
@@ -869,22 +869,24 @@ class AgentPanelTests(unittest.TestCase):
         def parameters(**changes):
             assignment = {"formula": "Xe", "charge": 2, "source": "pixels",
                           "window_ns": [9000, 9100], "mass_u": 131.293, "t0_ns": 9050, "pz_scale": 1.5}
-            return {"model": "simple", "center_px": [10, 12], "mm_per_pixel": .4,
+            return {"center_px": [10, 12], "mm_per_pixel": .4,
                     "assignments": [assignment]} | changes
 
         settings, species = ion_momenta._momentum_parameters(parameters(), ("pixels",), "TDC1Rising")
         self.assertEqual(settings["assignments"][0]["t0_ns"], 9050)
         self.assertEqual((species[0].mass_u, species[0].charge, species[0].pz_scale), (131.293, 2, 1.5))
-        oxygen = parameters(model="oxygen")
-        oxygen["assignments"][0].update(t0_ns=None, mass_u=128)
-        settings, species = ion_momenta._momentum_parameters(oxygen, ("pixels",), "TDC1Rising")
-        self.assertEqual(settings["assignments"][0]["t0_ns"], ion_momenta.oxygen_scaled_t0(128, 2))
-        self.assertEqual(species[0].pz_scale, 1)
+        edited = parameters()
+        edited["assignments"][0].update(mass_u=128, coefficients={"z_dt2": -3})
+        settings, species = ion_momenta._momentum_parameters(edited, ("pixels",), "TDC1Rising")
+        self.assertEqual(species[0].t0_ns, 9050)
+        self.assertEqual(species[0].coefficients, {"z_dt2": -3})
         for change in ({"model": "unknown"}, {"center_px": [0, float("nan")]}, {"mm_per_pixel": 0},
                        {"assignments": []}, {"assignments": [{"source": "pixels"}]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ion_momenta._momentum_parameters(parameters(**change), ("pixels",), "TDC1Rising")
-        for field, value in (("mass_u", 0), ("source", "clusters"), ("charge", 0), ("pz_scale", 0)):
+        for field, value in (("mass_u", 0), ("source", "clusters"), ("charge", 0), ("pz_scale", 0),
+                             ("t0_ns", None), ("coefficients", {"z_dt2": float("nan")}),
+                             ("coefficients", {"z_constant": 2})):
             changed = parameters()
             changed["assignments"][0][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -963,14 +965,32 @@ class AgentPanelTests(unittest.TestCase):
             self.assertEqual(document["species"][0]["formula"], "Xe")
             self.assertEqual(document["species"][0]["charge"], -2)
             self.assertIs(type(document["species"][0]["charge"]), int)
+            self.assertIsNone(document["species"][0]["t0_ns"])
 
+            self.assertEqual(asyncio.run(buttons["Plot momenta"]())["status"], "failed")
             buttons["Ask Agent about reconstruction"]()
             reconstruction = views[-1]
             reconstruction_draft = reconstruction.bind({})
-            reconstruction.render_review(None, reconstruction_draft, Mock(), Mock())
-            result = asyncio.run(reconstruction.run_interactive(reconstruction_draft))
+            self.assertEqual(reconstruction_draft["center_px"], [None, None])
+            self.assertIsNone(reconstruction_draft["assignments"][0]["t0_ns"])
+            approve = AsyncMock()
+            reconstruction.render_review(None, reconstruction_draft, approve, Mock())
+            asyncio.run(buttons["Approve momentum reconstruction"]())
+            approve.assert_not_awaited()
+            for label, value in (("Detector center X (px, required)", 0), ("Detector center Y (px, required)", 1),
+                                 ("Detector scale (mm/px, required)", .4), ("Ion mass (u, required)", 140.0),
+                                 ("Zero-momentum TOF t₀ (ns, required)", 11.0), ("Δt⁴", .25)):
+                field = [element for element in client.elements.values() if element._props.get("label") == label][-1]
+                field.value = value
+            asyncio.run(buttons["Approve momentum reconstruction"]())
+            approve.assert_awaited_once()
+            accepted = reconstruction.bind(reconstruction_draft | approve.call_args.args[0])
+            result = asyncio.run(reconstruction.run_interactive(accepted))
             self.assertEqual(result["status"], "done")
             self.assertEqual(result["results"][0]["formula"], "Xe")
+            self.assertEqual(result["results"][0]["t0_ns"], 11.0)
+            self.assertEqual(result["settings"]["assignments"][0]["coefficients"]["z_dt4"], .25)
+            self.assertEqual(asyncio.run(buttons["Plot momenta"]())["settings"], result["settings"])
 
             buttons["Ask Agent about X/Y gate"]()
             clear_gate = views[-1]
