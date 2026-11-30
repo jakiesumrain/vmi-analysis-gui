@@ -20,6 +20,7 @@ from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
 from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..jobs import Job
+from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist)
 from .ion_pipeline_options import ALGORITHMS, COUNT_SOURCES, LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
@@ -278,7 +279,7 @@ def scaled_plot(figure):
     scale = ui.select(Y_SCALES, value="linear", label="Y-axis scale",
                       on_change=update).props("outlined dense").classes("w-48")
     chart = ui.plotly(plot_options(figure)).classes("w-full")
-    return replace
+    return replace, chart
 
 
 def peak_yield_plot(rows, options, names):
@@ -307,6 +308,7 @@ def peak_yield_plot(rows, options, names):
         }}
     }}""")
 
+    return chart
 
 def show_results(job):
     output = shared.checked_path(job.extra["output"])
@@ -321,6 +323,7 @@ def show_results(job):
     ui.label(f"{len(successful):,} of {len(rows):,} peak measurements complete").classes("vmi-caption")
     if weighted and (reference := next((row[GMD2_REFERENCE] for row in rows if row.get(GMD2_REFERENCE)), None)):
         ui.label(f"Scan-wide GMD2 reference: {float(reference):.6g} nA").classes("vmi-caption")
+    slides = []
     with ui.row().classes("items-center gap-2"):
         files = [(csv_file, "Yield CSV"), (output / FIGURE_NAME, "Yield plot PNG")]
         if "ratio_csv" in job.extra:
@@ -330,12 +333,15 @@ def show_results(job):
                 url = file_url(path)
                 ui.button(label, icon="download", on_click=lambda path=path, url=url:
                           ui.download.from_url(url, filename=path.name)).props("flat")
+        if successful and job.name == JOB_NAME:
+            powerpoint_button(output, slides)
         if not shared.SERVER:
             open_folder_button(output, "Open output folder")
     if successful:
         names = [peak["name"] for peak in options["peaks"]]
         with ui.expansion("Peak yield comparison", icon="show_chart", value=False).classes("w-full"):
-            peak_yield_plot(rows, options, names)
+            chart = peak_yield_plot(rows, options, names)
+            slides.append(("Peak yield comparison", "", chart))
         with theme.panel_card():
             theme.form_section("Peak yield ratio")
             if len(names) < 2:
@@ -352,7 +358,8 @@ def show_results(job):
                 ui.label("Ratio = numerator yield per frame / denominator yield per frame for the same folder. "
                          "Missing measurements and zero denominators appear as gaps. "
                          "Zero ratios are omitted on logarithmic axes.").classes("vmi-subtitle")
-                replace_ratio = scaled_plot(ratio_figure(rows, numerator.value, denominator.value))
+                replace_ratio, chart = scaled_plot(ratio_figure(rows, numerator.value, denominator.value))
+                slides.append(("Peak yield ratio", "", chart))
     with ui.expansion("Peak measurements", icon="table_chart").classes("w-full"):
         columns = [("folder", "Folder"), ("peak", "Peak"), ("delay_mm", "Delay (mm)"),
                    ("counts", "Weighted counts" if weighted else "Counts"),
