@@ -8,6 +8,7 @@ import json
 from math import isclose
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
 import h5py
 from nicegui import ui
@@ -527,14 +528,56 @@ def _display(value):
     return f"{value:.6g}" if np.isfinite(value) else "—"
 
 
-def _uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_names=None):
+class _UncertaintyPoint(NamedTuple):
+    x: float
+    estimate: float | None
+    se: float | None
+    interval: tuple[float, float] | None
+
+
+def _percentile_interval(row):
+    try:
+        low, high = (float(row.get(key) or "nan") for key in ("ci_lower", "ci_upper"))
+    except ValueError:
+        return None
+    return (low, high) if np.isfinite((low, high)).all() and low <= high else None
+
+
+def _uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_names=None,
+                        percentile_label=None, show_percentiles=False):
     fig = go.Figure()
-    hover = ("<b>%{customdata}</b><br>%{x:.6g}, %{y:.6g}<extra></extra>" if orders is None
-             else "β%{x}: %{y:.6g}<extra>%{fullData.name}</extra>")
-    for name, points in series:
-        x, values, errors = zip(*points)
-        fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8},
-                        error_y={"type": "data", "array": errors}, hovertemplate=hover, customdata=point_names)
+    extra = "<extra></extra>" if orders is None else "<extra>%{fullData.name}</extra>"
+    hover = "<b>%{customdata}</b><br>%{x:.6g}, %{y:.6g}" if orders is None else "β%{x}: %{y:.6g}"
+    interval_traces = []
+    for index, (name, points) in enumerate(series):
+        x, values, errors, intervals = zip(*points)
+        color = SERIES_COLORS[index % len(SERIES_COLORS)]
+        group = str(index)
+        customdata = point_names
+        template = hover
+        if percentile_label:
+            descriptions = [f"{interval[0]:.10g} to {interval[1]:.10g}" if interval else "unavailable"
+                            for interval in intervals]
+            customdata = list(zip(point_names or [""] * len(points), descriptions, strict=True))
+            template = hover.replace("%{customdata}", "%{customdata[0]}") + f"<br>{percentile_label}: %{{customdata[1]}}"
+        fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8, "color": color},
+                        offsetgroup=group, legendgroup=group, hovertemplate=template + extra, customdata=customdata,
+                        error_y=None if show_percentiles else {"type": "data", "array": errors})
+        if show_percentiles:
+            valid = [(point.x, *point.interval) for point in points
+                     if point.estimate is not None and point.interval is not None]
+            if valid:
+                positions, lows, highs = zip(*valid)
+                # Anchor the interval independently so a fitted estimate outside it stays visible at its true value.
+                midpoints = [low / 2 + high / 2 for low, high in zip(lows, highs, strict=True)]
+                interval_traces.append(go.Scatter(
+                    x=positions, y=midpoints, mode="markers", marker={"size": 8, "color": "rgba(0,0,0,0)"},
+                    offsetgroup=group, legendgroup=group, showlegend=False, hoverinfo="skip",
+                    error_y={"type": "data", "symmetric": False, "color": color,
+                             "array": [high - mid for high, mid in zip(highs, midpoints, strict=True)],
+                             "arrayminus": [mid - low for mid, low in zip(midpoints, lows, strict=True)]},
+                ))
+    fig.add_traces(interval_traces)
     _style(fig, title)
     fig.update_layout(height=544, margin={"l": 80, "r": 30, "t": 60, "b": 60})
     fig.update_xaxes(title_text=x_title, automargin=True)
@@ -553,7 +596,10 @@ def _show_uncertainties(jobs, job):
     path = shared.checked_path(job.extra[RESULT])
     with jobs.preview_read_access([path]):
         content = path.read_text(encoding="utf-8")
-    bootstrap = job.extra["panel_form"]["mode"] == "shots"
+    form = job.extra["panel_form"]
+    bootstrap = form["mode"] == "shots"
+    confidence = form.get("confidence", DEFAULT_CONFIDENCE)
+    percentile_label = f"{confidence * 100:g}% bootstrap percentile interval" if bootstrap else None
     unit = "eV" if job.extra["alpha"] is not None else "detector pixel²"
     theme.form_section("Shot-bootstrap errors" if bootstrap else "Poisson counting errors")
     if basis := job.extra.get("basis"):
@@ -574,34 +620,48 @@ def _show_uncertainties(jobs, job):
         label = escape(peak.get("name") or f"Peak {peak_number}")
         value = float(row["value"] or "nan")
         error = float(row["se"] or "nan")
-        estimate = (value if np.isfinite(value) else None, error if np.isfinite(error) else None)
+        interval = _percentile_interval(row) if bootstrap else None
+        estimate = (value if np.isfinite(value) else None, error if np.isfinite(error) else None, interval)
         if row["quantity"] == "yield":
-            yields.append((center, *estimate))
+            yields.append(_UncertaintyPoint(center, *estimate))
             yield_names.append(label)
         else:
-            beta_by_peak.setdefault(peak_index, []).append((int(row["order"]), *estimate))
+            beta_by_peak.setdefault(peak_index, []).append(_UncertaintyPoint(int(row["order"]), *estimate))
         rows.append(dict(peak=peak_number, peak_name=peak.get("name") or "—",
                          window=f"{_display(row['lower'])} to {_display(row['upper'])}",
                          quantity=f"β{row['order']}" if row["quantity"] == "beta" else "Yield",
                          value=_display(row["value"]), se=_display(row["se"]),
-                         ci=f"{_display(row['ci_lower'])} to {_display(row['ci_upper'])}",
-                         valid=row["valid_replicates"]))
+                         ci=" to ".join(map(_display, interval)) if interval else "—",
+                         valid=row.get("valid_replicates", "")))
     headers = {"peak": "Peak", "peak_name": "Peak name", "window": f"FWHM window ({unit})", "quantity": "Quantity",
                "value": "Estimate", "se": "Standard error"}
     if bootstrap:
-        confidence = job.extra["panel_form"]["confidence"]
-        headers.update(ci=f"{confidence:.0%} percentile interval", valid="Valid β draws")
-    if yields:
-        ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
-        _chart().update_figure(_plot_data(_uncertainty_figure(
-            [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
-            point_names=yield_names)))
-    if beta_by_peak:
+        headers.update(ci=percentile_label, valid="Valid β draws")
+    if yields or beta_by_peak:
+        if bootstrap:
+            display = ui.select({"percentile": percentile_label, "se": "±1 standard error"},
+                                value="percentile", label="Error bars").props("outlined dense")
+        else:
+            ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
+        yield_chart = _chart() if yields else None
+        beta_chart = _chart() if beta_by_peak else None
         series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
                   for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
-        orders = sorted({order for _, points in series for order, _, _ in points})
-        _chart().update_figure(_plot_data(_uncertainty_figure(
-            series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders)))
+        orders = sorted({point.x for _, points in series for point in points})
+
+        def redraw(show_percentiles):
+            options = {"percentile_label": percentile_label, "show_percentiles": show_percentiles}
+            if yield_chart is not None:
+                yield_chart.update_figure(_plot_data(_uncertainty_figure(
+                    [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
+                    point_names=yield_names, **options)))
+            if beta_chart is not None:
+                beta_chart.update_figure(_plot_data(_uncertainty_figure(
+                    series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders, **options)))
+
+        if bootstrap:
+            display.on_value_change(lambda event: redraw(event.value == "percentile"))
+        redraw(bootstrap)
     _table(headers, rows)
     ui.button("Download uncertainty CSV", icon="download",
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")
