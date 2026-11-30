@@ -1,0 +1,147 @@
+"""Shared PES peak result tables and uncertainty displays."""
+
+from html import escape
+from typing import NamedTuple
+
+import numpy as np
+import plotly.graph_objects as go
+from nicegui import ui
+
+from vmi_analysis.pes import SPECTRUM_DENSITY_VERSION
+
+from ..centroid_plots import SERIES_COLORS, _style
+
+
+def spectrum_density_units(meta):
+    x_unit = "eV" if meta.get("alpha") is not None else "detector pixel²"
+    if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
+        return "arb. units", f"arb. units × {x_unit}"
+    numerator = "electrons" if meta.get("checkpoint_stamp") else "signal"
+    return f"{numerator}/{x_unit}", numerator
+
+
+def spectrum_density_title(meta):
+    unit, numerator = spectrum_density_units(meta)
+    if unit == "arb. units":
+        quantity = "Intensity"
+    elif numerator == "electrons":
+        quantity = "dN/dE" if meta.get("alpha") is not None else "dN/d(r²)"
+    else:
+        quantity = "Signal density"
+    return f"{quantity} ({unit})"
+
+
+def add_fit_overlay(fig, x, total, peaks, *, name="Peak fit", color=SERIES_COLORS[1], dash="solid"):
+    fig.add_scatter(x=x.tolist(), y=total.tolist(), name=name, mode="lines",
+                    line={"color": color, "dash": dash})
+    for peak in peaks:
+        low, high = peak["window"]
+        fig.add_vrect(x0=low, x1=high, fillcolor=color, line_width=0, opacity=0.10)
+
+
+def result_table(headers, rows, *, compact_columns=()):
+    columns = [dict(name=key, field=key, label=label) for key, label in headers.items()]
+    for column in columns:
+        if column["name"] in compact_columns:
+            column.update(classes="vmi-pbasex-fit-column", headerClasses="vmi-pbasex-fit-column")
+    return ui.table(columns=columns,
+                    rows=[{"id": index, **row} for index, row in enumerate(rows)],
+                    row_key="id", pagination=12).classes("w-full")
+
+
+def display_number(value):
+    value = float(value) if value != "" else np.nan
+    return f"{value:.6g}" if np.isfinite(value) else "—"
+
+
+class UncertaintyPoint(NamedTuple):
+    x: float
+    estimate: float | None
+    se: float | None
+    interval: tuple[float, float] | None
+
+
+def percentile_interval(row):
+    try:
+        low, high = (float(row[key]) for key in ("ci_lower", "ci_upper"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (low, high) if np.isfinite((low, high)).all() and low <= high else None
+
+
+def uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_names=None,
+                        percentile_label=None, show_percentiles=False):
+    fig = go.Figure()
+    extra = "<extra></extra>" if orders is None else "<extra>%{fullData.name}</extra>"
+    hover = "<b>%{customdata}</b><br>%{x:.6g}, %{y:.6g}" if orders is None else "β%{x}: %{y:.6g}"
+    interval_traces = []
+    for index, (name, points) in enumerate(series):
+        x, values, errors, intervals = zip(*points)
+        color = SERIES_COLORS[index % len(SERIES_COLORS)]
+        group = str(index)
+        customdata = point_names
+        template = hover
+        if percentile_label:
+            descriptions = [f"{interval[0]:.10g} to {interval[1]:.10g}" if interval else "unavailable"
+                            for interval in intervals]
+            customdata = list(zip(point_names or [""] * len(points), descriptions, strict=True))
+            template = hover.replace("%{customdata}", "%{customdata[0]}") + f"<br>{percentile_label}: %{{customdata[1]}}"
+        fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8, "color": color},
+                        offsetgroup=group, legendgroup=group, hovertemplate=template + extra, customdata=customdata,
+                        error_y=None if show_percentiles else {"type": "data", "array": errors})
+        if show_percentiles:
+            valid = [(point.x, *point.interval) for point in points
+                     if point.estimate is not None and point.interval is not None]
+            if valid:
+                positions, lows, highs = zip(*valid)
+                # Anchor the interval independently so a fitted estimate outside it stays visible at its true value.
+                midpoints = [low / 2 + high / 2 for low, high in zip(lows, highs, strict=True)]
+                interval_traces.append(go.Scatter(
+                    x=positions, y=midpoints, mode="markers", marker={"size": 8, "color": "rgba(0,0,0,0)"},
+                    offsetgroup=group, legendgroup=group, showlegend=False, hoverinfo="skip",
+                    error_y={"type": "data", "symmetric": False, "color": color,
+                             "array": [high - mid for high, mid in zip(highs, midpoints, strict=True)],
+                             "arrayminus": [mid - low for mid, low in zip(midpoints, lows, strict=True)]},
+                ))
+    fig.add_traces(interval_traces)
+    _style(fig, title)
+    fig.update_layout(height=544, margin={"l": 80, "r": 30, "t": 60, "b": 60})
+    fig.update_xaxes(title_text=x_title, automargin=True)
+    fig.update_yaxes(title_text=y_title, automargin=True)
+    if orders is not None:
+        fig.update_layout(scattermode="group", scattergap=0.55, showlegend=True,
+                          legend={"orientation": "v", "x": 1.02, "xanchor": "left", "y": 1, "yanchor": "top"})
+        fig.update_xaxes(type="category", categoryorder="array", categoryarray=orders,
+                         tickmode="array", tickvals=orders, ticktext=[f"β{order}" for order in orders])
+    return fig
+
+
+def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label, *,
+                    chart, plot_data, yield_unit):
+    if not yields and not beta_by_peak:
+        return
+    bootstrap = percentile_label is not None
+    if bootstrap:
+        display = ui.select({"percentile": percentile_label, "se": "±1 standard error"},
+                            value="percentile", label="Error bars").props("outlined dense")
+    else:
+        ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
+    yield_chart = chart() if yields else None
+    beta_chart = chart() if beta_by_peak else None
+    series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
+              for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
+    orders = sorted({point.x for _, points in series for point in points})
+
+    def redraw(show_percentiles):
+        options = {"percentile_label": percentile_label, "show_percentiles": show_percentiles}
+        if yield_chart is not None:
+            yield_chart.update_figure(plot_data(uncertainty_figure(
+                [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", yield_unit,
+                point_names=yield_names, **options)))
+        if beta_chart is not None:
+            beta_chart.update_figure(plot_data(uncertainty_figure(
+                series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders, **options)))
+
+    if bootstrap:
+        display.on_value_change(lambda event: redraw(event.value == "percentile"))
+    redraw(bootstrap)

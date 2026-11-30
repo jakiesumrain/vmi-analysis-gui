@@ -103,7 +103,7 @@ def _schedule_shutdown_after_last_client(client) -> None:
 
 PANEL_OPERATIONS = build_registry()
 ACTIVE_JOB_LABELS = {
-    pes.JOB_NAME: "PES (PyAbel)",
+    **dict.fromkeys(pes.JOB_NAMES, "PES (PyAbel)"),
     **dict.fromkeys(pes_julia.JOB_NAMES, "PES (PBASEX)"),
 }
 
@@ -412,8 +412,8 @@ def index() -> None:
                 pes_workflows = None
 
                 def navigate(name):
-                    if name == pes.JOB_NAME or name in pes_julia.JOB_NAMES:
-                        pes_workflows.value = "pyabel" if name == pes.JOB_NAME else "julia"
+                    if name in pes.JOB_NAMES or name in pes_julia.JOB_NAMES:
+                        pes_workflows.value = "pyabel" if name in pes.JOB_NAMES else "julia"
                         panels.value = pes.JOB_NAME
                     else:
                         panels.value = name

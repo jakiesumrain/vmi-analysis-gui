@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from math import isclose
 from pathlib import Path
 
 import abel
@@ -12,10 +13,10 @@ from scipy.signal import find_peaks
 from scipy.special import voigt_profile
 
 from .centroiding.plot_data import save_plot_data
-from .centroiding.spectrum_calibration import scale_spectrum
 from .imaging.centering import brightest_pixel
 
 _FWHM_PER_SIGMA = 2 * np.sqrt(2 * np.log(2))
+SPECTRUM_DENSITY_VERSION = 1
 ABEL_METHODS = {
     "hansenlaw": "Hansen–Law",
     "three_point": "Three-point",
@@ -74,7 +75,7 @@ def load_image(path):
 
 
 def extract_spectrum(image, geometry=Geometry(), alpha=None, *, method="hansenlaw"):
-    """Return detector r², calibrated x, reference intensity, and the chosen center."""
+    """Return detector r², calibrated x, density per unit x, and the chosen center."""
     return _analyze_image(image, geometry, alpha, method, 0)[:4]
 
 
@@ -108,10 +109,16 @@ def _analyze_image(image, geometry, alpha, method, beta_order,
                               transform_options=options).transform
     radius, speed = abel.tools.vmi.angular_integration_3D(inverted)
     radius_limit = min(radius_limit, min(centered.shape) / 2 - 1)
-    inside = (radius > 0) & (radius <= radius_limit)
+    inside = radius <= radius_limit
+    # toPES skips the first radial sample because it expects that sample at zero.
     q_grid, intensity = abel.tools.vmi.toPES(radius[inside], speed[inside].copy(), 1.0)
-    q_detector = q_grid / geometry.resolution**2
-    energy, intensity = scale_spectrum(q_detector, intensity, alpha)
+    positive = q_grid > 0
+    scale = 1.0 if alpha is None else alpha
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Alpha must be finite and positive.")
+    q_detector = q_grid[positive] / geometry.resolution**2
+    energy = q_detector * scale
+    intensity = intensity[positive] * (geometry.resolution**2 / scale)
     if not energy.size or not np.isfinite(energy).all() or not np.isfinite(intensity).all():
         raise ValueError("Abel inversion did not produce a finite spectrum.")
     angular = _angular_moments(inverted, int(radius_limit), beta_order, geometry.resolution, alpha) if beta_order else None
@@ -121,11 +128,12 @@ def _analyze_image(image, geometry, alpha, method, beta_order,
 def _angular_moments(image, rmax, order, resolution, alpha):
     distribution = abel.tools.vmi.Distributions(rmax=rmax, order=order)(image)
     radius = distribution.r[1:]
-    # Convert Legendre coefficients to differential moments in r². All orders
+    # Convert Legendre coefficients to differential moments on the spectrum axis. All orders
     # share the spherical Jacobian 4πr² and the conversion dr/d(r²) = 1/(2r).
-    moments = 2 * np.pi * radius * distribution.harmonics()[:, 1:]
+    scale = 1.0 if alpha is None else alpha
+    moments = 2 * np.pi * radius * distribution.harmonics()[:, 1:] * (resolution**2 / scale)
     moments[:, ~distribution.valid[1:]] = np.nan
-    x, _ = scale_spectrum((radius / resolution) ** 2, moments[0], alpha)
+    x = (radius / resolution) ** 2 * scale
     return x, moments
 
 
@@ -330,6 +338,10 @@ def fit_peaks(x, y, region, guesses=(), baseline="Constant", *, auto_profile="Ga
     return x, total, background * yscale, np.asarray(components) * yscale, y - total, rows
 
 
+def same_peak_window(first, second):
+    return all(isclose(first[key], second[key], rel_tol=1e-9, abs_tol=1e-9) for key in ("center", "fwhm"))
+
+
 def evaluate_fit_for_plot(x, background, peaks):
     """Evaluate the fitted model on a dense grid, including around narrow peaks."""
     first, last = np.argmin(x), np.argmax(x)
@@ -395,6 +407,7 @@ def main(argv=None):
     if not records:
         raise SystemExit("[PES] No spectra generated.")
     save_plot_data(args.output, {"alpha": args.alpha, "images": records,
+                                "density_version": SPECTRUM_DENSITY_VERSION,
                                 "abel_method": args.abel_method, "beta_order": args.beta_order,
                                 "quadrants": [name for name, selected in zip(QUADRANT_ORDER, use_quadrants)
                                               if selected],

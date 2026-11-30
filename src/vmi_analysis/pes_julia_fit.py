@@ -5,14 +5,13 @@ import csv
 from dataclasses import asdict
 from hashlib import sha256
 import json
-from math import isclose
 from pathlib import Path
 import tempfile
 
 import numpy as np
 
 from .paths import validate_distinct_output
-from .pes import BASELINE_PARAMETERS, PeakGuess, fit_peaks
+from .pes import BASELINE_PARAMETERS, PeakGuess, fit_peaks, same_peak_window
 
 FIT_SCHEMA = "vmi-pbasex-peak-fit/1"
 ARCHIVE_SCHEMA = "vmi-pbasex-fit-archive/1"
@@ -122,8 +121,7 @@ def archive_peaks(archive):
 
 
 def _matching_peak(peak, existing):
-    return next((other for other in existing if all(
-        isclose(peak[key], other[key], rel_tol=1e-9, abs_tol=1e-9) for key in ("center", "fwhm"))), None)
+    return next((other for other in existing if same_peak_window(peak, other)), None)
 
 
 def _new_peaks(peaks):

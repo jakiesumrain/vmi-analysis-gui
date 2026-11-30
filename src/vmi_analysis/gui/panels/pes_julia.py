@@ -8,7 +8,6 @@ import json
 from math import isclose
 from pathlib import Path
 import sys
-from typing import NamedTuple
 
 import h5py
 from nicegui import ui
@@ -35,6 +34,9 @@ from ..jobs import Job, ResourceBusyError
 from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input, path_input,
                      persist)
 from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _csv_download, _style_comparison_plot
+
+from .pes_result_display import (UncertaintyPoint as _UncertaintyPoint, add_fit_overlay, display_number as _display,
+                                 percentile_interval as _percentile_interval, result_table as _table, show_peak_plots)
 
 JOB_NAME = "PES (Julia)"
 FIT_JOB_NAME = "PES (Julia fit)"
@@ -513,83 +515,6 @@ def _show_uniform(energy, intensity, beta, unit, x_label, name):
     section.on_value_change(lambda event: redraw() if event.value and chart is None else None)
 
 
-def _table(headers, rows, *, compact_columns=()):
-    columns = [dict(name=key, field=key, label=label) for key, label in headers.items()]
-    for column in columns:
-        if column["name"] in compact_columns:
-            column.update(classes="vmi-pbasex-fit-column", headerClasses="vmi-pbasex-fit-column")
-    return ui.table(columns=columns,
-                    rows=[{"id": index, **row} for index, row in enumerate(rows)],
-                    row_key="id", pagination=12).classes("w-full")
-
-
-def _display(value):
-    value = float(value) if value != "" else np.nan
-    return f"{value:.6g}" if np.isfinite(value) else "—"
-
-
-class _UncertaintyPoint(NamedTuple):
-    x: float
-    estimate: float | None
-    se: float | None
-    interval: tuple[float, float] | None
-
-
-def _percentile_interval(row):
-    try:
-        low, high = (float(row.get(key) or "nan") for key in ("ci_lower", "ci_upper"))
-    except ValueError:
-        return None
-    return (low, high) if np.isfinite((low, high)).all() and low <= high else None
-
-
-def _uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_names=None,
-                        percentile_label=None, show_percentiles=False):
-    fig = go.Figure()
-    extra = "<extra></extra>" if orders is None else "<extra>%{fullData.name}</extra>"
-    hover = "<b>%{customdata}</b><br>%{x:.6g}, %{y:.6g}" if orders is None else "β%{x}: %{y:.6g}"
-    interval_traces = []
-    for index, (name, points) in enumerate(series):
-        x, values, errors, intervals = zip(*points)
-        color = SERIES_COLORS[index % len(SERIES_COLORS)]
-        group = str(index)
-        customdata = point_names
-        template = hover
-        if percentile_label:
-            descriptions = [f"{interval[0]:.10g} to {interval[1]:.10g}" if interval else "unavailable"
-                            for interval in intervals]
-            customdata = list(zip(point_names or [""] * len(points), descriptions, strict=True))
-            template = hover.replace("%{customdata}", "%{customdata[0]}") + f"<br>{percentile_label}: %{{customdata[1]}}"
-        fig.add_scatter(name=name, x=x, y=values, mode="markers", marker={"size": 8, "color": color},
-                        offsetgroup=group, legendgroup=group, hovertemplate=template + extra, customdata=customdata,
-                        error_y=None if show_percentiles else {"type": "data", "array": errors})
-        if show_percentiles:
-            valid = [(point.x, *point.interval) for point in points
-                     if point.estimate is not None and point.interval is not None]
-            if valid:
-                positions, lows, highs = zip(*valid)
-                # Anchor the interval independently so a fitted estimate outside it stays visible at its true value.
-                midpoints = [low / 2 + high / 2 for low, high in zip(lows, highs, strict=True)]
-                interval_traces.append(go.Scatter(
-                    x=positions, y=midpoints, mode="markers", marker={"size": 8, "color": "rgba(0,0,0,0)"},
-                    offsetgroup=group, legendgroup=group, showlegend=False, hoverinfo="skip",
-                    error_y={"type": "data", "symmetric": False, "color": color,
-                             "array": [high - mid for high, mid in zip(highs, midpoints, strict=True)],
-                             "arrayminus": [mid - low for mid, low in zip(midpoints, lows, strict=True)]},
-                ))
-    fig.add_traces(interval_traces)
-    _style(fig, title)
-    fig.update_layout(height=544, margin={"l": 80, "r": 30, "t": 60, "b": 60})
-    fig.update_xaxes(title_text=x_title, automargin=True)
-    fig.update_yaxes(title_text=y_title, automargin=True)
-    if orders is not None:
-        fig.update_layout(scattermode="group", scattergap=0.55, showlegend=True,
-                          legend={"orientation": "v", "x": 1.02, "xanchor": "left", "y": 1, "yanchor": "top"})
-        fig.update_xaxes(type="category", categoryorder="array", categoryarray=orders,
-                         tickmode="array", tickvals=orders, ticktext=[f"β{order}" for order in orders])
-    return fig
-
-
 def _show_uncertainties(jobs, job):
     if job.status != "done":
         return
@@ -637,31 +562,8 @@ def _show_uncertainties(jobs, job):
                "value": "Estimate", "se": "Standard error"}
     if bootstrap:
         headers.update(ci=percentile_label, valid="Valid β draws")
-    if yields or beta_by_peak:
-        if bootstrap:
-            display = ui.select({"percentile": percentile_label, "se": "±1 standard error"},
-                                value="percentile", label="Error bars").props("outlined dense")
-        else:
-            ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
-        yield_chart = _chart() if yields else None
-        beta_chart = _chart() if beta_by_peak else None
-        series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
-                  for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
-        orders = sorted({point.x for _, points in series for point in points})
-
-        def redraw(show_percentiles):
-            options = {"percentile_label": percentile_label, "show_percentiles": show_percentiles}
-            if yield_chart is not None:
-                yield_chart.update_figure(_plot_data(_uncertainty_figure(
-                    [("Yield", yields)], "Peak yield", f"Fitted peak center ({unit})", "Integrated yield (electrons)",
-                    point_names=yield_names, **options)))
-            if beta_chart is not None:
-                beta_chart.update_figure(_plot_data(_uncertainty_figure(
-                    series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders, **options)))
-
-        if bootstrap:
-            display.on_value_change(lambda event: redraw(event.value == "percentile"))
-        redraw(bootstrap)
+    show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label,
+                    chart=_chart, plot_data=_plot_data, yield_unit="Integrated yield (electrons)")
     _table(headers, rows)
     ui.button("Download uncertainty CSV", icon="download",
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")
@@ -827,11 +729,7 @@ def build(jobs, *, status_slot, ask_agent=None):
         if record:
             x, total, _, _ = evaluate_fit_for_plot(np.asarray(record["fit_x"]),
                                                   np.asarray(record["background"]), record["peaks"])
-            fig.add_scatter(x=x.tolist(), y=total.tolist(), name="Peak fit", mode="lines",
-                            line_color=SERIES_COLORS[1])
-            for peak in record["peaks"]:
-                fig.add_vrect(x0=peak["window"][0], x1=peak["window"][1],
-                              fillcolor=SERIES_COLORS[1], line_width=0, opacity=0.10)
+            add_fit_overlay(fig, x, total, record["peaks"])
         _style_comparison_plot(fig, 402, beta_orders=beta)
         fig.update_layout(uirevision=revision, selectdirection="h", selections=[], selectionrevision=f"{low}:{high}",
                           dragmode="select" if selecting else "zoom")

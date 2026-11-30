@@ -2149,10 +2149,11 @@ Open \emph{PyAbel} or \emph{PBASEX} within \emph{PES}.
 \subsubsection{PyAbel}
 
 \textbf{Purpose.} Generate and compare photoelectron spectra from 2D VMI
-images. Fit one or more peaks in a selected interval.
+images, or generate a spectrum and shot-bootstrap uncertainties from one
+corrected checkpoint. Fit one or more peaks in a selected interval.
 
 \begin{enumerate}
-  \item Click \emph{Add image}, or paste one image path per line. Use
+  \item Select \emph{VMI images}. Click \emph{Add image}, or paste one image path per line. Use
         \code{vmi\_2d\_raw.npy} from Centroiding,
         \code{image\_circularized.txt} from Circularize, or the NumPy images
         from Binning. For text input, use a whitespace-separated matrix.
@@ -2171,8 +2172,10 @@ images. Fit one or more peaks in a selected interval.
   \item Enter $\alpha$ in eV per squared detector pixel if you have an
         energy calibration. The horizontal coordinate is $E=\alpha r^2$.
         With $\alpha$ blank, the plot uses detector pixel squared.
-        The same $\alpha$ applies to all images and scales the horizontal
-        coordinate only.
+        The same $\alpha$ applies to all images. PyAbel reports a signal
+        density per eV, or per detector pixel squared without $\alpha$.
+        It adjusts both axes so that integrating the spectrum over
+        corresponding windows gives the same yield.
   \item Choose an \emph{Abel method}. Hansen--Law is the default.
         Select a \emph{Maximum $\beta$ order} to extract even Legendre
         coefficients through $L=10$. The default is \emph{Off}.
@@ -2184,6 +2187,45 @@ images. Fit one or more peaks in a selected interval.
         click \emph{Apply axes} after entering limits. Blank limits use
         automatic scaling. The plot updates immediately.
 \end{enumerate}
+
+\textbf{Corrected shot checkpoint.} Select \emph{Corrected shot checkpoint}
+and choose the HDF5 file exported by Circularize. PyAbel builds the pooled
+count image from the stored events and takes the center and resolution from
+the checkpoint. Set the rotation, optional $\alpha$, inversion method, and
+maximum $\beta$ order before generating the spectrum.
+
+For a checkpoint, the spectrum is in detected electrons per eV, or
+electrons per detector pixel squared without $\alpha$. Peak yields are
+integrals of this density in electrons. Generate a new pooled spectrum
+to run the density-based bootstrap. Use a new fit results file for fits
+on the new intensity scale.
+
+The original spectrum shows the total fitted curve and shades its FWHM
+windows. Review the named windows and residuals below. Save additional
+peaks to the same JSON file for the same checkpoint and inversion
+settings. A matching peak center and FWHM updates the name if edited.
+Press Enter in the fit results path field to inspect the saved fits for
+the current spectrum. Use \emph{Delete fit results file} to remove the
+saved JSON after confirming its path. The fitted area describes the model peak. The
+bootstrap yield integrates the PyAbel spectrum over the FWHM window and
+can include background and neighboring peaks.
+
+Click \emph{Calculate uncertainties} after choosing the replicate count,
+confidence level, block length, and random seed. The job resamples the full
+shot roster, including zero-hit shots, and runs one inversion per draw.
+Length 1 samples individual shots. A longer length samples contiguous
+blocks with replacement. The last block is trimmed to the original shot
+count. The inversion settings and fitted windows stay fixed.
+
+The spectrum and enabled $\beta$ orders show pointwise percentile bands.
+The job reports peak yield and $\beta$ for all windows in the selected
+fit results file. With no saved file it uses the current fit, if any.
+Peak plots can switch from percentile intervals to one standard
+error on either side of the estimate. A window $\beta$ comes from the
+ratio of the integrated angular and isotropic moments for each draw.
+The $\beta$ uncertainty requires at least two valid draws and at least
+90\% valid draws. Download the results CSV and the settings JSON from
+the shot-bootstrap console.
 
 \textbf{Angular anisotropy.} When enabled, the $\beta$ plot appears directly
 below the spectrum. Use \emph{$\beta$ spectrum} to select an image.

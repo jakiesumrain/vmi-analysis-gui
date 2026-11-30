@@ -1,0 +1,276 @@
+"""Generate PyAbel spectra and shot-bootstrap uncertainty from corrected checkpoints."""
+
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryFile
+
+import h5py
+import numpy as np
+from tqdm import tqdm
+
+from .centroiding.plot_data import load_plot_data, save_plot_data
+from .circularization.checkpoint import event_pixels
+from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
+                  _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
+
+DEFAULT_REPLICATES = 1000
+DEFAULT_SEED = 42
+DEFAULT_CONFIDENCE = 0.95
+MIN_VALID_BETA = 0.90
+CHUNK_SIZE = 250_000
+
+
+def source_stamp(path):
+    stat = Path(path).stat()
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def _chunks(size, step=CHUNK_SIZE):
+    for start in range(0, size, step):
+        yield slice(start, min(start + step, size))
+
+
+def _checkpoint_geometry(source, rotation):
+    if source.attrs.get("schema_version") != 1:
+        raise ValueError("Choose a schema-1 corrected checkpoint from Circularize.")
+    geometry = source["geometry"]
+    attrs = geometry.attrs
+    if (attrs.get("coordinate_units"), attrs.get("x_direction"), attrs.get("y_direction")) != (
+            "detector_pixel", "right", "down"):
+        raise ValueError("The corrected checkpoint has unsupported detector coordinates.")
+    resolution = float(attrs["resolution_factor"])
+    if not np.isfinite(resolution) or resolution <= 0:
+        raise ValueError("The checkpoint resolution factor must be finite and positive.")
+    edges = [np.asarray(geometry[key], dtype=float) for key in ("x_edges", "y_edges")]
+    for axis in edges:
+        if (axis.ndim != 1 or axis.size < 6 or not np.isfinite(axis).all()
+                or np.any(np.diff(axis) <= 0) or not np.allclose(np.diff(axis) * resolution, 1)):
+            raise ValueError("The checkpoint edges must describe a uniform image grid at its stored resolution.")
+    center = np.asarray(attrs["center_xy"], dtype=float)
+    if center.shape != (2,):
+        raise ValueError("The checkpoint center must contain X and Y.")
+    center = (center - [axis[0] for axis in edges]) * resolution - 0.5
+    return Geometry(tuple(center), rotation, resolution), edges
+
+
+def index_checkpoint(path, cache, rotation):
+    """Read event columns in chunks and store compact (roster position, flat pixel) pairs."""
+    with h5py.File(path, "r") as source:
+        geometry, (x_edges, y_edges) = _checkpoint_geometry(source, rotation)
+        shot_ids = source["shots/id"][:]
+        if shot_ids.ndim != 1 or not shot_ids.size or shot_ids.dtype.kind != "i":
+            raise ValueError("The checkpoint needs a nonempty roster of unique integer shot IDs.")
+        sorter = np.argsort(shot_ids)
+        ordered = shot_ids[sorter]
+        if np.any(ordered[1:] == ordered[:-1]):
+            raise ValueError("Shot IDs must be unique in the checkpoint roster.")
+        frame, x, y = (source[f"events/{key}"] for key in ("shot_id", "x_corrected", "y_corrected"))
+        if (frame.ndim != 1 or frame.shape != x.shape or frame.shape != y.shape
+                or frame.dtype.kind != "i" or x.dtype.kind != "f" or y.dtype.kind != "f"):
+            raise ValueError("The checkpoint needs matching numeric corrected event columns.")
+        shape = len(y_edges) - 1, len(x_edges) - 1
+        pooled = np.zeros(shape, dtype=np.int64)
+        pairs = None
+        if cache is not None:
+            pairs = cache.create_dataset("events", shape=(len(frame), 2), dtype="i8")
+        for part in _chunks(len(frame)):
+            ids = frame[part]
+            index = np.searchsorted(ordered, ids)
+            if np.any(index == len(ordered)) or not np.array_equal(ordered[index], ids):
+                raise ValueError("A corrected event refers to a shot outside the checkpoint roster.")
+            inside, rows, cols = event_pixels(x[part], y[part], x_edges, y_edges)
+            if not inside.all():
+                raise ValueError("A corrected event is outside the checkpoint histogram.")
+            np.add.at(pooled, (rows, cols), 1)
+            if pairs is not None:
+                pairs[part, 0] = sorter[index]
+                pairs[part, 1] = rows * shape[1] + cols
+    return geometry, len(shot_ids), pooled, pairs
+
+
+def shot_multiplicities(rng, shots, block_length):
+    """Draw moving blocks of roster positions, with replacement and without wraparound."""
+    if block_length == 1:
+        return np.bincount(rng.integers(shots, size=shots), minlength=shots)
+    count = (shots + block_length - 1) // block_length
+    starts = rng.integers(shots - block_length + 1, size=count)
+    selected = (starts[:, None] + np.arange(block_length)).ravel()[:shots]
+    return np.bincount(selected, minlength=shots)
+
+
+def resampled_image(image, pairs, multiplicities):
+    image.fill(0)
+    flat = image.ravel()
+    for part in _chunks(len(pairs)):
+        shot, pixel = pairs[part].T
+        np.add.at(flat, pixel, multiplicities[shot])
+    return image
+
+
+def bootstrap_settings(replicates, seed, confidence, block_length):
+    for value, label, minimum in ((replicates, "Replicates", 2), (seed, "Random seed", 0),
+                                  (block_length, "Block length", 1)):
+        if (type(value) not in (int, float) or not np.isfinite(value) or value != int(value)
+                or not minimum <= value <= np.iinfo(np.int64).max):
+            raise ValueError(f"{label} must be an integer of at least {minimum}.")
+    if type(confidence) not in (int, float) or not 0 < confidence < 1:
+        raise ValueError("Confidence level must be between 0 and 1.")
+    return dict(replicates=int(replicates), seed=int(seed), confidence=float(confidence),
+                block_length=int(block_length))
+
+
+def peak_windows(peaks):
+    if not isinstance(peaks, (list, tuple)):
+        raise ValueError("Supply a list of peak windows.")
+    result = []
+    for index, peak in enumerate(peaks, 1):
+        try:
+            center = float(peak["center"])
+            low, high = map(float, peak["window"])
+            name = peak.get("name") or ""
+            number = peak.get("peak", index)
+            if not (np.isfinite([low, center, high]).all() and low < center < high and isinstance(name, str)
+                    and type(number) is int and number > 0):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Each peak needs finite lower, center, and upper coordinates and an optional name.") from exc
+        result.append(dict(peak=number, center=center, window=[low, high], name=name.strip()))
+    return sorted(result, key=lambda peak: peak["center"])
+
+
+def _window_integral(x, values, bounds):
+    low, high = bounds
+    if low < x[0] or high > x[-1]:
+        return np.full(values.shape[:-1], np.nan)
+    return integrate_spectral_bins(x, values, bounds)[..., 0]
+
+
+def observables(energy, intensity, angular, peaks):
+    yields = [_window_integral(energy, intensity, peak["window"]) for peak in peaks]
+    blocks = [intensity, np.asarray(yields)]
+    if angular is not None:
+        x, moments = angular
+        beta = anisotropy_values(moments)
+        window_beta = []
+        for peak in peaks:
+            low, high = peak["window"]
+            if np.count_nonzero((x >= low) & (x <= high)) < 2:
+                window_beta.append(np.full(len(moments) - 1, np.nan))
+            else:
+                window_beta.append(anisotropy_values(_window_integral(x, moments, (low, high))))
+        blocks.extend((beta.ravel(), np.asarray(window_beta).ravel()))
+    return np.concatenate(blocks)
+
+
+def _summarize(samples, settings, beta_start):
+    count = settings["replicates"]
+    tail = (1 - settings["confidence"]) / 2
+    result = np.full((4, samples.shape[1]), np.nan)
+    for part in _chunks(samples.shape[1], 16):
+        for index, column in enumerate(samples[:, part].T, part.start):
+            valid = column[np.isfinite(column)]
+            result[3, index] = len(valid)
+            minimum = max(2, int(np.ceil(MIN_VALID_BETA * count))) if index >= beta_start else 2
+            if len(valid) >= minimum:
+                result[0, index] = valid.std(ddof=1)
+                result[1:3, index] = np.quantile(valid, [tail, 1 - tail])
+    return result
+
+
+def _analyze(image, geometry, settings):
+    return _analyze_image(image, geometry, settings["alpha"], settings["abel_method"], settings["beta_order"],
+                          use_quadrants=parse_quadrants(",".join(settings["quadrants"])),
+                          symmetry_axis=SYMMETRY_AXES[settings["symmetry_axis"]])
+
+
+def pooled_spectrum(path, output, rotation, settings):
+    print("[PES] Binning corrected events for the pooled spectrum", flush=True)
+    stamp = source_stamp(path)
+    geometry, nshots, image, _ = index_checkpoint(path, None, rotation)
+    if stamp != source_stamp(path):
+        raise ValueError("The checkpoint changed while it was being read. Generate spectra again.")
+    radius, energy, intensity, center, angular = _analyze(image, geometry, settings)
+    record = dict(path=str(path), center=center, rotation=geometry.angle, resolution=geometry.resolution)
+    arrays = dict(r2_0=radius, x_0=energy, y_0=intensity)
+    if angular is not None:
+        arrays.update(beta_x_0=angular[0], moments_0=angular[1])
+    save_plot_data(output, {**settings, "images": [record], "shots": nshots, "checkpoint_stamp": stamp,
+                            "density_version": SPECTRUM_DENSITY_VERSION}, **arrays)
+    print(f"[PES] {nshots:,} shots · {image.sum():,} electrons · {len(energy)} spectrum samples", flush=True)
+
+
+def bootstrap(path, output, pooled, peaks, settings):
+    meta, arrays = load_plot_data(pooled)
+    if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
+        raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
+    if (not meta.get("checkpoint_stamp") or Path(meta["images"][0]["path"]).resolve() != path.resolve()
+            or meta["checkpoint_stamp"] != source_stamp(path)):
+        raise ValueError("The corrected checkpoint changed. Generate its pooled spectrum and fit again.")
+    with TemporaryFile() as scratch, h5py.File(scratch, "w") as cache:
+        print("[PES] Indexing corrected events for shot resampling", flush=True)
+        geometry, nshots, image, pairs = index_checkpoint(path, cache, meta["images"][0]["rotation"])
+        if meta["checkpoint_stamp"] != source_stamp(path):
+            raise ValueError("The checkpoint changed while it was being read. Generate spectra again.")
+        if settings["block_length"] > nshots:
+            raise ValueError("Block length cannot exceed the number of shots.")
+        energy, intensity = arrays["x_0"], arrays["y_0"]
+        if any(low < energy[0] or high > energy[-1] for low, high in (peak["window"] for peak in peaks)):
+            raise ValueError("Every peak window must lie inside the native spectrum.")
+        angular = (arrays["beta_x_0"], arrays["moments_0"]) if meta["beta_order"] else None
+        central = observables(energy, intensity, angular, peaks)
+        draws = cache.create_dataset("observables", shape=(settings["replicates"], len(central)), dtype="f8",
+                                     chunks=(min(settings["replicates"], 32), min(len(central), 128)))
+        rng = np.random.default_rng(settings["seed"])
+        for draw in tqdm(range(settings["replicates"]), desc="PyAbel shot bootstrap"):
+            multiplicities = shot_multiplicities(rng, nshots, settings["block_length"])
+            _, grid, values, _, moments = _analyze(resampled_image(image, pairs, multiplicities), geometry, meta)
+            if not np.array_equal(grid, energy) or (angular is not None and not np.array_equal(moments[0], angular[0])):
+                raise ValueError("The PyAbel grid changed during the bootstrap.")
+            draws[draw] = observables(grid, values, moments, peaks)
+        summary = _summarize(draws, settings, len(energy) + len(peaks))
+    data = dict(energy=energy, estimate=central, se=summary[0], ci_lower=summary[1], ci_upper=summary[2],
+                valid_replicates=summary[3].astype(np.int64))
+    if angular is not None:
+        data["beta_energy"] = angular[0]
+    save_plot_data(output, dict(meta, bootstrap=settings, peaks=peaks, minimum_valid_beta_fraction=MIN_VALID_BETA), **data)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--pooled", type=Path, help="Run bootstrap using this pooled spectrum bundle")
+    parser.add_argument("--peaks", type=json.loads, default=[])
+    parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--confidence", type=float, default=DEFAULT_CONFIDENCE)
+    parser.add_argument("--block-length", type=int, default=1)
+    parser.add_argument("--rotation", type=float, default=0)
+    parser.add_argument("--alpha", type=float)
+    parser.add_argument("--abel-method", choices=ABEL_METHODS, default="hansenlaw")
+    parser.add_argument("--beta-order", type=int, choices=BETA_ORDERS, default=0)
+    parser.add_argument("--quadrants", default=",".join(QUADRANT_ORDER))
+    parser.add_argument("--symmetry-axis", choices=SYMMETRY_AXES, default="none")
+    args = parser.parse_args(argv)
+    try:
+        if args.output.suffix.lower() != ".npz" or args.output.resolve() in (
+                args.checkpoint.resolve(), args.pooled.resolve() if args.pooled else None):
+            raise ValueError("Choose a distinct .npz output file.")
+        if args.pooled:
+            settings = bootstrap_settings(args.replicates, args.seed, args.confidence, args.block_length)
+            bootstrap(args.checkpoint, args.output, args.pooled, peak_windows(args.peaks), settings)
+        else:
+            if args.alpha is not None and (not np.isfinite(args.alpha) or args.alpha <= 0):
+                raise ValueError("Alpha must be finite and positive.")
+            selected = parse_quadrants(args.quadrants)
+            quadrants = [name for name, keep in zip(QUADRANT_ORDER, selected) if keep]
+            settings = dict(alpha=args.alpha, abel_method=args.abel_method, beta_order=args.beta_order,
+                            quadrants=quadrants, symmetry_axis=args.symmetry_axis)
+            pooled_spectrum(args.checkpoint, args.output, args.rotation, settings)
+    except (OSError, ValueError, KeyError) as exc:
+        parser.exit(1, f"PyAbel checkpoint: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
