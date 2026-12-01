@@ -25,8 +25,8 @@ from ..jobs import TERMINAL, Job
 from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
-from .ion_pipeline import (FIT_SOURCES, _capture_progress, _pipeline_settings, bind_delay_ticks,
-                           delay_axis_layout, peak_yield_plot)
+from .ion_pipeline import (FIT_SOURCES, _capture_progress, _pipeline_settings, bind_delay_controls,
+                           delay_axis_layout, delay_range_fields, peak_yield_plot)
 from .ion_pipeline_options import integer, luna_settings, options_form
 
 
@@ -106,9 +106,9 @@ def scan_figure(rows, zero_mm):
 def scan_plot(rows, *, zero_mm=None):
     if zero_mm is None:
         zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
+    fields = delay_range_fields()
     chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
-
-    bind_delay_ticks(chart, zero_mm)
+    bind_delay_controls(chart, zero_mm, fields)
     return chart
 
 

@@ -213,13 +213,45 @@ def delay_axis_layout(positions_mm, *, zero_mm=0):
     )
 
 
-def bind_delay_ticks(chart, zero_mm):
+def delay_range_fields():
+    with field_grid():
+        minimum = num_input("X min (ps)", None, step="any").props('placeholder="Auto"')
+        maximum = num_input("X max (ps)", None, step="any").props('placeholder="Auto"')
+    warning = ui.label("Enter finite delay limits with X min below X max."
+                       ).classes("vmi-caption text-negative").props("role=status")
+    warning.set_visibility(False)
+    return minimum, maximum, warning
+
+
+def bind_delay_controls(chart, zero_mm, fields):
+    minimum, maximum, warning = fields
+    full_range = tuple(chart.figure["layout"]["xaxis"]["range"])
+
+    def update_range():
+        bounds = [
+            default if field.value is None else zero_mm + field.value * MM_PER_PS
+            for field, default in zip((minimum, maximum), full_range, strict=True)
+        ]
+        valid = all(isfinite(bound) for bound in bounds) and bounds[0] < bounds[1]
+        warning.set_visibility(not valid)
+        if not valid:
+            return
+        ticks, labels = delay_ticks(*bounds, zero_mm=zero_mm)
+        layout = chart.figure["layout"]
+        layout["xaxis"]["range"] = bounds
+        layout["xaxis2"].update(tickvals=ticks, ticktext=labels)
+        chart.run_plot_method("relayout", {"xaxis.range": bounds, "xaxis.autorange": False,
+                                         "xaxis2.tickvals": ticks, "xaxis2.ticktext": labels})
+
+    minimum.on_value_change(update_range)
+    maximum.on_value_change(update_range)
+
     def update_ticks(event):
         ticks, labels = delay_ticks(*event.args, zero_mm=zero_mm)
         chart.run_plot_method("relayout", {"xaxis2.tickvals": ticks, "xaxis2.ticktext": labels})
 
     chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
-        if (event && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
+        if (event && !("xaxis2.tickvals" in event) && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
             emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
         }}
     }}""")
@@ -305,7 +337,10 @@ def peak_yield_plot(rows, options, names, *, zero_mm=0):
     def update():
         peaks = [left.value, right.value] if right is not None else [left.value]
         scales = [left_scale.value, right_scale.value] if right_scale is not None else [left_scale.value]
-        chart.update_figure(plot_options(yield_figure(rows, options, peaks, scales, zero_mm=zero_mm)))
+        figure = yield_figure(rows, options, peaks, scales, zero_mm=zero_mm)
+        layout = chart.figure["layout"]
+        figure.update_layout(xaxis=layout["xaxis"], xaxis2=layout["xaxis2"])
+        chart.update_figure(plot_options(figure))
 
     with field_grid():
         left = ui.select(names, value=names[0], label="Left peak", on_change=update).props("outlined dense")
@@ -315,9 +350,9 @@ def peak_yield_plot(rows, options, names, *, zero_mm=0):
         right_scale = (ui.select(Y_SCALES, value="linear", label="Right Y-axis scale", on_change=update)
                        .props("outlined dense") if right is not None else None)
     ui.label("0.15 mm = 1 ps. Zero yields are omitted on logarithmic axes.").classes("vmi-caption")
+    fields = delay_range_fields()
     chart = ui.plotly(plot_options(yield_figure(rows, options, names[:2], zero_mm=zero_mm))).classes("w-full")
-
-    bind_delay_ticks(chart, zero_mm)
+    bind_delay_controls(chart, zero_mm, fields)
     return chart
 
 def show_results(job):
