@@ -12,7 +12,7 @@ from plotly.subplots import make_subplots
 from nicegui import ui
 
 from vmi_analysis.ion_delay_scan import (
-    COLUMNS, CSV_NAME, ENERGY_LABEL, energy_ev_from_proxy, validate,
+    COLUMNS, CSV_NAME, DEFAULT_MOMENTUM_SLOPE, ENERGY_LABEL, energy_ev_from_proxy, validate,
 )
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import CSV_NAME as YIELD_CSV
@@ -44,6 +44,7 @@ FIELDS = (
     ("center_x", "Detector center X (px)", None),
     ("center_y", "Detector center Y (px)", None),
     ("mm_per_pixel", "Detector scale (mm/px)", DEFAULT_MM_PER_PIXEL),
+    ("momentum_slope", "Momentum slope (a.u./mm)", DEFAULT_MOMENTUM_SLOPE),
     ("zero_mm", "Position at zero delay (mm)", 0),
 )
 
@@ -384,6 +385,8 @@ def render_results(output, table, rows, settings):
     gate = ""
     if all(type(settings.get(key)) in (int, float) for key in ("tof_low", "tof_high")):
         gate = f"TOF gate {settings['tof_low']:.6g}–{settings['tof_high']:.6g} ns"
+        if "momentum_slope" in settings:
+            gate += f" · Momentum slope {settings['momentum_slope']:.6g} a.u./mm"
     with ui.row().classes("items-center"):
         url = file_url(table)
         ui.button("Download original scan CSV" if legacy else "Download scan CSV", icon="download",
@@ -550,7 +553,9 @@ def build(jobs):
         with field_grid(3):
             for key, label, default in FIELDS:
                 save(num_input(label, default, step="any"), key)
-        ui.label(f"Both TOF limits are inclusive. Delay time = (position − zero position) / {MM_PER_PS:g} mm/ps."
+        ui.label("Momentum is the slope times the signed X or Y offset in mm. Both TOF limits are inclusive."
+                 ).classes("vmi-caption")
+        ui.label(f"Delay time = (position − zero position) / {MM_PER_PS:g} mm/ps."
                  ).classes("vmi-caption")
         peak_yield_fields(save)
         with action_bar(view, "Run ion delay scan", on_click=submit):

@@ -6,14 +6,30 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import h5py
 import numpy as np
 
 from vmi_analysis.gui.panels.ion_delay_scan import radial_profile
-from vmi_analysis.ion_delay_scan import measure, run
+from vmi_analysis.ion_delay_scan import DEFAULT_MOMENTUM_SLOPE, measure, momentum_blocks, run
 from vmi_analysis.ion_pipeline import PositionData
 
 
 class IonDelayScanTests(unittest.TestCase):
+    def test_calibrated_magnitude_uses_signed_offsets_and_tof_only_gates(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "dump.h5"
+            with h5py.File(path, "w"):
+                pass
+            hits = (np.array([12, 12, 20], dtype=np.uint16),
+                    np.array([5, 5, 10], dtype=np.uint16),
+                    np.array([9400., 10500., 11000.]))
+            options = dict(tof_low=9400, tof_high=10500, source="pixels", center_x=10, center_y=7,
+                           mm_per_pixel=0.5, momentum_slope=DEFAULT_MOMENTUM_SLOPE)
+            with patch("vmi_analysis.ion_delay_scan.position_blocks", return_value=iter([hits])):
+                (px, py), = momentum_blocks([(path, None, None, None)], options)
+        np.testing.assert_allclose(px, [47.72, 47.72])
+        np.testing.assert_allclose(py, [-47.72, -47.72])
+
     def test_unbinned_energy_and_histogram_cover_the_same_hits(self):
         blocks = [(np.array([3., 0.]), np.array([4., 0.])),
                   (np.array([-4.]), np.array([1.]))]

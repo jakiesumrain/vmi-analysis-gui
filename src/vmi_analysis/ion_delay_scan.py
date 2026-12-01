@@ -11,7 +11,7 @@ import h5py
 import numpy as np
 from scipy.constants import atomic_mass, electron_mass, physical_constants
 
-from .ion_momenta import COORDINATES, MOMENTUM_BINS, SpeciesMomentum, momentum_components, position_blocks, valid_positions
+from .ion_momenta import COORDINATES, MOMENTUM_BINS, position_blocks, valid_positions
 from . import ion_pipeline
 from .ion_pipeline import MM_PER_PS, positions
 from .ion_pipeline_backend import LUNA_DEFAULTS, arrivals_at_position, decoded_position, fit_peak, select_frames
@@ -20,17 +20,18 @@ from .ion_pipeline_backend import LUNA_DEFAULTS, arrivals_at_position, decoded_p
 CSV_NAME = "ion-delay-energy.csv"
 FIGURE_NAME = "ion-delay-energy.png"
 ENERGY_LABEL = "Estimated mean kinetic energy (eV)"
+DEFAULT_MOMENTUM_SLOPE = 47.72
 COLUMNS = ("folder", "delay_mm", "delay_ps", "count", "mean_energy_ev", "image", "status")
 
 
 def validate(options):
-    fields = ("tof_low", "tof_high", "mass_u", "center_x", "center_y", "mm_per_pixel", "zero_mm")
+    fields = ("tof_low", "tof_high", "mass_u", "center_x", "center_y", "mm_per_pixel", "momentum_slope", "zero_mm")
     if any(options.get(key) is None or not isfinite(options[key]) for key in fields):
         raise ValueError("Enter finite TOF limits, ion mass, detector calibration, and delay zero.")
     if not 0 < options["tof_low"] < options["tof_high"]:
         raise ValueError("Enter an increasing positive TOF range.")
-    if min(options["mass_u"], options["mm_per_pixel"]) <= 0:
-        raise ValueError("Ion mass and detector scale must be positive.")
+    if min(options[key] for key in ("mass_u", "mm_per_pixel", "momentum_slope")) <= 0:
+        raise ValueError("Ion mass, detector scale, and momentum slope must be positive.")
     if options["source"] not in COORDINATES:
         raise ValueError("Choose raw pixel hits or clustered events.")
     if type(options["workers"]) is not int or not 1 <= options["workers"] <= 8:
@@ -39,16 +40,15 @@ def validate(options):
 
 def momentum_blocks(segments, options):
     low, high = options["tof_low"], options["tof_high"]
-    species = SpeciesMomentum(options["source"], (low, high), options["mass_u"], 1, 0)
-    center = options["center_x"], options["center_y"]
+    center_x, center_y = options["center_x"], options["center_y"]
+    momentum_per_pixel = options["momentum_slope"] * options["mm_per_pixel"]
     for path, triggers, _, _ in segments:
         with h5py.File(path, "r") as dump:
-            for x, y, tof in position_blocks(dump, species.source, triggers):
+            for x, y, tof in position_blocks(dump, options["source"], triggers):
                 keep = valid_positions(x, y) & (tof >= low) & (tof <= high)
                 if keep.any():
-                    px, py, _ = momentum_components(x[keep], y[keep], tof[keep], species,
-                                                     center, options["mm_per_pixel"])
-                    yield px, py
+                    yield ((x[keep].astype(float) - center_x) * momentum_per_pixel,
+                           (y[keep].astype(float) - center_y) * momentum_per_pixel)
 
 
 def energy_ev_from_proxy(proxy, mass_u):
@@ -92,7 +92,8 @@ def save_map(path, row, edges, image, options):
     value = f"{energy:.6g} eV" if energy is not None else "unavailable"
     ax.set_title(f"{row['folder']} · {row['delay_mm']:.6g} mm · {row['delay_ps']:.6g} ps\n"
                  f"N = {row['count']:,} · Estimated mean kinetic energy = {value}\n"
-                 f"TOF gate {options['tof_low']:.6g}–{options['tof_high']:.6g} ns")
+                 f"TOF gate {options['tof_low']:.6g}–{options['tof_high']:.6g} ns · "
+                 f"Momentum slope {options['momentum_slope']:.6g} a.u./mm")
     if not row["count"]:
         ax.text(0.5, 0.5, "No hits in the TOF gate", transform=ax.transAxes,
                 ha="center", va="center", color="white")
@@ -123,6 +124,7 @@ def measure_peak_yields(delay, segments, source, options):
 
 def run(root, output, options):
     options = dict(LUNA_DEFAULTS, workers=1, keep_dumps=False, zero_mm=0,
+                   momentum_slope=DEFAULT_MOMENTUM_SLOPE,
                    wsl_distribution="", wsl_executable="") | options
     validate(options)
     yield_options = options.get("peak_yields")
