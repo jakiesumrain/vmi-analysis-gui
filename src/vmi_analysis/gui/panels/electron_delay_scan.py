@@ -111,6 +111,86 @@ def spectrum_figure(path, calibrated, axis_options):
     return fig
 
 
+def spectrum_axis_controls(axis_options, calibrated):
+    fields = {}
+    with ui.column().classes("w-full gap-2") as controls:
+        theme.form_section("Shared spectrum axes")
+        with field_grid(4):
+            for axis in ("x", "y"):
+                options = axis_options[axis]
+                automatic = options.get("autorangeoptions", {})
+                low, high = options.get("range") or (automatic.get("minallowed"), automatic.get("maxallowed"))
+                unit = " (eV)" if calibrated else " (pixel²)"
+                suffix = unit if axis == "x" else ""
+                fields[axis] = [
+                    num_input(f"All spectra {axis.upper()} {bound}{suffix}", value, step="any")
+                    .props('placeholder="Auto"')
+                    for bound, value in (("min", low), ("max", high))
+                ]
+        ui.label("Per-spectrum Y limits override shared limits. Leave them blank to inherit."
+                 ).classes("vmi-caption")
+        warning = ui.label("Enter finite axis limits with each min below its max."
+                           ).classes("vmi-caption text-negative").props("role=status")
+        warning.set_visibility(False)
+
+    def validate_axes():
+        try:
+            for minimum, maximum in fields.values():
+                linear_axis_limits(minimum.value, maximum.value)
+        except ValueError:
+            warning.set_visibility(True)
+        else:
+            warning.set_visibility(False)
+
+    for bounds in fields.values():
+        for control in bounds:
+            control.on_value_change(validate_axes)
+    return controls, fields
+
+
+def relayout_axis(chart, axis, low, high):
+    limits = linear_axis_limits(low, high)
+    chart.run_plot_method("relayout", {
+        f"{axis}axis.range": limits["range"],
+        f"{axis}axis.autorange": limits["autorange"],
+        f"{axis}axis.autorangeoptions.minallowed": limits["autorangeoptions"].get("minallowed"),
+        f"{axis}axis.autorangeoptions.maxallowed": limits["autorangeoptions"].get("maxallowed"),
+    })
+
+
+def spectrum_plot(path, calibrated, axis_options, shared_fields):
+    with field_grid():
+        y_fields = [num_input(f"Y {bound}", None, step="any").props('placeholder="Shared limit"')
+                    for bound in ("min", "max")]
+    warning = ui.label("This spectrum’s Y min must be below its Y max."
+                       ).classes("vmi-caption text-negative").props("role=status")
+    warning.set_visibility(False)
+    figure = spectrum_figure(path, calibrated, axis_options)
+    chart = ui.plotly(plot_options(figure)).classes("w-full")
+
+    def update_x():
+        try:
+            relayout_axis(chart, "x", *(field.value for field in shared_fields["x"]))
+        except ValueError:
+            # The shared controls display the validation message.
+            return
+
+    def update_y():
+        low, high = (individual.value if individual.value is not None else shared_field.value
+                     for individual, shared_field in zip(y_fields, shared_fields["y"], strict=True))
+        try:
+            relayout_axis(chart, "y", low, high)
+        except ValueError:
+            warning.set_visibility(True)
+        else:
+            warning.set_visibility(False)
+
+    for field in shared_fields["x"]:
+        field.on_value_change(update_x)
+    for field in (*shared_fields["y"], *y_fields):
+        field.on_value_change(update_y)
+
+
 def show_results(job):
     ui.label(f"Electron scan: {job.extra['source']}").classes("vmi-caption")
     if "rotation" in job.extra:
@@ -119,6 +199,10 @@ def show_results(job):
         ui.label(f"Abel center · {origin} · Rotation {job.extra['rotation']:g}° CCW").classes("vmi-caption")
     if "checkpoint_dir" in job.extra:
         ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
+    calibrated = job.extra["alpha"] is not None
+    axis_options = job.extra["axis_options"]
+    has_spectrum = False
+    controls, shared_fields = spectrum_axis_controls(axis_options, calibrated)
     for delay, name, filename, has_input in job.extra["results"]:
         with theme.panel_card():
             theme.form_section(f"{delay:g} mm · {name}")
@@ -127,13 +211,14 @@ def show_results(job):
                 url = file_url(path)
                 ui.button("Spectrum CSV", icon="download",
                           on_click=lambda url=url: ui.download.from_url(url, filename=SPECTRUM_CSV)).props("flat")
-                figure = spectrum_figure(path, job.extra["alpha"] is not None, job.extra["axis_options"])
-                ui.plotly(plot_options(figure)).classes("w-full")
+                spectrum_plot(path, calibrated, axis_options, shared_fields)
+                has_spectrum = True
             elif not has_input:
                 ui.label("No matching electron HDF5 files at this delay.").classes("vmi-caption")
             else:
                 ui.label("No spectrum was produced at this delay. See the console for the stage output."
                          ).classes("vmi-caption")
+    controls.set_visibility(has_spectrum)
 
 
 def build(jobs):
