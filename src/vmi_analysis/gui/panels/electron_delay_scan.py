@@ -13,7 +13,8 @@ from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 
 from .. import shared, theme
 from ..agent_panels import number
-from ..centroid_plots import _style, linear_axis_limits, plot_options
+from ..centroid_plots import (SPECTRUM_PLOT_HEIGHT, SPECTRUM_X_DOMAIN, SUMMARY_PLOT_MARGINS,
+                              _style, linear_axis_limits, plot_options)
 from ..jobs import Job, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
@@ -110,8 +111,10 @@ def spectrum_figure(path, calibrated, axis_options):
                                y=[float(row["intensity"]) for row in rows], mode="lines",
                                hovertemplate="%{x:.6g}<br>Intensity %{y:.6g}<extra></extra>"))
     _style(fig, "")
-    fig.update_layout(height=345, margin=dict(l=72, r=25, t=20, b=60))
+    margins = dict(SUMMARY_PLOT_MARGINS, t=20)
+    fig.update_layout(height=SPECTRUM_PLOT_HEIGHT + margins["t"] + margins["b"], margin=margins)
     fig.update_xaxes(title_text="Kinetic energy (eV)" if calibrated else "Squared radius (pixel²)",
+                     domain=SPECTRUM_X_DOMAIN,
                      **axis_options["x"])
     fig.update_yaxes(title_text="Intensity", **axis_options["y"])
     return fig
@@ -215,7 +218,7 @@ def show_results(job):
     controls, shared_fields = spectrum_axis_controls(axis_options, calibrated)
     for delay, name, filename, has_input in job.extra["results"]:
         title = f"{delay:.12g} mm · {name}"
-        with theme.panel_card():
+        with ui.column().classes("w-full gap-3"):
             theme.form_section(title)
             path = shared.checked_path(filename)
             if path.is_file():
