@@ -15,6 +15,7 @@ from .. import shared, theme
 from ..agent_panels import number
 from ..centroid_plots import _style, linear_axis_limits, plot_options
 from ..jobs import Job, Stage
+from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
 from .centroid import centroid_job
 from .common import JobView, action_bar, field_grid, file_url, num_input, path_input, persist
@@ -194,6 +195,7 @@ def spectrum_plot(path, calibrated, axis_options, shared_fields):
         field.on_value_change(update_x)
     for field in (*shared_fields["y"], *y_fields):
         field.on_value_change(update_y)
+    return chart
 
 
 def show_results(job):
@@ -206,24 +208,29 @@ def show_results(job):
         ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
     calibrated = job.extra["alpha"] is not None
     axis_options = job.extra["axis_options"]
-    has_spectrum = False
+    slides = []
+    dataset_name = Path(job.extra["source"]).name
+    with ui.row().classes("w-full items-center gap-2") as export_actions:
+        powerpoint_button("electron-delay-scan", slides, dataset_name=dataset_name)
     controls, shared_fields = spectrum_axis_controls(axis_options, calibrated)
     for delay, name, filename, has_input in job.extra["results"]:
+        title = f"{delay:.12g} mm · {name}"
         with theme.panel_card():
-            theme.form_section(f"{delay:g} mm · {name}")
+            theme.form_section(title)
             path = shared.checked_path(filename)
             if path.is_file():
                 url = file_url(path)
                 ui.button("Spectrum CSV", icon="download",
                           on_click=lambda url=url: ui.download.from_url(url, filename=SPECTRUM_CSV)).props("flat")
-                spectrum_plot(path, calibrated, axis_options, shared_fields)
-                has_spectrum = True
+                chart = spectrum_plot(path, calibrated, axis_options, shared_fields)
+                slides.append((title, f"{dataset_name} · Photoelectron spectrum", chart))
             elif not has_input:
                 ui.label("No matching electron HDF5 files at this delay.").classes("vmi-caption")
             else:
                 ui.label("No spectrum was produced at this delay. See the console for the stage output."
                          ).classes("vmi-caption")
-    controls.set_visibility(has_spectrum)
+    controls.set_visibility(bool(slides))
+    export_actions.set_visibility(bool(slides))
 
 
 def build(jobs):
