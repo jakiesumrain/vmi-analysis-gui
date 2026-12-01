@@ -97,9 +97,16 @@ def validate_settings(config, require_input=False):
     CalibrationSettings.from_config(vmi["energy_calibration"])
 
 
+def validate_abel_center(center):
+    if center is not None and any(value is None or not math.isfinite(value) or value < 0 for value in center):
+        raise ValueError("Enter both Abel center coordinates as finite, nonnegative pixel positions.")
+
+
 def parse_centroid_args(argv=None):
     parser = argparse.ArgumentParser(description="Picasso centroiding and VMI spectrum analysis")
     parser.add_argument("--config", help="Optional legacy TOML defaults; explicit arguments take precedence")
+    parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
+                        help="Fixed zero-based histogram pixel center for Abel inversion")
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}
@@ -130,6 +137,7 @@ def parse_centroid_args(argv=None):
             if hasattr(args, attr):
                 section(args.settings, group)[key] = getattr(args, attr)
         validate_settings(args.settings, require_input=True)
+        validate_abel_center(args.abel_center)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     return args

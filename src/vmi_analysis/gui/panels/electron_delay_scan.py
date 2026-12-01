@@ -7,6 +7,7 @@ import re
 from nicegui import ui
 import plotly.graph_objects as go
 
+from vmi_analysis.centroiding.options import validate_abel_center
 from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 
@@ -29,7 +30,8 @@ def electron_positions(root):
     )
 
 
-def electron_scan_job(source, output_parent, box_size, gradient, alpha):
+def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None):
+    validate_abel_center(center)
     source = shared.checked_path(source)
     if not source.is_dir():
         raise ValueError("Choose an existing electron delay-scan root.")
@@ -54,6 +56,8 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha):
     validate_h5_pattern(pattern)
     vmi["processing"]["tuning_only"] = False
     vmi["histogram"]["enable_abel"] = True
+    if rotation is not None:
+        vmi["histogram"]["abel_rotation_deg"] = rotation
     vmi["energy_calibration"]["alpha"] = alpha
     vmi.update(box_size=box_size, min_net_gradient=gradient)
 
@@ -77,11 +81,14 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha):
             vmi.update(h5_dir=str(path), output_dir=str(destination),
                        checkpoint_file=Path(vmi["checkpoint_file"]).name)
             child = centroid_job(snapshot, reuse_checkpoint=False)
+            if center is not None:
+                child.cmd.extend(["--abel-center", *map(str, center)])
             job.stages.append(Stage(f"{delay:g} mm · {name}", child.cmd, child.cwd, continue_on_error=True))
         results.append((delay, name, str(destination / SPECTRUM_CSV), has_input))
     if not job.stages:
         raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
-    job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options)
+    job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options,
+                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"])
     return job
 
 
@@ -101,6 +108,10 @@ def spectrum_figure(path, calibrated, axis_options):
 
 def show_results(job):
     ui.label(f"Electron scan: {job.extra['source']}").classes("vmi-caption")
+    if "rotation" in job.extra:
+        center = job.extra["center"]
+        origin = f"X = {center[0]:g}, Y = {center[1]:g} px" if center else "brightest pixel per delay"
+        ui.label(f"Abel center · {origin} · Rotation {job.extra['rotation']:g}° CCW").classes("vmi-caption")
     for delay, name, filename, has_input in job.extra["results"]:
         with theme.panel_card():
             theme.form_section(f"{delay:g} mm · {name}")
@@ -129,7 +140,10 @@ def build(jobs):
         try:
             if not source.value.strip() or not output.value.strip():
                 raise ValueError("Choose the electron scan root and an output directory.")
-            job = electron_scan_job(source.value.strip(), output.value.strip(), box_size.value, gradient.value, alpha.value)
+            center = (center_x.value, center_y.value)
+            job = electron_scan_job(source.value.strip(), output.value.strip(), box_size.value, gradient.value,
+                                    alpha.value, center=None if center == (None, None) else center,
+                                    rotation=rotation.value)
             view.attach(jobs.submit(job))
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
@@ -143,7 +157,14 @@ def build(jobs):
             box_size = save(num_input("Box size (odd)", 5, min=3, step=2), "box_size")
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
             alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
-        ui.label("Uses the current Centroiding settings in batch mode with Abel inversion enabled."
+        theme.form_section("Abel inversion")
+        with field_grid(3):
+            center_x = save(num_input("Abel center X (histogram px)", None, min=0, step="any"), "abel_center_x")
+            center_y = save(num_input("Abel center Y (histogram px)", None, min=0, step="any"), "abel_center_y")
+            rotation = save(num_input("Abel rotation (° CCW)", None, step="any"), "abel_rotation_deg")
+        ui.label("Leave both center fields blank for the brightest pixel at each delay. "
+                 "X is the zero-based column and Y is the zero-based row. "
+                 "Leave rotation blank to use the Centroiding angle."
                  ).classes("vmi-caption")
         with action_bar(view, "Run electron delay scan", on_click=submit):
             pass

@@ -165,6 +165,7 @@ MASK_RADIUS = proc_cfg.get("mask_radius", None)
 # --- HISTOGRAM PARAMETERS ---
 HISTOGRAM_RESOLUTION_FACTOR = hist_cfg["resolution_factor"]
 ABEL_ROTATION_DEG = float(hist_cfg["abel_rotation_deg"])
+ABEL_CENTER_XY = CLI_ARGS.abel_center
 
 # --- SUMMARY SPECTRUM PLOT AXES ---
 # Optional [vmi_picasso.spectrum_plot] section: axis limits for the
@@ -669,11 +670,24 @@ def build_vmi_histogram_from_checkpoint(
 # ==============================================================================
 
 def center_and_rotate(vmi_2d, verbose=True):
-    """Center on the brightest spot and apply the configured Abel rotation."""
-    row, col = brightest_pixel(vmi_2d)
-    if verbose:
-        print(f"[Abel] Brightest spot: row={row}, col={col}")
-    vmi_2d = abel.tools.center.center_image(vmi_2d, (row, col), odd_size=True, square=True)
+    """Center the image and apply the configured Abel rotation."""
+    if ABEL_CENTER_XY is None:
+        row, col = brightest_pixel(vmi_2d)
+        if verbose:
+            print(f"[Abel] Brightest spot: row={row}, col={col}")
+        vmi_2d = abel.tools.center.center_image(vmi_2d, (row, col), odd_size=True, square=True)
+    else:
+        col, row = ABEL_CENTER_XY
+        height, width = vmi_2d.shape
+        if not (0 <= col <= width - 1 and 0 <= row <= height - 1):
+            raise ValueError(f"Abel center X={col:g}, Y={row:g} is outside the {width}×{height} histogram.")
+        if verbose:
+            print(f"[Abel] Fixed center: row={row:g}, col={col:g}")
+        # Shift before cropping so the coordinates refer to the original histogram.
+        centered = abel.tools.center.set_center(vmi_2d, origin=(row, col))
+        half = (min(height, width) - 1) // 2
+        cy, cx = height // 2, width // 2
+        vmi_2d = centered[cy - half:cy + half + 1, cx - half:cx + half + 1]
     angle = ABEL_ROTATION_DEG % 360
     if angle % 90 == 0:
         vmi_2d = np.rot90(vmi_2d, int(angle // 90))
@@ -682,7 +696,7 @@ def center_and_rotate(vmi_2d, verbose=True):
 
         vmi_2d = rotate(vmi_2d, angle, reshape=False, order=1)
     if verbose:
-        print(f"[Abel] Centered on brightest spot. Configured rotation: {ABEL_ROTATION_DEG:g} deg CCW.")
+        print(f"[Abel] Centered image. Configured rotation: {ABEL_ROTATION_DEG:g} deg CCW.")
     return vmi_2d
 
 def fit_xe_energy_calibration(q, pes_px2):
@@ -711,7 +725,7 @@ def perform_abel_transform(vmi_2d):
     photoelectron energy spectrum with PyAbel's angular_integration_3D + toPES.
 
     PyAbel assumes the cylindrical symmetry axis (the laser polarization for
-    VMI) is vertical. The image is centered on its brightest spot and rotated
+    VMI) is vertical. The image is centered on the selected origin and rotated
     by the user-specified angle before Hansen–Law inversion.
     Energy calibration:
     E = alpha * r^2 (eV if alpha is supplied, otherwise pixel^2).
@@ -728,7 +742,7 @@ def perform_abel_transform(vmi_2d):
     print("=" * 80)
 
     try:
-        # center on the brightest spot, then rotate: no explicit origin needed
+        # Center and rotate before inversion.
         vmi_2d = center_and_rotate(vmi_2d)
 
         tr = abel.Transform(
