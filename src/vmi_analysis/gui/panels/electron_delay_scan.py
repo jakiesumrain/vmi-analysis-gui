@@ -10,6 +10,7 @@ import plotly.graph_objects as go
 from vmi_analysis.centroiding.options import validate_abel_center
 from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS
 
 from .. import shared, theme
 from ..agent_panels import number
@@ -34,8 +35,12 @@ def electron_positions(root):
 
 
 def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None,
-                      delay_limit=0):
+                      delay_limit=0, abel_method="hansenlaw", daun_nonnegative=False):
     validate_abel_center(center)
+    if abel_method not in ABEL_METHODS:
+        raise ValueError("Choose a supported Abel method.")
+    if daun_nonnegative and abel_method != "daun":
+        raise ValueError("Nonnegative regularization is available only for Daun.")
     delay_limit = number(0 if delay_limit is None else delay_limit)
     if delay_limit < 0 or delay_limit != int(delay_limit):
         raise ValueError("Enter a nonnegative whole number for the delay subfolder limit.")
@@ -92,7 +97,9 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
                        checkpoint_file=f"{checkpoint_stem}-{name}.h5")
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
-            child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir)])
+            child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir), "--abel-method", abel_method])
+            if daun_nonnegative:
+                child.cmd.append("--daun-nonnegative")
             if center is not None:
                 child.cmd.extend(["--abel-center", *map(str, center)])
             job.stages.append(Stage(f"{delay:g} mm · {name}", child.cmd, child.cwd, continue_on_error=True))
@@ -100,7 +107,8 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     if not job.stages:
         raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
     job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options,
-                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"], checkpoint_dir=str(cache))
+                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"], checkpoint_dir=str(cache),
+                     abel_method=abel_method, daun_nonnegative=daun_nonnegative)
     return job
 
 
@@ -207,6 +215,11 @@ def show_results(job):
         center = job.extra["center"]
         origin = f"X = {center[0]:g}, Y = {center[1]:g} px" if center else "brightest pixel per delay"
         ui.label(f"Abel center · {origin} · Rotation {job.extra['rotation']:g}° CCW").classes("vmi-caption")
+    if "abel_method" in job.extra:
+        method = ABEL_METHODS[job.extra["abel_method"]]
+        if job.extra["daun_nonnegative"]:
+            method += " (nonnegative)"
+        ui.label(f"Abel method · {method}").classes("vmi-caption")
     if "checkpoint_dir" in job.extra:
         ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
     calibrated = job.extra["alpha"] is not None
@@ -250,7 +263,9 @@ def build(jobs):
             center = (center_x.value, center_y.value)
             job = electron_scan_job(source.value.strip(), output.value.strip(), box_size.value, gradient.value,
                                     alpha.value, center=None if center == (None, None) else center,
-                                    rotation=rotation.value, delay_limit=delay_limit.value)
+                                    rotation=rotation.value, delay_limit=delay_limit.value,
+                                    abel_method=method.value,
+                                    daun_nonnegative=method.value == "daun" and nonnegative.value)
             view.attach(jobs.submit(job))
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
@@ -266,6 +281,11 @@ def build(jobs):
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
             alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
         theme.form_section("Abel inversion")
+        with field_grid():
+            method = save(ui.select(ABEL_METHODS, value="hansenlaw", label="Abel method")
+                          .props("outlined dense"), "abel_method")
+            nonnegative = save(ui.checkbox("Nonnegative reconstruction"), "daun_nonnegative")
+            nonnegative.bind_visibility_from(method, "value", lambda value: value == "daun")
         with field_grid(3):
             center_x = save(num_input("Abel center X (histogram px)", None, min=0, step="any"), "abel_center_x")
             center_y = save(num_input("Abel center Y (histogram px)", None, min=0, step="any"), "abel_center_y")

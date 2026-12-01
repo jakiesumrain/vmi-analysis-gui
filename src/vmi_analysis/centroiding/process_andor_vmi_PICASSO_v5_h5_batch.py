@@ -34,6 +34,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 import numpy as np
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, ROSTER, SKIPPED, write_frame_roster
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, transform_options
 from vmi_analysis.imaging.centering import brightest_pixel
 from vmi_analysis.paths import CENTROID_DIR
 
@@ -730,7 +731,7 @@ def perform_abel_transform(vmi_2d):
 
     PyAbel assumes the cylindrical symmetry axis (the laser polarization for
     VMI) is vertical. The image is centered on the selected origin and rotated
-    by the user-specified angle before Hansen–Law inversion.
+    by the user-specified angle before inversion.
     Energy calibration:
     E = alpha * r^2 (eV if alpha is supplied, otherwise pixel^2).
     Optionally fit the Xe 4d peaks before scaling. Outputs energy_spectrum.csv and
@@ -749,15 +750,17 @@ def perform_abel_transform(vmi_2d):
         # Center and rotate before inversion.
         vmi_2d = center_and_rotate(vmi_2d)
 
+        regularization = " (nonnegative)" if CLI_ARGS.daun_nonnegative else ""
+        print(f"[Abel] Method: {ABEL_METHODS[CLI_ARGS.abel_method]}{regularization} inverse Abel transform")
         tr = abel.Transform(
             vmi_2d,
-            method='hansenlaw',
-            direction='inverse',
-            verbose=False
+            method=CLI_ARGS.abel_method,
+            direction="inverse",
+            transform_options=transform_options(CLI_ARGS.abel_method,
+                                                daun_nonnegative=CLI_ARGS.daun_nonnegative),
+            verbose=False,
         )
         vmi_3d = tr.transform
-
-        print(f"[Abel] Method: Hansen–Law inverse Abel transform")
         print(f"[Abel] Reconstructed 3D distribution: {vmi_3d.shape}")
 
         # --- Energy spectrum: PyAbel pipeline ---

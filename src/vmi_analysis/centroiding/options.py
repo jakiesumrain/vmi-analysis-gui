@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 import tomllib
 
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS
+
 
 DEFAULT_CONFIG = {"vmi_picasso": {
     "h5_dir": "", "h5_pattern": "RAW-*.h5", "h5_dataset": "raw/data",
@@ -105,6 +107,9 @@ def validate_abel_center(center):
 def parse_centroid_args(argv=None):
     parser = argparse.ArgumentParser(description="Picasso centroiding and VMI spectrum analysis")
     parser.add_argument("--config", help="Optional legacy TOML defaults; explicit arguments take precedence")
+    parser.add_argument("--abel-method", choices=ABEL_METHODS, default="hansenlaw")
+    parser.add_argument("--daun-nonnegative", action="store_true",
+                        help="Use Daun's nonnegative solver for inverse Abel reconstruction")
     parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
                         help="Fixed zero-based histogram pixel center for Abel inversion")
     parser.add_argument("--checkpoint-cache", type=Path,
@@ -132,6 +137,8 @@ def parse_centroid_args(argv=None):
             kwargs["help"] = "Precomputed dark .npy file (required with --dark-subtraction)"
         parser.add_argument("--" + flag_name(group, key), **kwargs)
     args = parser.parse_args(argv)
+    if args.daun_nonnegative and args.abel_method != "daun":
+        parser.error("--daun-nonnegative requires --abel-method daun")
     try:
         args.settings = load_settings(args.config)
         for group, key, _ in options():

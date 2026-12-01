@@ -13,19 +13,11 @@ from scipy.signal import find_peaks
 from scipy.special import voigt_profile
 
 from .centroiding.plot_data import save_plot_data
+from .imaging.abel_methods import ABEL_METHODS, transform_options
 from .imaging.centering import brightest_pixel
 
 _FWHM_PER_SIGMA = 2 * np.sqrt(2 * np.log(2))
 SPECTRUM_DENSITY_VERSION = 1
-ABEL_METHODS = {
-    "hansenlaw": "Hansen–Law",
-    "three_point": "Three-point",
-    "two_point": "Two-point",
-    "onion_peeling": "Onion peeling",
-    "direct": "Direct",
-    "basex": "BASEX",
-    "daun": "Daun",
-}
 BETA_ORDERS = (0, 2, 4, 6, 8, 10)
 MAX_RESAMPLED_BINS = 10_000
 BASELINE_PARAMETERS = {"None": 0, "Constant": 1, "Linear": 2}
@@ -98,15 +90,13 @@ def _analyze_image(image, geometry, alpha, method, beta_order,
         centered = np.rot90(centered, int(angle // 90))
     else:
         centered = rotate(centered, angle, reshape=False, order=1)
-    # Matrix-based methods may write basis data unless given an explicit directory policy.
-    options = {"basis_dir": None} if method in ("three_point", "two_point", "onion_peeling", "basex", "daun") else {}
     if len(use_quadrants) != 4 or not any(use_quadrants):
         raise ValueError("Select at least one detector quadrant.")
     if not all(use_quadrants) and symmetry_axis is None:
         raise ValueError("Select a symmetry axis when using only some quadrants.")
     inverted = abel.Transform(centered, method=method, direction="inverse", origin="none",
                               symmetry_axis=symmetry_axis, use_quadrants=use_quadrants,
-                              transform_options=options).transform
+                              transform_options=transform_options(method)).transform
     radius, speed = abel.tools.vmi.angular_integration_3D(inverted)
     radius_limit = min(radius_limit, min(centered.shape) / 2 - 1)
     inside = radius <= radius_limit
