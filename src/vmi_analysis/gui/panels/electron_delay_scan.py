@@ -12,6 +12,7 @@ from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 
 from .. import shared, theme
+from ..agent_panels import number
 from ..centroid_plots import _style, linear_axis_limits, plot_options
 from ..jobs import Job, Stage
 from ..settings import centroid_settings
@@ -30,8 +31,12 @@ def electron_positions(root):
     )
 
 
-def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None):
+def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None,
+                      delay_limit=0):
     validate_abel_center(center)
+    delay_limit = number(0 if delay_limit is None else delay_limit)
+    if delay_limit < 0 or delay_limit != int(delay_limit):
+        raise ValueError("Enter a nonnegative whole number for the delay subfolder limit.")
     source = shared.checked_path(source)
     if not source.is_dir():
         raise ValueError("Choose an existing electron delay-scan root.")
@@ -77,7 +82,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         vmi["h5_pattern"] = pattern
 
     results = []
-    for delay, name, path in points:
+    for delay, name, path in points[:int(delay_limit) or None]:
         destination = output / name
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
@@ -235,7 +240,7 @@ def build(jobs):
             center = (center_x.value, center_y.value)
             job = electron_scan_job(source.value.strip(), output.value.strip(), box_size.value, gradient.value,
                                     alpha.value, center=None if center == (None, None) else center,
-                                    rotation=rotation.value)
+                                    rotation=rotation.value, delay_limit=delay_limit.value)
             view.attach(jobs.submit(job))
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
@@ -245,7 +250,8 @@ def build(jobs):
         source = save(path_input("Dataset root (one electron subfolder per delay)", browse="dir"), "input")
         output = save(path_input("Output directory", str(Path(shared.workspace_root()) / "electron-delay-scan"),
                                  browse="dir"), "output")
-        with field_grid(3):
+        with field_grid(4):
+            delay_limit = save(num_input("Delay subfolder limit (0 = all)", 0, min=0, step=1), "delay_limit")
             box_size = save(num_input("Box size (odd)", 5, min=3, step=2), "box_size")
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
             alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
