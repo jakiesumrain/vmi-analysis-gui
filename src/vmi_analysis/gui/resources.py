@@ -143,8 +143,12 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             read(value("--gmd-map-path"))
         centroid_output_dir = canonical_path(value("--output-dir", "vmi_output"), cwd)
         write(centroid_output_dir)
-        # An absolute checkpoint filename can sit outside the output directory.
-        write(centroid_output_dir / value("--checkpoint-file", "vmi_results_raw.h5"))
+        cache = value("--checkpoint-cache")
+        if cache:
+            write(cache)
+        else:
+            # An absolute checkpoint filename can sit outside the output directory.
+            write(centroid_output_dir / value("--checkpoint-file", "vmi_results_raw.h5"))
         for filename in (RAW_IMAGE, ABEL_IMAGE, SPECTRUM_CSV, SUMMARY_DATA, SUMMARY_PNG, TUNING_DATA, TUNING_PNG):
             write(centroid_output_dir / filename)
     elif module == "vmi_analysis.centroiding.vmi_histogram_gmd_bins":

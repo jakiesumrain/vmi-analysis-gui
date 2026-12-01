@@ -107,6 +107,8 @@ def parse_centroid_args(argv=None):
     parser.add_argument("--config", help="Optional legacy TOML defaults; explicit arguments take precedence")
     parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
                         help="Fixed zero-based histogram pixel center for Abel inversion")
+    parser.add_argument("--checkpoint-cache", type=Path,
+                        help="Directory for reusable checkpoints keyed by raw inputs and detection settings.")
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}

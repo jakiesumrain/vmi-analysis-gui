@@ -83,8 +83,10 @@ except ImportError:
 # ==============================================================================
 
 if __package__:
+    from .checkpoint_cache import cached_checkpoint
     from .options import parse_centroid_args
 else:
+    from checkpoint_cache import cached_checkpoint
     from options import parse_centroid_args
 
 CLI_ARGS = parse_centroid_args()
@@ -470,7 +472,7 @@ def process_h5_file_batch(args):
 # BATCH PROCESSING (HDF5 files)
 # ==============================================================================
 
-def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized):
+def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path):
     """Run Picasso localization, one HDF5 file per task (batch mode).
 
     Streams per-file results directly to an HDF5 checkpoint to avoid holding
@@ -507,7 +509,7 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
     print(f"[Batch] Processing {n_files} HDF5 files ({total_frames} frames) "
           f"with Picasso batch mode (MLE + Net Gradient)...")
 
-    checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Stream results directly to HDF5 — never accumulate a list of DataFrames.
     # Each per-file result is freed as soon as it's written to disk.
@@ -551,6 +553,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
                 store.remove("localizations", start=0, stop=1)
         with h5py.File(staged, "r+") as checkpoint:
             write_frame_roster(checkpoint, frame_info, outcomes)
+        if CLI_ARGS.checkpoint_cache is not None and not np.any(outcomes == PROCESSED):
+            raise SystemExit("[Error] No camera frames were successfully processed.")
         staged.replace(checkpoint_path)
 
     print(f"[Batch] Total detections: {n_total} events")
@@ -1079,7 +1083,7 @@ def main():
     print("=" * 80)
 
     dark_frame = load_dark_frame() if ENABLE_DARK_SUBTRACTION else None
-    _, frame_info, img_shape, n_total_frames = load_frames_and_metadata()
+    h5_files, frame_info, img_shape, n_total_frames = load_frames_and_metadata()
     if dark_frame is not None and dark_frame.shape != img_shape:
         raise SystemExit(f"[Dark] Dark frame shape {dark_frame.shape} does not match camera frame shape {img_shape}.")
     create_output_dir()
@@ -1103,7 +1107,14 @@ def main():
     # ========================================================================
     # run_batch_processing_picasso streams per-file results directly to
     # CHECKPOINT_FILE (never accumulates a list of DataFrames in RAM).
-    checkpoint_path = os.path.join(OUTPUT_DIR, CHECKPOINT_FILE)
+    checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
+    if CLI_ARGS.checkpoint_cache is not None:
+        checkpoint_path = cached_checkpoint(
+            CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, background=background_mode,
+            dark_file=DARK_FILE if dark_frame is not None else None,
+            flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None,
+        )
+        print(f"[Checkpoint] {checkpoint_path}")
     total_frames = min(FRAME_LIMIT, n_total_frames) if FRAME_LIMIT else n_total_frames
     if not total_frames:
         raise SystemExit("[Error] No camera frames found.")
@@ -1131,7 +1142,7 @@ def main():
         print(f"\n[Resume] Found checkpoint: {checkpoint_path}")
     else:
         run_batch_processing_picasso(frame_info, total_frames, dark_frame,
-                                     flat_field_normalized)
+                                     flat_field_normalized, checkpoint_path)
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")

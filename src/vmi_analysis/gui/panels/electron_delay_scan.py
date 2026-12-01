@@ -67,7 +67,10 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         for axis in ("x", "y")
     }
     job = Job(JOB_NAME, stages=[])
-    output = shared.checked_path(output_parent, write=True) / f"electron-delay-scan-{job.id}"
+    output_parent = shared.checked_path(output_parent, write=True)
+    output = output_parent / f"electron-delay-scan-{job.id}"
+    cache = output_parent / "electron-delay-checkpoints" / source.name
+    checkpoint_stem = Path(vmi["checkpoint_file"]).stem
     # Standard RAW files and the delay-prefixed RAW names both belong to the neutral default.
     if pattern == "RAW-*.h5" and not any(any(path.glob(pattern)) for _, _, path in points):
         pattern = "ODL-*-RAW-*.h5"
@@ -79,8 +82,10 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
             vmi.update(h5_dir=str(path), output_dir=str(destination),
-                       checkpoint_file=Path(vmi["checkpoint_file"]).name)
-            child = centroid_job(snapshot, reuse_checkpoint=False)
+                       checkpoint_file=f"{checkpoint_stem}-{name}.h5")
+            child = centroid_job(snapshot)
+            checkpoint_dir = shared.checked_path(cache / name, write=True)
+            child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir)])
             if center is not None:
                 child.cmd.extend(["--abel-center", *map(str, center)])
             job.stages.append(Stage(f"{delay:g} mm · {name}", child.cmd, child.cwd, continue_on_error=True))
@@ -88,7 +93,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     if not job.stages:
         raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
     job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options,
-                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"])
+                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"], checkpoint_dir=str(cache))
     return job
 
 
@@ -112,6 +117,8 @@ def show_results(job):
         center = job.extra["center"]
         origin = f"X = {center[0]:g}, Y = {center[1]:g} px" if center else "brightest pixel per delay"
         ui.label(f"Abel center · {origin} · Rotation {job.extra['rotation']:g}° CCW").classes("vmi-caption")
+    if "checkpoint_dir" in job.extra:
+        ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
     for delay, name, filename, has_input in job.extra["results"]:
         with theme.panel_card():
             theme.form_section(f"{delay:g} mm · {name}")
@@ -168,4 +175,6 @@ def build(jobs):
                  ).classes("vmi-caption")
         with action_bar(view, "Run electron delay scan", on_click=submit):
             pass
+        ui.label("Use the same output directory to reuse matching centroid checkpoints."
+                 ).classes("vmi-caption")
     view.place_console()
