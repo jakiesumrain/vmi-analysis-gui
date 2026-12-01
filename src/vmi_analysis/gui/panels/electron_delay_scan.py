@@ -1,0 +1,150 @@
+"""Run the standard Centroiding spectrum analysis at each electron delay."""
+
+import csv
+from pathlib import Path
+import re
+
+from nicegui import ui
+import plotly.graph_objects as go
+
+from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
+from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
+
+from .. import shared, theme
+from ..centroid_plots import _style, linear_axis_limits, plot_options
+from ..jobs import Job, Stage
+from ..settings import centroid_settings
+from .centroid import centroid_job
+from .common import JobView, action_bar, field_grid, file_url, num_input, path_input, persist
+
+
+JOB_NAME = "Electron Delay Scan"
+DELAY_FOLDER = re.compile(r"^(?:Tr)?(\d+(?:[p.]\d+)?)(?:_\d+)?(?:_?(?:e|ele|electron))?$", re.IGNORECASE)
+
+
+def electron_positions(root):
+    return sorted(
+        (float(match[1].replace("p", ".").replace("P", ".")), path.name, shared.checked_path(path))
+        for path in root.iterdir() if path.is_dir() and (match := DELAY_FOLDER.fullmatch(path.name))
+    )
+
+
+def electron_scan_job(source, output_parent, box_size, gradient, alpha):
+    source = shared.checked_path(source)
+    if not source.is_dir():
+        raise ValueError("Choose an existing electron delay-scan root.")
+    points = electron_positions(source)
+    if not points:
+        companions = []
+        for suffix in ("e", "ele"):
+            candidate = source.with_name(source.name + suffix)
+            try:
+                candidate = shared.checked_path(candidate)
+            except shared.WorkspaceDenied:
+                continue
+            if candidate.is_dir():
+                if positions := electron_positions(candidate):
+                    companions.append((candidate, positions))
+        if len(companions) != 1:
+            raise ValueError("Choose a root with one electron subfolder per delay, such as 186p025e.")
+        source, points = companions[0]
+    snapshot = centroid_settings()
+    vmi = snapshot["vmi_picasso"]
+    pattern = vmi["h5_pattern"]
+    validate_h5_pattern(pattern)
+    vmi["processing"]["tuning_only"] = False
+    vmi["histogram"]["enable_abel"] = True
+    vmi["energy_calibration"]["alpha"] = alpha
+    vmi.update(box_size=box_size, min_net_gradient=gradient)
+
+    axis_options = {
+        axis: linear_axis_limits(*(None if value == -1 else value for value in
+                                   (vmi["spectrum_plot"][f"{axis}_min"], vmi["spectrum_plot"][f"{axis}_max"])))
+        for axis in ("x", "y")
+    }
+    job = Job(JOB_NAME, stages=[])
+    output = shared.checked_path(output_parent, write=True) / f"electron-delay-scan-{job.id}"
+    # Standard RAW files and the delay-prefixed RAW names both belong to the neutral default.
+    if pattern == "RAW-*.h5" and not any(any(path.glob(pattern)) for _, _, path in points):
+        pattern = "ODL-*-RAW-*.h5"
+        vmi["h5_pattern"] = pattern
+
+    results = []
+    for delay, name, path in points:
+        destination = output / name
+        has_input = any(file.is_file() for file in path.glob(pattern))
+        if has_input:
+            vmi.update(h5_dir=str(path), output_dir=str(destination),
+                       checkpoint_file=Path(vmi["checkpoint_file"]).name)
+            child = centroid_job(snapshot, reuse_checkpoint=False)
+            job.stages.append(Stage(f"{delay:g} mm · {name}", child.cmd, child.cwd, continue_on_error=True))
+        results.append((delay, name, str(destination / SPECTRUM_CSV), has_input))
+    if not job.stages:
+        raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
+    job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options)
+    return job
+
+
+def spectrum_figure(path, calibrated, axis_options):
+    with path.open(encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+    fig = go.Figure(go.Scatter(x=[float(row["energy"]) for row in rows],
+                               y=[float(row["intensity"]) for row in rows], mode="lines",
+                               hovertemplate="%{x:.6g}<br>Intensity %{y:.6g}<extra></extra>"))
+    _style(fig, "")
+    fig.update_layout(height=345, margin=dict(l=72, r=25, t=20, b=60))
+    fig.update_xaxes(title_text="Kinetic energy (eV)" if calibrated else "Squared radius (pixel²)",
+                     **axis_options["x"])
+    fig.update_yaxes(title_text="Intensity", **axis_options["y"])
+    return fig
+
+
+def show_results(job):
+    ui.label(f"Electron scan: {job.extra['source']}").classes("vmi-caption")
+    for delay, name, filename, has_input in job.extra["results"]:
+        with theme.panel_card():
+            theme.form_section(f"{delay:g} mm · {name}")
+            path = shared.checked_path(filename)
+            if path.is_file():
+                url = file_url(path)
+                ui.button("Spectrum CSV", icon="download",
+                          on_click=lambda url=url: ui.download.from_url(url, filename=SPECTRUM_CSV)).props("flat")
+                figure = spectrum_figure(path, job.extra["alpha"] is not None, job.extra["axis_options"])
+                ui.plotly(plot_options(figure)).classes("w-full")
+            elif not has_input:
+                ui.label("No matching electron HDF5 files at this delay.").classes("vmi-caption")
+            else:
+                ui.label("No spectrum was produced at this delay. See the console for the stage output."
+                         ).classes("vmi-caption")
+
+
+def build(jobs):
+    def save(field, key):
+        return persist(field, f"electron_delay_scan.{key}")
+
+    view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results)
+    theme.panel_header(JOB_NAME, "Plot one electron spectrum per delay using the current Centroiding settings.", view=view)
+
+    def submit():
+        try:
+            if not source.value.strip() or not output.value.strip():
+                raise ValueError("Choose the electron scan root and an output directory.")
+            job = electron_scan_job(source.value.strip(), output.value.strip(), box_size.value, gradient.value, alpha.value)
+            view.attach(jobs.submit(job))
+        except (OSError, ValueError, OverflowError) as exc:
+            ui.notify(str(exc), type="warning")
+
+    with theme.panel_card():
+        theme.form_section("Electron delay scan")
+        source = save(path_input("Dataset root (one electron subfolder per delay)", browse="dir"), "input")
+        output = save(path_input("Output directory", str(Path(shared.workspace_root()) / "electron-delay-scan"),
+                                 browse="dir"), "output")
+        with field_grid(3):
+            box_size = save(num_input("Box size (odd)", 5, min=3, step=2), "box_size")
+            gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
+            alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
+        ui.label("Uses the current Centroiding settings in batch mode with Abel inversion enabled."
+                 ).classes("vmi-caption")
+        with action_bar(view, "Run electron delay scan", on_click=submit):
+            pass
+    view.place_console()

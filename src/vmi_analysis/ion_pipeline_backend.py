@@ -96,15 +96,19 @@ def decoded_position(folder, delay, output, options):
 
 
 def decode(folder, delay, output, options):
-    tofs, frame_indices, gmd = [], [], []
-    dataset, field = ARRIVALS[options["source"]]
     with decoded_position(folder, delay, output, options) as (delay_mm, segments):
-        for target, triggers, gmd2, start in segments:
-            with h5py.File(target, "r") as dump:
-                for values, indices, _ in _tof_blocks(_table(dump, dataset, field), field, triggers):
-                    tofs.append(values)
-                    frame_indices.append(indices + start)
-            gmd.append(gmd2)
+        return arrivals_at_position(delay_mm, segments, options["source"])
+
+
+def arrivals_at_position(delay_mm, segments, source):
+    tofs, frame_indices, gmd = [], [], []
+    dataset, field = ARRIVALS[source]
+    for target, triggers, gmd2, start in segments:
+        with h5py.File(target, "r") as dump:
+            for values, indices, _ in _tof_blocks(_table(dump, dataset, field), field, triggers):
+                tofs.append(values)
+                frame_indices.append(indices + start)
+        gmd.append(gmd2)
     return PositionData(delay_mm, np.concatenate(tofs) if tofs else np.empty(0),
                         np.concatenate(frame_indices) if frame_indices else np.empty(0, dtype=np.int64),
                         np.concatenate(gmd), [len(values) for values in gmd])

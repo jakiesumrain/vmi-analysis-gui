@@ -51,6 +51,7 @@ class Stage:
     finished: float | None = None
     result: Job | None = None
     checkpoint: Callable[[], Checkpoint | None] | None = None
+    continue_on_error: bool = False
 
 
 @dataclass
@@ -429,8 +430,9 @@ class JobManager:
 
     def _run_pipeline(self, job: Job) -> Checkpoint | None:
         n = len(job.stages)
+        failure = job.returncode or 0
         for i, stage in enumerate(job.stages):
-            if stage.status in ("done", "skipped"):
+            if stage.status in ("done", "skipped", "failed"):
                 continue
             if job._cancel_requested:
                 for rest in job.stages[i:]:
@@ -479,6 +481,11 @@ class JobManager:
                 result.returncode, result.status = rc, stage.status
                 with self._lock:
                     self._jobs[result.id] = result
+            if rc != 0 and stage.continue_on_error and not job._cancel_requested:
+                failure = failure or rc
+                job.returncode = failure
+                job.log.append(f"[stage {i+1}/{n}] {stage.name} FAILED (rc={rc}); continuing pipeline")
+                continue
             if rc != 0 or job._cancel_requested:
                 outcome = "CANCELLED" if job._cancel_requested else "FAILED"
                 job.log.append(f"[stage {i+1}/{n}] {stage.name} {outcome} (rc={rc});"
@@ -487,7 +494,7 @@ class JobManager:
                 for rest in job.stages[i + 1:]:
                     rest.status = "cancelled"
                 return
-        job.returncode = 0
+        job.returncode = failure
 
     def _run_cmd(self, job: Job, cmd: list[str], cwd: str | None,
                  prefix: str = "", *, stage_result: Job | None = None) -> int:

@@ -12,8 +12,9 @@ import numpy as np
 from scipy.constants import atomic_mass, electron_mass, physical_constants
 
 from .ion_momenta import COORDINATES, MOMENTUM_BINS, SpeciesMomentum, momentum_components, position_blocks, valid_positions
+from . import ion_pipeline
 from .ion_pipeline import MM_PER_PS, positions
-from .ion_pipeline_backend import LUNA_DEFAULTS, decoded_position
+from .ion_pipeline_backend import LUNA_DEFAULTS, arrivals_at_position, decoded_position, fit_peak, select_frames
 
 
 CSV_NAME = "ion-delay-energy.csv"
@@ -113,10 +114,22 @@ def save_scan(path, rows, zero_mm):
     figure.savefig(path, dpi=150)
 
 
+def measure_peak_yields(delay, segments, source, options):
+    position = arrivals_at_position(delay, segments, source)
+    selected = (select_frames(position, options) if options["gate_gmd"]
+                else np.ones(len(position.gmd2_na), dtype=bool))
+    return list(ion_pipeline.measure(position, options, selected, fit_peak))
+
+
 def run(root, output, options):
     options = dict(LUNA_DEFAULTS, workers=1, keep_dumps=False, zero_mm=0,
                    wsl_distribution="", wsl_executable="") | options
     validate(options)
+    yield_options = options.get("peak_yields")
+    if yield_options is not None:
+        ion_pipeline.validate_settings(yield_options)
+        if yield_options.get("weight_by_gmd2"):
+            raise ValueError("Use Ion Pipeline for scan-wide GMD2 weighting.")
     points = positions(root)
     if not points:
         raise ValueError("No delay-position folders were found.")
@@ -128,20 +141,32 @@ def run(root, output, options):
         print(f"[{index}/{len(points)}] {folder.name}", flush=True)
         row = {"folder": folder.name}
         distribution = None
+        yield_rows = []
         try:
             with decoded_position(folder, delay, output, options) as (delay, segments):
-                count, energy, edges, image = measure(list(segments), options)
+                segments = list(segments)
+                if yield_options is not None:
+                    try:
+                        yield_rows = measure_peak_yields(delay, segments, options["source"], yield_options)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        yield_rows = [dict(peak=peak["name"], delay_mm=delay, status=str(exc))
+                                      for peak in yield_options["peaks"]]
+                count, energy, edges, image = measure(segments, options)
             row.update(count=count, mean_energy_ev=energy, image=f"momentum-{index:04d}.png",
                        status="OK" if count else "No hits in the TOF gate.")
             distribution = edges, image
         except (OSError, ValueError, RuntimeError) as exc:
             row["status"] = str(exc)
+            if yield_options is not None and not yield_rows:
+                yield_rows = [dict(peak=peak["name"], delay_mm=delay, status=str(exc))
+                              for peak in yield_options["peaks"]]
         row.update(delay_mm=delay, delay_ps=(delay - options["zero_mm"]) / MM_PER_PS)
-        return row, distribution
+        return row, distribution, [dict(peak_row, folder=folder.name) for peak_row in yield_rows]
 
-    rows = []
+    rows, yields = [], []
     with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
-        for completed, (row, distribution) in enumerate(executor.map(process, enumerate(points, 1)), 1):
+        for completed, (row, distribution, peak_rows) in enumerate(executor.map(process, enumerate(points, 1)), 1):
+            yields.extend(peak_rows)
             if distribution is not None:
                 image_path = output / row["image"]
                 edges, counts = distribution
@@ -155,6 +180,11 @@ def run(root, output, options):
         writer = csv.DictWriter(file, COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+    if yield_options is not None:
+        with (output / ion_pipeline.CSV_NAME).open("w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, ion_pipeline.COLUMNS)
+            writer.writeheader()
+            writer.writerows(sorted(yields, key=lambda row: (row["delay_mm"], row["folder"])))
     save_scan(output / FIGURE_NAME, rows, options["zero_mm"])
     return rows
 

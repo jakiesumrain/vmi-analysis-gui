@@ -188,19 +188,19 @@ def _prepare_pipeline(jobs, params):
     return job, summary
 
 
-def delay_ticks(low, high):
+def delay_ticks(low, high, *, zero_mm=0):
     """Position evenly spaced picosecond ticks on the millimetre coordinate system."""
-    low, high = sorted((low / MM_PER_PS, high / MM_PER_PS))
+    low, high = sorted(((low - zero_mm) / MM_PER_PS, (high - zero_mm) / MM_PER_PS))
     target = (high - low) / 6
     if not isfinite(target) or target <= 0:
         return [], []
     magnitude = 10 ** floor(log10(target))
     step = next(factor * magnitude for factor in (1, 2, 5, 10) if factor * magnitude >= target)
     ticks = [index * step for index in range(ceil(low / step), floor(high / step) + 1)]
-    return [tick * MM_PER_PS for tick in ticks], [f"{tick:.10g}" for tick in ticks]
+    return [tick * MM_PER_PS + zero_mm for tick in ticks], [f"{tick:.10g}" for tick in ticks]
 
 
-def yield_figure(rows, options, names, scales=("linear", "linear")):
+def yield_figure(rows, options, names, scales=("linear", "linear"), *, zero_mm=0):
     fig = go.Figure()
     count_label = "weighted counts" if options.get("weight_by_gmd2") else "counts"
     for index, (name, scale) in enumerate(zip(names, scales)):
@@ -227,7 +227,7 @@ def yield_figure(rows, options, names, scales=("linear", "linear")):
     positions_mm = [float(row["delay_mm"]) for row in rows]
     low, high = min(positions_mm), max(positions_mm)
     padding = (high - low) * 0.06 or MM_PER_PS
-    tickvals, ticktext = delay_ticks(low - padding, high + padding)
+    tickvals, ticktext = delay_ticks(low - padding, high + padding, zero_mm=zero_mm)
     fig.update_layout(height=500, margin=dict(l=96, r=96, t=110, b=66),
                       xaxis=dict(side="top", title_text="Delay-line position (mm)", automargin=True),
                       xaxis2=dict(overlaying="x", matches="x", side="bottom", showgrid=False,
@@ -282,11 +282,11 @@ def scaled_plot(figure):
     return replace, chart
 
 
-def peak_yield_plot(rows, options, names):
+def peak_yield_plot(rows, options, names, *, zero_mm=0):
     def update():
         peaks = [left.value, right.value] if right is not None else [left.value]
         scales = [left_scale.value, right_scale.value] if right_scale is not None else [left_scale.value]
-        chart.update_figure(plot_options(yield_figure(rows, options, peaks, scales)))
+        chart.update_figure(plot_options(yield_figure(rows, options, peaks, scales, zero_mm=zero_mm)))
 
     with field_grid():
         left = ui.select(names, value=names[0], label="Left peak", on_change=update).props("outlined dense")
@@ -296,10 +296,10 @@ def peak_yield_plot(rows, options, names):
         right_scale = (ui.select(Y_SCALES, value="linear", label="Right Y-axis scale", on_change=update)
                        .props("outlined dense") if right is not None else None)
     ui.label("0.15 mm = 1 ps. Zero yields are omitted on logarithmic axes.").classes("vmi-caption")
-    chart = ui.plotly(plot_options(yield_figure(rows, options, names[:2]))).classes("w-full")
+    chart = ui.plotly(plot_options(yield_figure(rows, options, names[:2], zero_mm=zero_mm))).classes("w-full")
 
     def update_ticks(event):
-        tickvals, ticktext = delay_ticks(*event.args)
+        tickvals, ticktext = delay_ticks(*event.args, zero_mm=zero_mm)
         chart.run_plot_method("relayout", {"xaxis2.tickvals": tickvals, "xaxis2.ticktext": ticktext})
 
     chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{

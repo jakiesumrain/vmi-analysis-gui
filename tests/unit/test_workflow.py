@@ -113,7 +113,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                      {"gmd_map", "movie", "dark", "accumulate", "centroid", "binning",
                                       "calibration", "circularize", "pes", "pes_julia", "pes_julia_fit", "ion_luna",
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
-                                      "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback"})
+                                      "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback", "electron_delay_scan"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")

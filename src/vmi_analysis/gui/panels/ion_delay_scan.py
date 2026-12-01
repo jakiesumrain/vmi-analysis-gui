@@ -15,6 +15,7 @@ from vmi_analysis.ion_delay_scan import (
     COLUMNS, CSV_NAME, ENERGY_LABEL, energy_ev_from_proxy, validate,
 )
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
+from vmi_analysis.ion_pipeline import CSV_NAME as YIELD_CSV
 from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
@@ -24,13 +25,17 @@ from ..jobs import TERMINAL, Job
 from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
-from .ion_pipeline import _capture_progress, delay_ticks
+from .ion_pipeline import FIT_SOURCES, _capture_progress, _pipeline_settings, delay_ticks, peak_yield_plot
 from .ion_pipeline_options import integer, luna_settings, options_form
 
 
 JOB_NAME = "Ion Delay Scan"
 SETTINGS_KEY = "ion_delay_scan"
 LEGACY_ENERGY_COLUMN = "mean_energy_proxy"
+YIELD_PEAKS = (
+    {"name": "Xe+", "low": 9400, "high": 10500, "center": 9900},
+    {"name": "Xe2+", "low": 8450, "high": 9100, "center": 8720},
+)
 FIELDS = (
     ("tof_low", "TOF minimum (ns)", None),
     ("tof_high", "TOF maximum (ns)", None),
@@ -55,6 +60,14 @@ def scan_job(source, parent, values):
     options.update(workers=integer(values.get("workers", 1), "parallel delay positions"),
                    keep_dumps=boolean(values.get("keep_dumps", False)))
     validate(options)
+    if values.get("yield_enabled"):
+        peak_options = {key: values[f"yield_{key}"] for key in
+                        ("gate_gmd", "gmd_min", "gmd_max", "gmd_shift", "fit_tof", "fit_bins", "window_sigma")}
+        peak_options["peaks"] = [
+            {key: values[f"yield_peak{index}_{key}"] for key in peak}
+            for index, peak in enumerate(YIELD_PEAKS)
+        ]
+        options["peak_yields"] = _pipeline_settings(options | peak_options, fallback=False)
     job = Job(JOB_NAME, cwd=str(shared.workspace_root()))
     output = shared.checked_path(parent / f"ion-delay-scan-{job.id}", write=True)
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_delay_scan", "--input", str(source),
@@ -63,11 +76,6 @@ def scan_job(source, parent, values):
     job.extra.update(output=str(output), panel_form=dict(options, input=str(source), output=str(parent)))
     job.consume_output = _capture_progress
     return job
-
-
-def time_ticks(low, high, zero_mm):
-    positions_mm, labels = delay_ticks(low - zero_mm, high - zero_mm)
-    return [position + zero_mm for position in positions_mm], labels
 
 
 def scan_figure(rows, zero_mm):
@@ -85,7 +93,7 @@ def scan_figure(rows, zero_mm):
     low, high = min(positions_mm), max(positions_mm)
     padding = (high - low) * 0.06 or MM_PER_PS
     bounds = [low - padding, high + padding]
-    tickvals, ticktext = time_ticks(*bounds, zero_mm)
+    tickvals, ticktext = delay_ticks(*bounds, zero_mm=zero_mm)
     figure.update_layout(
         height=460, margin=dict(l=75, r=30, t=70, b=65),
         xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, automargin=True),
@@ -104,7 +112,7 @@ def scan_plot(rows):
     chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
 
     def update_ticks(event):
-        tickvals, ticktext = time_ticks(*event.args, zero_mm)
+        tickvals, ticktext = delay_ticks(*event.args, zero_mm=zero_mm)
         chart.run_plot_method("relayout", {"xaxis2.tickvals": tickvals, "xaxis2.ticktext": ticktext})
 
     chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
@@ -397,6 +405,24 @@ def render_results(output, table, rows, settings):
     with theme.panel_card():
         theme.form_section("Estimated mean kinetic energy across the scan")
         slides.append(("Estimated mean kinetic energy across the scan", gate, scan_plot(rows)))
+    yield_options = settings.get("peak_yields")
+    yield_path = shared.checked_path(output / YIELD_CSV)
+    if yield_options and yield_path.is_relative_to(output) and yield_path.is_file():
+        with yield_path.open(encoding="utf-8", newline="") as file:
+            yield_rows = list(csv.DictReader(file))
+        with theme.panel_card():
+            theme.form_section("Peak yield comparison")
+            url = file_url(yield_path)
+            ui.button("Yield CSV", icon="download",
+                      on_click=lambda: ui.download.from_url(url, filename=YIELD_CSV)).props("flat")
+            if any(row["status"] == "OK" for row in yield_rows):
+                chart = peak_yield_plot(yield_rows, options=settings | yield_options,
+                                        names=[peak["name"] for peak in yield_options["peaks"]],
+                                        zero_mm=settings.get("zero_mm", 0))
+                slides.append(("Peak yield comparison", "", chart))
+            else:
+                status = next((row["status"] for row in yield_rows), "No peak measurements were saved.")
+                ui.label(status).classes("vmi-caption")
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
         if gate:
@@ -445,6 +471,33 @@ def render_results(output, table, rows, settings):
                 subtitle = (momentum_caption(row) if source is not None or not row["image"]
                             else "The saved momentum map is unavailable for this delay.")
                 slides.append((delay_caption(row), subtitle, source))
+
+
+def peak_yield_fields(save):
+    theme.form_section("Xe+ and Xe2+ yields")
+    enabled = save(ui.checkbox("Measure peak yields", value=True), "yield_enabled")
+    with ui.column().classes("w-full") as fields:
+        gate = save(ui.checkbox("Filter by GMD2", value=True), "yield_gate_gmd")
+        with field_grid(3):
+            for key, label, default in (
+                ("gmd_min", "GMD2 minimum (nA)", 0.01),
+                ("gmd_max", "GMD2 maximum (nA)", 12),
+                ("gmd_shift", "GMD2 alignment shift d (frames)", -1),
+            ):
+                control = save(num_input(label, default, step=1 if key == "gmd_shift" else "any"), f"yield_{key}")
+                control.bind_enabled_from(gate, "value")
+        with field_grid(3):
+            save(ui.select(FIT_SOURCES, value="gated", label="TOF used to fit peak windows").props("outlined dense"),
+                 "yield_fit_tof")
+            save(num_input("Histogram bins per peak fit", 60, min=4, step=1), "yield_fit_bins")
+            save(num_input("Count-window half-width (σ)", 3, step="any"), "yield_window_sigma")
+        for index, peak in enumerate(YIELD_PEAKS):
+            with field_grid(4):
+                save(ui.input("Peak name", value=peak["name"]).props("outlined dense"), f"yield_peak{index}_name")
+                for key, label in (("low", "Fit minimum (ns)"), ("high", "Fit maximum (ns)"),
+                                   ("center", "Initial center (ns)")):
+                    save(num_input(label, peak[key], step="any"), f"yield_peak{index}_{key}")
+    fields.bind_visibility_from(enabled, "value")
 
 
 def build(jobs):
@@ -506,6 +559,7 @@ def build(jobs):
                 save(num_input(label, default, step="any"), key)
         ui.label(f"Both TOF limits are inclusive. Delay time = (position − zero position) / {MM_PER_PS:g} mm/ps."
                  ).classes("vmi-caption")
+        peak_yield_fields(save)
         with action_bar(view, "Run ion delay scan", on_click=submit):
             ui.button("View saved results", icon="insights",
                       on_click=show_saved).props("flat color=secondary")

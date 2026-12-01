@@ -1,10 +1,15 @@
+from contextlib import contextmanager
+import csv
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
 from vmi_analysis.gui.panels.ion_delay_scan import radial_profile
-from vmi_analysis.ion_delay_scan import measure
+from vmi_analysis.ion_delay_scan import measure, run
+from vmi_analysis.ion_pipeline import PositionData
 
 
 class IonDelayScanTests(unittest.TestCase):
@@ -35,3 +40,43 @@ class IonDelayScanTests(unittest.TestCase):
         centers, totals = radial_profile(edges, image)
         np.testing.assert_array_equal(centers, [0.5, 1.5, 2.5])
         np.testing.assert_array_equal(totals, [2, 8, 7])
+
+
+    def test_peak_yields_share_the_momentum_dump_and_apply_the_gmd_gate(self):
+        rng = np.random.default_rng(7)
+        peak_tofs = np.concatenate([rng.normal(9900, 55, 500), rng.normal(8720, 40, 500)])
+        position = PositionData(186.025, np.concatenate([peak_tofs, [9900, 8720]]),
+                                np.repeat([0, 1], [len(peak_tofs), 2]), np.array([1., 20.]), [2])
+        segment = object()
+        calls = []
+
+        @contextmanager
+        def decode(*args):
+            calls.append(args[0])
+            yield position.delay_mm, iter([segment])
+
+        peak_options = dict(peaks=[dict(name="Xe+", low=9400, high=10500, center=9900),
+                                   dict(name="Xe2+", low=8450, high=9100, center=8720)],
+                            gate_gmd=True, gmd_min=0.01, gmd_max=12, gmd_shift=0,
+                            fit_tof="gated", fit_bins=60, window_sigma=3)
+        options = dict(tof_low=9400, tof_high=10500, mass_u=131.293, center_x=128, center_y=128,
+                       mm_per_pixel=0.4, peak_yields=peak_options)
+        with TemporaryDirectory() as folder:
+            source = Path(folder)
+            sample = source / "Tr186p025_ion"
+            sample.mkdir()
+            output = source / "results"
+            with patch("vmi_analysis.ion_delay_scan.decoded_position", decode), \
+                    patch("vmi_analysis.ion_delay_scan.arrivals_at_position", return_value=position) as arrivals, \
+                    patch("vmi_analysis.ion_delay_scan.measure",
+                          return_value=(1, 0.1, np.array([-1, 1]), np.ones((1, 1)))) as momentum, \
+                    patch("vmi_analysis.ion_delay_scan.save_map"), patch("vmi_analysis.ion_delay_scan.save_scan"):
+                run(source, output, options)
+            with (output / "ion-yields.csv").open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(calls, [sample])
+        self.assertEqual(arrivals.call_args.args[1], [segment])
+        self.assertEqual(momentum.call_args.args[0], [segment])
+        self.assertEqual([row["status"] for row in rows], ["OK", "OK"])
+        self.assertEqual([row["selected_frames"] for row in rows], ["1", "1"])
+        self.assertTrue(all(480 <= int(row["counts"]) <= 500 for row in rows))
