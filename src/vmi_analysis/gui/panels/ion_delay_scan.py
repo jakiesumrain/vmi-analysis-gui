@@ -25,7 +25,8 @@ from ..jobs import TERMINAL, Job
 from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
-from .ion_pipeline import FIT_SOURCES, _capture_progress, _pipeline_settings, delay_ticks, peak_yield_plot
+from .ion_pipeline import (FIT_SOURCES, _capture_progress, _pipeline_settings, bind_delay_ticks,
+                           delay_axis_layout, peak_yield_plot)
 from .ion_pipeline_options import integer, luna_settings, options_form
 
 
@@ -90,16 +91,10 @@ def scan_figure(rows, zero_mm):
     ))
     figure.add_scatter(x=[None], y=[None], xaxis="x2", hoverinfo="skip", showlegend=False)
     _style(figure, "")
-    low, high = min(positions_mm), max(positions_mm)
-    padding = (high - low) * 0.06 or MM_PER_PS
-    bounds = [low - padding, high + padding]
-    tickvals, ticktext = delay_ticks(*bounds, zero_mm=zero_mm)
     figure.update_layout(
         height=460, margin=dict(l=75, r=30, t=70, b=65),
-        xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, automargin=True),
-        xaxis2=dict(side="bottom", title_text="Delay time (ps)", overlaying="x", matches="x",
-                    showgrid=False, tickmode="array", tickvals=tickvals, ticktext=ticktext, automargin=True),
         yaxis=dict(title_text=ENERGY_LABEL, automargin=True),
+        **delay_axis_layout(positions_mm, zero_mm=zero_mm),
     )
     if all(energy is None for energy in energies):
         figure.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
@@ -107,19 +102,12 @@ def scan_figure(rows, zero_mm):
     return figure
 
 
-def scan_plot(rows):
-    zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
+def scan_plot(rows, *, zero_mm=None):
+    if zero_mm is None:
+        zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
     chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
 
-    def update_ticks(event):
-        tickvals, ticktext = delay_ticks(*event.args, zero_mm=zero_mm)
-        chart.run_plot_method("relayout", {"xaxis2.tickvals": tickvals, "xaxis2.ticktext": ticktext})
-
-    chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
-        if (event && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
-            emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
-        }}
-    }}""")
+    bind_delay_ticks(chart, zero_mm)
     return chart
 
 
@@ -404,7 +392,8 @@ def render_results(output, table, rows, settings):
             open_folder_button(output, "Open output folder")
     with theme.panel_card():
         theme.form_section("Estimated mean kinetic energy across the scan")
-        slides.append(("Estimated mean kinetic energy across the scan", gate, scan_plot(rows)))
+        slides.append(("Estimated mean kinetic energy across the scan", gate,
+                       scan_plot(rows, zero_mm=settings.get("zero_mm"))))
     yield_options = settings.get("peak_yields")
     yield_path = shared.checked_path(output / YIELD_CSV)
     if yield_options and yield_path.is_relative_to(output) and yield_path.is_file():

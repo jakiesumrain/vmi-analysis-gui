@@ -191,13 +191,37 @@ def _prepare_pipeline(jobs, params):
 def delay_ticks(low, high, *, zero_mm=0):
     """Position evenly spaced picosecond ticks on the millimetre coordinate system."""
     low, high = sorted(((low - zero_mm) / MM_PER_PS, (high - zero_mm) / MM_PER_PS))
-    target = (high - low) / 6
+    target = (high - low) / 14
     if not isfinite(target) or target <= 0:
         return [], []
     magnitude = 10 ** floor(log10(target))
-    step = next(factor * magnitude for factor in (1, 2, 5, 10) if factor * magnitude >= target)
+    step = next(factor * magnitude for factor in (1, 2, 2.5, 5, 10) if factor * magnitude >= target)
     ticks = [index * step for index in range(ceil(low / step), floor(high / step) + 1)]
     return [tick * MM_PER_PS + zero_mm for tick in ticks], [f"{tick:.10g}" for tick in ticks]
+
+
+def delay_axis_layout(positions_mm, *, zero_mm=0):
+    low, high = min(positions_mm), max(positions_mm)
+    padding = (high - low) * 0.06 or MM_PER_PS
+    bounds = (low - padding, high + padding)
+    ticks, labels = delay_ticks(*bounds, zero_mm=zero_mm)
+    return dict(
+        xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, nticks=16, automargin=True),
+        xaxis2=dict(side="bottom", title_text="Delay time (ps)", overlaying="x", matches="x",
+                    anchor="y", showgrid=False, tickmode="array", tickvals=ticks, ticktext=labels, automargin=True),
+    )
+
+
+def bind_delay_ticks(chart, zero_mm):
+    def update_ticks(event):
+        ticks, labels = delay_ticks(*event.args, zero_mm=zero_mm)
+        chart.run_plot_method("relayout", {"xaxis2.tickvals": ticks, "xaxis2.ticktext": labels})
+
+    chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
+        if (event && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
+            emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
+        }}
+    }}""")
 
 
 def yield_figure(rows, options, names, scales=("linear", "linear"), *, zero_mm=0):
@@ -225,14 +249,8 @@ def yield_figure(rows, options, names, scales=("linear", "linear"), *, zero_mm=0
     decoder = "Standalone decoder" if options.get("backend") == "fallback" else NAME
     _style(fig, f"Ion yields · {decoder}")
     positions_mm = [float(row["delay_mm"]) for row in rows]
-    low, high = min(positions_mm), max(positions_mm)
-    padding = (high - low) * 0.06 or MM_PER_PS
-    tickvals, ticktext = delay_ticks(low - padding, high + padding, zero_mm=zero_mm)
     fig.update_layout(height=500, margin=dict(l=96, r=96, t=110, b=66),
-                      xaxis=dict(side="top", title_text="Delay-line position (mm)", automargin=True),
-                      xaxis2=dict(overlaying="x", matches="x", side="bottom", showgrid=False,
-                                  anchor="y", tickmode="array", tickvals=tickvals, ticktext=ticktext,
-                                  title_text="Delay (ps)", automargin=True))
+                      **delay_axis_layout(positions_mm, zero_mm=zero_mm))
     for index, (name, scale) in enumerate(zip(names, scales)):
         color = SERIES_COLORS[index]
         axis = dict(title=dict(text=f"{name} · {y_label(options)}", font=dict(color=color)),
@@ -298,16 +316,7 @@ def peak_yield_plot(rows, options, names, *, zero_mm=0):
     ui.label("0.15 mm = 1 ps. Zero yields are omitted on logarithmic axes.").classes("vmi-caption")
     chart = ui.plotly(plot_options(yield_figure(rows, options, names[:2], zero_mm=zero_mm))).classes("w-full")
 
-    def update_ticks(event):
-        tickvals, ticktext = delay_ticks(*event.args, zero_mm=zero_mm)
-        chart.run_plot_method("relayout", {"xaxis2.tickvals": tickvals, "xaxis2.ticktext": ticktext})
-
-    chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
-        if (event && Object.keys(event).some(key => /^xaxis2?\.(range|autorange)/.test(key))) {{
-            emit(getHtmlElement({chart.id})._fullLayout.xaxis.range);
-        }}
-    }}""")
-
+    bind_delay_ticks(chart, zero_mm)
     return chart
 
 def show_results(job):

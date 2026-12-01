@@ -1,5 +1,6 @@
 import unittest
 
+from vmi_analysis.gui.panels.ion_delay_scan import scan_figure
 from vmi_analysis.gui.panels.ion_pipeline import ratio_figure, yield_figure
 
 
@@ -41,6 +42,22 @@ class IonPipelinePlotTests(unittest.TestCase):
         logarithmic = yield_figure(rows, options, ["A", "B"], ["linear", "log"])
         self.assertEqual((logarithmic.layout.yaxis.type, logarithmic.layout.yaxis2.type), ("linear", "log"))
         self.assertEqual(tuple(logarithmic.data[1].y), (None, None))
+
+
+    def test_yield_and_energy_use_matching_delay_axes_with_dense_ticks(self):
+        delays = (182.2, 184.05, 188.2)
+        zero = 182
+        yields = [measurement(str(delay), "Xe+", delay, 2) for delay in delays]
+        energies = [dict(folder=str(delay), delay_mm=delay, delay_ps=(delay - zero) / 0.15, count=10,
+                         mean_energy_ev=0.39) for delay in delays]
+        comparison = yield_figure(yields, {"source": "pixels"}, ["Xe+"], zero_mm=zero)
+        energy = scan_figure(energies, zero)
+        self.assertEqual(comparison.layout.xaxis, energy.layout.xaxis)
+        self.assertEqual(comparison.layout.xaxis2, energy.layout.xaxis2)
+        self.assertEqual(energy.layout.xaxis.title.text, "Delay position (mm)")
+        self.assertEqual(energy.layout.xaxis2.title.text, "Delay time (ps)")
+        self.assertGreaterEqual(energy.layout.xaxis.nticks, 14)
+        self.assertGreater(len(energy.layout.xaxis2.tickvals), 8)
 
 
 if __name__ == "__main__":
