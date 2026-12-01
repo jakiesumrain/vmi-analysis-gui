@@ -134,7 +134,8 @@ def run(root, output, options):
     if not points:
         raise ValueError("No delay-position folders were found.")
     output.mkdir(parents=True, exist_ok=False)
-    (output / "settings.json").write_text(json.dumps(options, indent=2, allow_nan=False), encoding="utf-8")
+    settings = dict(options, dataset_name=root.resolve().name)
+    (output / "settings.json").write_text(json.dumps(settings, indent=2, allow_nan=False), encoding="utf-8")
 
     def process(task):
         index, (delay, folder) = task

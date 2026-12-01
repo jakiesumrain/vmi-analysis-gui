@@ -74,7 +74,8 @@ def scan_job(source, parent, values):
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_delay_scan", "--input", str(source),
                "--output-dir", str(output), "--settings", json.dumps(options, allow_nan=False)]
     job.reads = [str(path) for path in inputs]
-    job.extra.update(output=str(output), panel_form=dict(options, input=str(source), output=str(parent)))
+    job.extra.update(output=str(output),
+                     panel_form=dict(options, input=str(source), output=str(parent), dataset_name=source.name))
     job.consume_output = _capture_progress
     return job
 
@@ -387,7 +388,8 @@ def render_results(output, table, rows, settings):
         url = file_url(table)
         ui.button("Download original scan CSV" if legacy else "Download scan CSV", icon="download",
                   on_click=lambda: ui.download.from_url(url, filename=table.name)).props("flat")
-        powerpoint_button(output, slides)
+        dataset_name = settings.get("dataset_name") or Path(settings.get("input") or "").name
+        powerpoint_button("ion-delay-scan", slides, dataset_name=dataset_name)
         if not shared.SERVER:
             open_folder_button(output, "Open output folder")
     with theme.panel_card():
@@ -526,6 +528,8 @@ def build(jobs):
                     saved = {}
                 if isinstance(saved, dict):
                     settings = saved
+            if view.job is not None and view.job.extra["output"] == str(output):
+                settings = view.job.extra.get("panel_form", {}) | settings
             view.results.clear()
             with view.results:
                 render_results(output, table, rows, settings)

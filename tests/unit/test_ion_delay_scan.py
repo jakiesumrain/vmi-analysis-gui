@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import csv
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -72,6 +73,8 @@ class IonDelayScanTests(unittest.TestCase):
                           return_value=(1, 0.1, np.array([-1, 1]), np.ones((1, 1)))) as momentum, \
                     patch("vmi_analysis.ion_delay_scan.save_map"), patch("vmi_analysis.ion_delay_scan.save_scan"):
                 run(source, output, options)
+            settings = json.loads((output / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings["dataset_name"], source.name)
             with (output / "ion-yields.csv").open(encoding="utf-8", newline="") as stream:
                 rows = list(csv.DictReader(stream))
         self.assertEqual(calls, [sample])

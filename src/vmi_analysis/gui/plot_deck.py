@@ -58,8 +58,10 @@ async def capture_plot(chart):
     return b64decode(result["image"].split(",", 1)[1], validate=True)
 
 
-def powerpoint_button(output, slides):
+def powerpoint_button(prefix, slides, *, dataset_name=None):
     """Download the current charts using the common slide layout."""
+    filename = f"{prefix}-{dataset_name}.pptx" if dataset_name else f"{prefix}.pptx"
+
     async def export():
         button.disable()
         progress.set_visibility(True)
@@ -75,7 +77,7 @@ def powerpoint_button(output, slides):
                     png = None
                 images.append((title, subtitle, png))
             content = await run.io_bound(plot_deck, images)
-            ui.download.content(content, f"{output.name}.pptx", POWERPOINT_MIME)
+            ui.download.content(content, filename, POWERPOINT_MIME)
         except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
             ui.notify(str(exc), type="warning")
         finally:

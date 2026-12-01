@@ -132,7 +132,8 @@ def pipeline_job(source, parent, values, *, fallback=False):
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_pipeline", "--input", str(source),
                "--output-dir", str(destination), "--settings", json.dumps(options, allow_nan=False)]
     job.reads = [str(path) for path in inputs]
-    job.extra.update(output=str(destination), settings=options, yield_csv=str(destination / CSV_NAME),
+    job.extra.update(output=str(destination), settings=options, dataset_name=source.name,
+                     yield_csv=str(destination / CSV_NAME),
                      yield_plot=str(destination / FIGURE_NAME))
     if not fallback:
         job.consume_output = _capture_progress
@@ -343,7 +344,7 @@ def show_results(job):
                 ui.button(label, icon="download", on_click=lambda path=path, url=url:
                           ui.download.from_url(url, filename=path.name)).props("flat")
         if successful and job.name == JOB_NAME:
-            powerpoint_button(output, slides)
+            powerpoint_button("ion-pipeline", slides, dataset_name=job.extra.get("dataset_name"))
         if not shared.SERVER:
             open_folder_button(output, "Open output folder")
     if successful:
