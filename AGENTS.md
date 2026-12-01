@@ -18,6 +18,13 @@ when developing panels.
   under `.cache/vmi-analysis/`. Preserve user data, existing basis files,
   saved `.nicegui` keys, legacy data roots, and CLI-relative path semantics.
 
+## Experimental panels
+
+Panels in the **Experimental** group provide experimental workflows. Each
+workflow may later become part of the main application or remain experimental.
+While a panel is in this group, keep it manual and omit it from the app
+documentation and the Agent operation registry.
+
 ## Analysis and GUI invariants
 
 - Centroiding uses a supplied alpha to scale energy coordinates only. Keep
@@ -39,7 +46,8 @@ when developing panels.
   Reserve every stage of a multi-stage job for the full run. Only an independent
   standalone GMD Map may write beside standalone Centroiding. Use
   `delete_outputs` for clear actions.
-- Register supported operations in the owning panel and `gui/panel_operations.py`.
+- Register supported operations in the owning panel and `gui/panel_operations.py`,
+  with the Experimental group exempt.
   Return an unsubmitted job and review summary from preparation. Use the same
   validated builder from the manual form. Keep the fallback ion panels manual.
 - Use the shared `image_zoom.js` overlay. Pan, zoom, and cropping affect the

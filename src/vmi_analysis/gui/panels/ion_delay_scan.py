@@ -12,20 +12,20 @@ from plotly.subplots import make_subplots
 from nicegui import ui
 
 from vmi_analysis.ion_delay_scan import (
-    COLUMNS, CSV_NAME, ENERGY_LABEL, FIGURE_NAME, energy_ev_from_proxy, validate,
+    COLUMNS, CSV_NAME, ENERGY_LABEL, energy_ev_from_proxy, validate,
 )
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
-from ..agent_panels import PanelOperation, boolean, number, resolve_path
+from ..agent_panels import boolean, number
 from ..centroid_plots import COLORMAPS, _compact_values, _style, plot_options
 from ..jobs import TERMINAL, Job
 from ..plot_deck import powerpoint_button
-from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
+from .common import (JobView, action_bar, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
 from .ion_pipeline import _capture_progress, delay_ticks
-from .ion_pipeline_options import LUNA_DEFAULTS, WSL_FIELDS, integer, luna_settings, options_form
+from .ion_pipeline_options import integer, luna_settings, options_form
 
 
 JOB_NAME = "Ion Delay Scan"
@@ -60,40 +60,9 @@ def scan_job(source, parent, values):
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_delay_scan", "--input", str(source),
                "--output-dir", str(output), "--settings", json.dumps(options, allow_nan=False)]
     job.reads = [str(path) for path in inputs]
-    job.extra.update(output=str(output), scan_csv=str(output / CSV_NAME), scan_plot=str(output / FIGURE_NAME),
-                     panel_form=dict(options, input=str(source), output=str(parent)))
+    job.extra.update(output=str(output), panel_form=dict(options, input=str(source), output=str(parent)))
     job.consume_output = _capture_progress
     return job
-
-
-def prepare(jobs, params):
-    source = resolve_path(params.get("input"))
-    parent = resolve_path(params.get("output"), write=True)
-    saved = shared.settings_store()
-    job = scan_job(source, parent, params | {key: saved.get(f"{SETTINGS_KEY}.{key}", "") for key in WSL_FIELDS})
-    form = job.extra["panel_form"]
-    return job, {"Scan root": str(source), "Delay positions": len(job.reads),
-                 "Run folder": job.extra["output"],
-                 **{label: form[key] for key, label, _ in FIELDS},
-                 "LUNA and execution settings": {key: form[key] for key in
-                                                 (*LUNA_DEFAULTS, "workers", "keep_dumps")}}
-
-
-def agent_operations():
-    parameters = {
-        "input": {"type": "path", "description": "Root with one subfolder per delay position"},
-        "output": {"type": "path", "description": "Parent directory for the run outputs"},
-        "workers": {"type": "integer", "default": 1},
-        "keep_dumps": {"type": "boolean", "default": False},
-        **{key: {"type": "number", "description": label, **({"default": default} if default is not None else {})}
-           for key, label, default in FIELDS},
-        **{key: {"type": "boolean" if isinstance(default, bool) else
-                 "integer" if isinstance(default, int) else "string", "default": default}
-           for key, default in LUNA_DEFAULTS.items()},
-    }
-    description = {"panel": JOB_NAME, "manual": JOB_NAME, "parameters": parameters,
-                   "summary": "Dump a TPX3 delay scan and plot gated transverse momentum and estimated mean kinetic energy."}
-    return (PanelOperation(SETTINGS_KEY, description, prepare, (JOB_NAME,), outputs=("scan_csv", "scan_plot")),)
 
 
 def time_ticks(low, high, zero_mm):
@@ -485,12 +454,7 @@ def build(jobs):
         widgets[key] = persist(field, f"{SETTINGS_KEY}.{key}")
         return field
 
-    def restore(job):
-        form = adopt_agent_form(job, SETTINGS_KEY)
-        for key in widgets.keys() & form.keys():
-            widgets[key].value = form[key]
-
-    view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results, attach_builder=restore)
+    view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results)
     theme.panel_header(JOB_NAME, "Track the transverse momentum and estimated mean kinetic energy of a TOF-gated ion.", view=view)
 
     def submit():

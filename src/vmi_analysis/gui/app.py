@@ -155,7 +155,7 @@ SIDEBAR_GROUPS = (
         ("Analyze", ("Centroiding", "Binning", "Trig Calibration", "Circularize", "PES")),
     )),
     ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
-    ("Temporary", ((None, (ion_delay_scan.JOB_NAME,)),)),
+    ("Experimental", ((None, (ion_delay_scan.JOB_NAME,)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 
