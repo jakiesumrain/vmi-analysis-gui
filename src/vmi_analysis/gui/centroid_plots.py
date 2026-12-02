@@ -9,6 +9,12 @@ from plotly.subplots import make_subplots
 from vmi_analysis.centroiding.plot_data import load_plot_data
 
 PLOT_HEIGHT = 1200
+PLOT_MARGINS = dict(l=65, r=70, t=90, b=55)
+SUMMARY_PLOT_MARGINS = dict(PLOT_MARGINS, r=96, b=60, autoexpand=False)
+SUMMARY_VERTICAL_SPACING = 0.12
+SPECTRUM_X_DOMAIN = (0, 0.75)
+SPECTRUM_PLOT_HEIGHT = round((PLOT_HEIGHT - SUMMARY_PLOT_MARGINS["t"] - SUMMARY_PLOT_MARGINS["b"])
+                             * (1 - SUMMARY_VERTICAL_SPACING) / 2)
 COLORMAPS = ("Viridis", "Cividis", "Plasma", "Inferno", "Magma", "Turbo", "Gray", "Hot")
 RESULT_COLORMAP_DEFAULTS = {
     "accumulate.colormap": "Viridis",
@@ -20,6 +26,8 @@ RESULT_COLORMAP_DEFAULTS = {
 PLOT_CONFIG = {"scrollZoom": False, "displaylogo": False, "responsive": True,
                "doubleClick": "reset", "toImageButtonOptions": {"format": "png", "scale": 2}}
 
+DELAY_SCAN_TITLE_SIZE = 22
+DELAY_SCAN_TICK_SIZE = 19
 SERIES_COLORS = ("#1e40af", "#d97706", "#15803d", "#dc2626", "#7c3aed", "#0284c7")
 
 
@@ -42,7 +50,7 @@ def _style(fig, title):
         title={"text": title, "font": {"size": 18, "family": "Fira Code, monospace",
                                        "color": "#1e3a8a"}},
         template="plotly_white", height=PLOT_HEIGHT, showlegend=False,
-        margin={"l": 65, "r": 70, "t": 90, "b": 55},
+        margin=PLOT_MARGINS,
         font={"family": "Fira Sans, Inter, sans-serif", "color": "#475569", "size": 13},
         paper_bgcolor="#f8fafc", plot_bgcolor="#ffffff",
         colorway=SERIES_COLORS, dragmode="zoom", hovermode="closest",
@@ -58,6 +66,14 @@ def _style(fig, title):
                      linecolor="#dbeafe", tickfont={"color": "#64748b"},
                      title_font={"color": "#475569"})
     return fig
+
+
+def style_delay_scan_fonts(figure):
+    figure.update_layout(title_font_size=DELAY_SCAN_TITLE_SIZE)
+    axis_fonts = dict(title_font_size=DELAY_SCAN_TITLE_SIZE, tickfont_size=DELAY_SCAN_TICK_SIZE)
+    figure.update_xaxes(**axis_fonts)
+    figure.update_yaxes(**axis_fonts)
+    return figure
 
 
 def _heatmap(data, *, logarithmic=False, colorbar=None):
@@ -147,10 +163,10 @@ def tuning_figure(path):
 def summary_figure(path):
     meta, arrays = load_plot_data(path)
     raw, abel = arrays["raw"], arrays["abel"]
-    fig = make_subplots(rows=2, cols=2, horizontal_spacing=.14, vertical_spacing=.12,
+    fig = make_subplots(rows=2, cols=2, horizontal_spacing=.14, vertical_spacing=SUMMARY_VERTICAL_SPACING,
                         subplot_titles=("2D VMI image (raw, log)", "3D VMI (Abel inverted, log)",
                                         "Photoelectron spectrum", "Analysis summary"))
-    fig.layout.xaxis3.domain = (0, .75)
+    fig.layout.xaxis3.domain = SPECTRUM_X_DOMAIN
     fig.layout.xaxis4.domain = (.79, 1)
     fig.layout.annotations[2].x = sum(fig.layout.xaxis3.domain) / 2
     fig.layout.annotations[3].x = sum(fig.layout.xaxis4.domain) / 2
@@ -186,7 +202,8 @@ def summary_figure(path):
     fig.add_annotation(x=fig.layout.xaxis4.domain[0], y=fig.layout.yaxis4.domain[1],
                        xref="paper", yref="paper", text="<br>".join(escape(line) for line in lines),
                        align="left", xanchor="left", yanchor="top", showarrow=False)
-    return _style(fig, "Final summary · interactive VMI and spectrum")
+    _style(fig, "Final summary · interactive VMI and spectrum")
+    return fig.update_layout(margin=SUMMARY_PLOT_MARGINS)
 
 
 def plot_options(figure):

@@ -27,6 +27,7 @@ from vmi_analysis.gui import settings
 settings.LEGACY_CONFIG = Path(os.environ['VMI_TEST_CONFIG_PATH'])
 from vmi_analysis.gui import app as gui
 from vmi_analysis.gui.jobs import MANAGER, Job
+from vmi_analysis.gui.panels import dark
 app.storage.general['jobs.max_concurrent'] = 1
 
 @app.post('/_test/keepalive')
@@ -35,10 +36,12 @@ def set_keepalive(value: bool):
 
 @app.post('/_test/gated')
 def start_gated_job(gate: str, marker: str):
-    code = ('import sys, time; from pathlib import Path\\n'
+    code = ('import sys, time; from pathlib import Path; import numpy as np\\n'
             'while not Path(sys.argv[1]).exists(): time.sleep(0.02)\\n'
-            'Path(sys.argv[2]).touch()')
-    MANAGER.submit(Job(name='gated', cmd=[sys.executable, '-c', code, gate, marker]))
+            'np.save(sys.argv[2] + ".npy", np.zeros((8, 8)))\\n'
+            'Path(sys.argv[2]).write_text("Result from the original gated job", encoding="utf-8")')
+    MANAGER.submit(Job(name=dark.JOB_NAME, cmd=[sys.executable, '-c', code, gate, marker],
+                       extra={'dark_npy': marker + '.npy', 'info': marker}))
 
 @app.post('/_test/jobs')
 def start_jobs(marker: str):
@@ -255,6 +258,12 @@ class GuiShutdownTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(3.5)
         self.assertIsNone(self.proc.poll(), "the server exited after the detached job completed")
         await self.connect()
+        page = await self.http.get(self.url, params={"panel": "Dark Frame"}, timeout=8)
+        page.raise_for_status()
+        error = re.search(r"Could not build results view: [^\"]+", page.text)
+        self.assertTrue("Result from the original gated job" in page.text,
+                        error[0] if error else "The finished job's result was missing from the refreshed page.")
+        self.assertEqual(len((await self.http.get(self.url + "/_test/jobs")).json()), 1)
 
     async def test_last_tab_cleans_up_all_concurrent_jobs(self):
         client = await self.connect()

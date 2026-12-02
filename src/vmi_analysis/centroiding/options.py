@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 import tomllib
 
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, SYMMETRY_AXES, quadrant_transform_options
+
 
 DEFAULT_CONFIG = {"vmi_picasso": {
     "h5_dir": "", "h5_pattern": "RAW-*.h5", "h5_dataset": "raw/data",
@@ -97,9 +99,27 @@ def validate_settings(config, require_input=False):
     CalibrationSettings.from_config(vmi["energy_calibration"])
 
 
+def validate_abel_center(center):
+    if center is not None and any(value is None or not math.isfinite(value) or value < 0 for value in center):
+        raise ValueError("Enter both Abel center coordinates as finite, nonnegative pixel positions.")
+
+
 def parse_centroid_args(argv=None):
     parser = argparse.ArgumentParser(description="Picasso centroiding and VMI spectrum analysis")
     parser.add_argument("--config", help="Optional legacy TOML defaults; explicit arguments take precedence")
+    parser.add_argument("--abel-method", choices=ABEL_METHODS, default="hansenlaw")
+    parser.add_argument("--daun-nonnegative", action="store_true",
+                        help="Use Daun's nonnegative solver for inverse Abel reconstruction")
+    parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
+                        help="Fixed zero-based histogram pixel center for Abel inversion")
+    parser.add_argument("--quadrants", default=",".join(QUADRANT_ORDER),
+                        help="Comma-separated detector quadrants after rotation: ur, ul, ll, lr")
+    parser.add_argument("--symmetry-axis", choices=SYMMETRY_AXES, default="none",
+                        help="Symmetry averaging for Abel inversion")
+    parser.add_argument("--checkpoint-cache", type=Path,
+                        help="Directory for reusable checkpoints keyed by raw inputs and detection settings.")
+    parser.add_argument("--checkpoint-only", action="store_true",
+                        help="Stop after centroiding and write checkpoint.json in the output directory.")
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}
@@ -123,6 +143,8 @@ def parse_centroid_args(argv=None):
             kwargs["help"] = "Precomputed dark .npy file (required with --dark-subtraction)"
         parser.add_argument("--" + flag_name(group, key), **kwargs)
     args = parser.parse_args(argv)
+    if args.daun_nonnegative and args.abel_method != "daun":
+        parser.error("--daun-nonnegative requires --abel-method daun")
     try:
         args.settings = load_settings(args.config)
         for group, key, _ in options():
@@ -130,6 +152,8 @@ def parse_centroid_args(argv=None):
             if hasattr(args, attr):
                 section(args.settings, group)[key] = getattr(args, attr)
         validate_settings(args.settings, require_input=True)
+        validate_abel_center(args.abel_center)
+        args.quadrant_options = quadrant_transform_options(args.quadrants, args.symmetry_axis)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     return args

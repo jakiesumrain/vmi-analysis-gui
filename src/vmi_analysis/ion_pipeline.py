@@ -18,6 +18,7 @@ DEFAULT_PEAKS = [
     {"name": "Xe+", "low": 10150, "high": 11050, "center": 10545},
     {"name": "Xe2+", "low": 8800, "high": 9600, "center": 9155},
 ]
+MM_PER_PS = 0.15
 CSV_NAME = "ion-yields.csv"
 FIGURE_NAME = "ion-yields.png"
 RATIO_NAME = "ion-yield-ratio.csv"

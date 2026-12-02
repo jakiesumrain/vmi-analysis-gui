@@ -143,8 +143,12 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             read(value("--gmd-map-path"))
         centroid_output_dir = canonical_path(value("--output-dir", "vmi_output"), cwd)
         write(centroid_output_dir)
-        # An absolute checkpoint filename can sit outside the output directory.
-        write(centroid_output_dir / value("--checkpoint-file", "vmi_results_raw.h5"))
+        cache = value("--checkpoint-cache")
+        if cache:
+            write(cache)
+        else:
+            # An absolute checkpoint filename can sit outside the output directory.
+            write(centroid_output_dir / value("--checkpoint-file", "vmi_results_raw.h5"))
         for filename in (RAW_IMAGE, ABEL_IMAGE, SPECTRUM_CSV, SUMMARY_DATA, SUMMARY_PNG, TUNING_DATA, TUNING_PNG):
             write(centroid_output_dir / filename)
     elif module == "vmi_analysis.centroiding.vmi_histogram_gmd_bins":
@@ -187,15 +191,23 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             output = canonical_path(value("--output"), cwd)
             write(manifest_path(output))
             write(output.parent / (output.stem + "_segments"))
-    elif module == "vmi_analysis.ion_pipeline":
+    elif module in ("vmi_analysis.ion_pipeline", "vmi_analysis.ion_delay_scan"):
         read(value("--input"))
-        write(value("--output-dir"))
+        output = value("--output-dir")
+        if output and module == "vmi_analysis.ion_delay_scan" and "--reuse-saved" in args:
+            write(canonical_path(output, cwd).parent)
+        else:
+            write(output)
     elif module == "vmi_analysis.ion_verification":
         read(value("--input"))
         write(value("--output"))
     elif module == "vmi_analysis.ion_momenta":
         read_collection(value("--input"))
         write(value("--output"))
+    elif module == "vmi_analysis.tof_energy_covariance":
+        if len(args) >= 3 and args[0] in ("position", "recalculate"):
+            read(args[1])
+            write(args[2])
     elif module == "vmi_analysis.ion_tof":
         read_collection(value("--input"))
         read_collection(value("--metadata"))

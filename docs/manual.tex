@@ -333,9 +333,10 @@ end together. Stopping one panel's job never stops another panel's job.
 The button never starts a second job from a stale click, and it returns to
 \code{Run} when the job finishes, fails, or is cancelled.
 
-A job that is active when the page is reloaded is reattached by its panel
-from the job name, restoring its Run/Stop state, progress, and current log.
-A job that had already finished before the reload is not restored.
+Reloading the page returns to the selected panel. While the same server is
+running, a job panel reconnects to its active job and restores the Run/Stop
+state, progress, and log. If the job finished, the panel reopens its latest
+finished run and displays the available results without running it again.
 
 \subsection{Job queue, concurrency and file reservations}
 \label{sec:queue}

@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import sys
 import glob
+import json
 from itertools import groupby, islice
 from operator import itemgetter
 from pathlib import Path
@@ -34,6 +35,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 import numpy as np
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, ROSTER, SKIPPED, write_frame_roster
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, transform_options
 from vmi_analysis.imaging.centering import brightest_pixel
 from vmi_analysis.paths import CENTROID_DIR
 
@@ -83,8 +85,10 @@ except ImportError:
 # ==============================================================================
 
 if __package__:
+    from .checkpoint_cache import cached_checkpoint
     from .options import parse_centroid_args
 else:
+    from checkpoint_cache import cached_checkpoint
     from options import parse_centroid_args
 
 CLI_ARGS = parse_centroid_args()
@@ -165,6 +169,7 @@ MASK_RADIUS = proc_cfg.get("mask_radius", None)
 # --- HISTOGRAM PARAMETERS ---
 HISTOGRAM_RESOLUTION_FACTOR = hist_cfg["resolution_factor"]
 ABEL_ROTATION_DEG = float(hist_cfg["abel_rotation_deg"])
+ABEL_CENTER_XY = CLI_ARGS.abel_center
 
 # --- SUMMARY SPECTRUM PLOT AXES ---
 # Optional [vmi_picasso.spectrum_plot] section: axis limits for the
@@ -469,7 +474,7 @@ def process_h5_file_batch(args):
 # BATCH PROCESSING (HDF5 files)
 # ==============================================================================
 
-def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized):
+def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path):
     """Run Picasso localization, one HDF5 file per task (batch mode).
 
     Streams per-file results directly to an HDF5 checkpoint to avoid holding
@@ -506,7 +511,7 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
     print(f"[Batch] Processing {n_files} HDF5 files ({total_frames} frames) "
           f"with Picasso batch mode (MLE + Net Gradient)...")
 
-    checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Stream results directly to HDF5 — never accumulate a list of DataFrames.
     # Each per-file result is freed as soon as it's written to disk.
@@ -550,6 +555,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
                 store.remove("localizations", start=0, stop=1)
         with h5py.File(staged, "r+") as checkpoint:
             write_frame_roster(checkpoint, frame_info, outcomes)
+        if CLI_ARGS.checkpoint_cache is not None and not np.any(outcomes == PROCESSED):
+            raise SystemExit("[Error] No camera frames were successfully processed.")
         staged.replace(checkpoint_path)
 
     print(f"[Batch] Total detections: {n_total} events")
@@ -669,11 +676,24 @@ def build_vmi_histogram_from_checkpoint(
 # ==============================================================================
 
 def center_and_rotate(vmi_2d, verbose=True):
-    """Center on the brightest spot and apply the configured Abel rotation."""
-    row, col = brightest_pixel(vmi_2d)
-    if verbose:
-        print(f"[Abel] Brightest spot: row={row}, col={col}")
-    vmi_2d = abel.tools.center.center_image(vmi_2d, (row, col), odd_size=True, square=True)
+    """Center the image and apply the configured Abel rotation."""
+    if ABEL_CENTER_XY is None:
+        row, col = brightest_pixel(vmi_2d)
+        if verbose:
+            print(f"[Abel] Brightest spot: row={row}, col={col}")
+        vmi_2d = abel.tools.center.center_image(vmi_2d, (row, col), odd_size=True, square=True)
+    else:
+        col, row = ABEL_CENTER_XY
+        height, width = vmi_2d.shape
+        if not (0 <= col <= width - 1 and 0 <= row <= height - 1):
+            raise ValueError(f"Abel center X={col:g}, Y={row:g} is outside the {width}×{height} histogram.")
+        if verbose:
+            print(f"[Abel] Fixed center: row={row:g}, col={col:g}")
+        # Shift before cropping so the coordinates refer to the original histogram.
+        centered = abel.tools.center.set_center(vmi_2d, origin=(row, col))
+        half = (min(height, width) - 1) // 2
+        cy, cx = height // 2, width // 2
+        vmi_2d = centered[cy - half:cy + half + 1, cx - half:cx + half + 1]
     angle = ABEL_ROTATION_DEG % 360
     if angle % 90 == 0:
         vmi_2d = np.rot90(vmi_2d, int(angle // 90))
@@ -682,7 +702,7 @@ def center_and_rotate(vmi_2d, verbose=True):
 
         vmi_2d = rotate(vmi_2d, angle, reshape=False, order=1)
     if verbose:
-        print(f"[Abel] Centered on brightest spot. Configured rotation: {ABEL_ROTATION_DEG:g} deg CCW.")
+        print(f"[Abel] Centered image. Configured rotation: {ABEL_ROTATION_DEG:g} deg CCW.")
     return vmi_2d
 
 def fit_xe_energy_calibration(q, pes_px2):
@@ -711,8 +731,8 @@ def perform_abel_transform(vmi_2d):
     photoelectron energy spectrum with PyAbel's angular_integration_3D + toPES.
 
     PyAbel assumes the cylindrical symmetry axis (the laser polarization for
-    VMI) is vertical. The image is centered on its brightest spot and rotated
-    by the user-specified angle before Hansen–Law inversion.
+    VMI) is vertical. The image is centered on the selected origin and rotated
+    by the user-specified angle before inversion.
     Energy calibration:
     E = alpha * r^2 (eV if alpha is supplied, otherwise pixel^2).
     Optionally fit the Xe 4d peaks before scaling. Outputs energy_spectrum.csv and
@@ -728,18 +748,21 @@ def perform_abel_transform(vmi_2d):
     print("=" * 80)
 
     try:
-        # center on the brightest spot, then rotate: no explicit origin needed
+        # Center and rotate before inversion.
         vmi_2d = center_and_rotate(vmi_2d)
 
+        regularization = " (nonnegative)" if CLI_ARGS.daun_nonnegative else ""
+        print(f"[Abel] Method: {ABEL_METHODS[CLI_ARGS.abel_method]}{regularization} inverse Abel transform")
         tr = abel.Transform(
             vmi_2d,
-            method='hansenlaw',
-            direction='inverse',
-            verbose=False
+            method=CLI_ARGS.abel_method,
+            direction="inverse",
+            transform_options=transform_options(CLI_ARGS.abel_method,
+                                                daun_nonnegative=CLI_ARGS.daun_nonnegative),
+            verbose=False,
+            **CLI_ARGS.quadrant_options,
         )
         vmi_3d = tr.transform
-
-        print(f"[Abel] Method: Hansen–Law inverse Abel transform")
         print(f"[Abel] Reconstructed 3D distribution: {vmi_3d.shape}")
 
         # --- Energy spectrum: PyAbel pipeline ---
@@ -835,8 +858,6 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
         return im
 
     ax1 = plt.subplot(2, 2, 1)
-    # Use the same geometry as the Abel transform when displaying both images.
-    raw_disp = center_and_rotate(vmi_2d, verbose=False) if abel_available and n_events else vmi_2d
     save_plot_data(os.path.join(OUTPUT_DIR, SUMMARY_DATA), {
         "n_events": int(n_events), "n_frames": int(n_frames),
         "box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT,
@@ -844,10 +865,10 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
         "circular_mask": ENABLE_CIRCULAR_MASK, "alpha": ENERGY_CALIBRATION.alpha,
         "x_min": SPECTRUM_X_MIN, "x_max": SPECTRUM_X_MAX,
         "y_min": SPECTRUM_Y_MIN, "y_max": SPECTRUM_Y_MAX,
-    }, raw=raw_disp, abel=vmi_3d if vmi_3d is not None else np.empty((0, 0)),
+    }, raw=vmi_2d, abel=vmi_3d if vmi_3d is not None else np.empty((0, 0)),
         energy=energy if energy is not None else np.array([]),
         intensity=pes if pes is not None else np.array([]))
-    im1 = _mesh_axes(ax1, raw_disp, f"2D VMI Image (Raw, log)\n{n_events} events")
+    im1 = _mesh_axes(ax1, vmi_2d, f"2D VMI Image (Raw, log)\n{n_events} events")
     plt.colorbar(im1, ax=ax1, label='Counts')
 
     ax2 = plt.subplot(2, 2, 2)
@@ -1065,7 +1086,7 @@ def main():
     print("=" * 80)
 
     dark_frame = load_dark_frame() if ENABLE_DARK_SUBTRACTION else None
-    _, frame_info, img_shape, n_total_frames = load_frames_and_metadata()
+    h5_files, frame_info, img_shape, n_total_frames = load_frames_and_metadata()
     if dark_frame is not None and dark_frame.shape != img_shape:
         raise SystemExit(f"[Dark] Dark frame shape {dark_frame.shape} does not match camera frame shape {img_shape}.")
     create_output_dir()
@@ -1089,7 +1110,14 @@ def main():
     # ========================================================================
     # run_batch_processing_picasso streams per-file results directly to
     # CHECKPOINT_FILE (never accumulates a list of DataFrames in RAM).
-    checkpoint_path = os.path.join(OUTPUT_DIR, CHECKPOINT_FILE)
+    checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
+    if CLI_ARGS.checkpoint_cache is not None:
+        checkpoint_path = cached_checkpoint(
+            CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, background=background_mode,
+            dark_file=DARK_FILE if dark_frame is not None else None,
+            flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None,
+        )
+        print(f"[Checkpoint] {checkpoint_path}")
     total_frames = min(FRAME_LIMIT, n_total_frames) if FRAME_LIMIT else n_total_frames
     if not total_frames:
         raise SystemExit("[Error] No camera frames found.")
@@ -1117,10 +1145,15 @@ def main():
         print(f"\n[Resume] Found checkpoint: {checkpoint_path}")
     else:
         run_batch_processing_picasso(frame_info, total_frames, dark_frame,
-                                     flat_field_normalized)
+                                     flat_field_normalized, checkpoint_path)
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")
+    if CLI_ARGS.checkpoint_only:
+        with (Path(OUTPUT_DIR) / "checkpoint.json").open("x", encoding="utf-8") as stream:
+            json.dump(dict(path=str(checkpoint_path.resolve()), camera_shape=img_shape,
+                           acquisition_frames=n_total_frames), stream)
+        return
     # The checkpoint exists on disk — downstream steps read it in chunks.
 
     # ========================================================================
