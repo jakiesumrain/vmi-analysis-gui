@@ -988,6 +988,14 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
 .q-table th { color: var(--vmi-muted); font-weight: 600; font-size: 0.78rem; }
 .q-table td { color: var(--vmi-body); }
 .q-table tbody tr:hover { background: var(--vmi-canvas); }
+.vmi-shot-pairing-table .q-table thead th {
+  border-top: 1px solid var(--vmi-hairline);
+  border-bottom: 1px solid var(--vmi-hairline);
+}
+.vmi-shot-pairing-table .q-table .vmi-shot-pairing-first td {
+  border-top: 1px solid var(--vmi-hairline);
+  font-weight: 600;
+}
 .q-table .vmi-pbasex-fit-column {
   width: calc(4 * var(--vmi-space-8));
 }

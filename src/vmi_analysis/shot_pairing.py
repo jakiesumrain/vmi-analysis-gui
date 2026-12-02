@@ -1,0 +1,177 @@
+"""Triples of ion, camera, and GMD2 records from synchronized acquisitions."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+from .ion_acquisition import TDC_PERIOD_TICKS, acquisition_splits, read_frame_timing
+from .ion_luna import FRAME_SUFFIX, frame_order, input_files
+
+
+CAMERA_TICKS_PER_SECOND = 40_000_000
+ION_TICKS_PER_SECOND = 10**13
+MIN_PAIRS = 5
+MAX_CLOCK_RMS_US = 10.0
+MAX_WALL_OFFSET_NS = 500_000_000
+
+
+@dataclass(frozen=True)
+class CameraFrame:
+    file: Path
+    row: int
+    counter: int
+
+
+@dataclass(frozen=True)
+class SlotTimeline:
+    ion_indices: np.ndarray
+    camera_indices: np.ndarray
+    ion_slots: np.ndarray
+    camera_slots: np.ndarray
+    ion_gap_ms: np.ndarray
+    camera_gap_ms: np.ndarray
+    ion_residual_us: np.ndarray
+
+
+@dataclass(frozen=True)
+class ShotPairs:
+    ion_numbers: np.ndarray
+    ion_segment: np.ndarray
+    camera_frames: tuple[CameraFrame, ...]
+    ion_index: np.ndarray
+    camera_index: np.ndarray
+    gmd_index: np.ndarray
+    gmd2_na: np.ndarray
+    residual_us: np.ndarray
+    timing_count: int
+    timelines: tuple[SlotTimeline, ...] = ()
+
+
+def ion_frames(folder):
+    paths = frame_order(input_files(folder))
+    if paths is None:
+        raise ValueError("Ion files need acquisition frame numbers.")
+    numbers = np.array([int(FRAME_SUFFIX.search(path.stem)[1]) for path in paths], dtype=np.int64)
+    if np.any(np.diff(numbers) == 0):
+        raise ValueError(f"{folder.name} contains duplicate ion frame numbers.")
+    return paths, numbers
+
+
+def camera_timing(paths, meta_key, data_key):
+    blocks = []
+    for path in sorted({Path(path).resolve() for path in paths}):
+        with h5py.File(path) as file:
+            meta, images = file.get(meta_key), file.get(data_key)
+            if (not isinstance(meta, h5py.Dataset) or meta.ndim != 2 or meta.shape[1] < 5
+                    or meta.dtype.kind not in "iuf"
+                    or not isinstance(images, h5py.Dataset) or not images.ndim or len(meta) != len(images)):
+                raise ValueError(f"{path.name} needs one camera timestamp row per frame in {meta_key}.")
+            values = meta[:, [0, 1, 3, 4]]
+            if (not np.isfinite(values).all() or not np.equal(values, np.trunc(values)).all()
+                    or np.any(values < 0) or np.any(values[:, 3] >= 10**9)):
+                raise ValueError(f"Invalid camera counters or timestamps in {path.name}.")
+        if len(values):
+            blocks.append((path, values.astype(np.int64)))
+    if not blocks:
+        raise ValueError("No camera frames were found in the selected HDF5 files.")
+
+    blocks.sort(key=lambda block: (block[1][0, 2], block[1][0, 3]))
+    frames = tuple(CameraFrame(path, row, int(counter)) for path, values in blocks
+                   for row, counter in enumerate(values[:, 0]))
+    counter, ticks, sec, ns = np.concatenate([values for _, values in blocks]).T
+    wall = sec * 10**9 + ns
+    restart = np.flatnonzero((np.diff(counter) <= 0) | (np.diff(ticks) <= 0)) + 1
+    return frames, wall, ticks, np.split(np.arange(len(frames)), restart)
+
+
+def _match_clocks(ion_wall, ion_time, camera_wall, camera_time):
+    """Find the common shot slots, then distinguish offsets by clock residuals."""
+    if min(len(ion_time), len(camera_time)) < MIN_PAIRS:
+        return None
+    if max(ion_wall[0] - camera_wall[-1], camera_wall[0] - ion_wall[-1]) > MAX_WALL_OFFSET_NS:
+        return None
+    ion_steps = np.diff(ion_time)
+    camera_steps = np.diff(camera_time)
+    # Use the short steps to estimate the trigger period. Longer steps can span dropped frames.
+    period = min(np.percentile(ion_steps, 20), np.percentile(camera_steps, 20))
+    if period <= 0:
+        return None
+    ion_slots = np.r_[0, np.rint(ion_steps / period).astype(np.int64).cumsum()]
+    camera_slots = np.r_[0, np.rint(camera_steps / period).astype(np.int64).cumsum()]
+    if np.any(np.diff(ion_slots) <= 0) or np.any(np.diff(camera_slots) <= 0):
+        return None
+    origin = ion_wall[0]
+    wall_offset = (np.median((camera_wall - origin) * 1e-9 - camera_time)
+                   - np.median((ion_wall - origin) * 1e-9 - ion_time))
+    guess = round(wall_offset / period)
+    search = min(35, int(np.ceil(MAX_WALL_OFFSET_NS * 1e-9 / period)) + 1)
+    overlaps = []
+    for shift in range(guess - search, guess + search + 1):
+        _, i, c = np.intersect1d(ion_slots, camera_slots + shift, assume_unique=True, return_indices=True)
+        if len(i) >= MIN_PAIRS and abs(np.median(camera_wall[c] - ion_wall[i])) <= MAX_WALL_OFFSET_NS:
+            overlaps.append((shift, i, c))
+    if not overlaps:
+        return None
+
+    candidates = []
+    minimum_overlap = .9 * max(len(i) for _, i, _ in overlaps)
+    for shift, i, c in overlaps:
+        if len(i) < minimum_overlap:
+            continue
+        x, y = ion_time[i], camera_time[c]
+        slope, intercept = np.polyfit(x, y, 1)
+        if abs(slope - 1) > .001:
+            continue
+        residual = (y - (slope * x + intercept)) * 1e6
+        rms = np.sqrt(np.mean(residual**2))
+        candidates.append((rms, shift, i, c, residual))
+    candidates.sort(key=lambda result: result[0])
+    if not candidates or candidates[0][0] > MAX_CLOCK_RMS_US:
+        return None
+    rms, shift, i, c, residual = candidates[0]
+    if len(candidates) > 1 and candidates[1][0] <= max(.1, 4 * rms):
+        raise ValueError("Camera and ion timestamps allow multiple equally plausible shot alignments.")
+    return i, c, residual, ion_slots, camera_slots + shift
+
+
+def pair_shots(ion_folder, camera_paths, *, shift, meta_key="raw/meta", data_key="raw/data"):
+    """Align acquisition timelines and identify the complete ion, camera, and GMD2 triples."""
+    paths, numbers = ion_frames(ion_folder)
+    timing = [read_frame_timing(path) for path in paths]
+    wall = np.array([row[0] for row in timing], dtype=np.int64)
+    ticks = np.array([row[1] for row in timing])
+    raw_gmd = np.array([row[2] for row in timing])
+    ion_runs = np.split(np.arange(len(paths)), acquisition_splits(wall, ticks))
+    segments = np.repeat(np.arange(len(ion_runs)), [len(run) for run in ion_runs])
+    frames, camera_wall, camera_ticks, camera_runs = camera_timing(camera_paths, meta_key, data_key)
+
+    matches, timelines = [], []
+    for ion in ion_runs:
+        ion_time = np.r_[0., ((np.diff(ticks[ion]) % TDC_PERIOD_TICKS) / ION_TICKS_PER_SECOND).cumsum()]
+        for camera in camera_runs:
+            camera_time = (camera_ticks[camera] - camera_ticks[camera[0]]) / CAMERA_TICKS_PER_SECOND
+            if match := _match_clocks(wall[ion], ion_time, camera_wall[camera], camera_time):
+                i, c, residual, ion_slots, camera_slots = match
+                matches.append((ion[i], camera[c], residual))
+                ion_residual = np.full(len(ion), np.nan)
+                ion_residual[i] = residual
+                timelines.append(SlotTimeline(ion, camera, ion_slots, camera_slots,
+                                              np.r_[np.nan, np.diff(ion_time) * 1000],
+                                              np.r_[np.nan, np.diff(camera_time) * 1000], ion_residual))
+    if not matches:
+        raise ValueError("Could not establish a reliable ion–camera timestamp match in these folders.")
+    i, c, residual = (np.concatenate(parts) for parts in zip(*matches, strict=True))
+    if len(np.unique(i)) != len(i) or len(np.unique(c)) != len(c):
+        raise ValueError("Multiple acquisition segments match the same ion or camera frames.")
+    order = np.argsort(i)
+    i, c, residual = i[order], c[order], residual[order]
+
+    # The reading stored at frame j belongs to frame j + shift. Missing source
+    # frames and acquisition boundaries cannot supply a shifted reading.
+    wanted = numbers[i] - shift
+    gmd = np.minimum(np.searchsorted(numbers, wanted), len(numbers) - 1)
+    valid = (numbers[gmd] == wanted) & (segments[gmd] == segments[i]) & np.isfinite(raw_gmd[gmd])
+    return ShotPairs(numbers, segments, frames, i[valid], c[valid], gmd[valid], raw_gmd[gmd[valid]],
+                     residual[valid], len(i), tuple(timelines))

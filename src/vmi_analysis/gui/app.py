@@ -21,7 +21,8 @@ from .panel_operations import build_registry
 from .startup import startup_port
 from .panels import (accumulate, agent, binning, calibration, centroid, circularize,
                      dark, electron_delay_scan, gmd_map, ion_delay_scan, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
-                     ion_tof_fallback, ion_unpack, movie, pes, pes_julia, shot_covariance, tof_energy_covariance)
+                     ion_tof_fallback, ion_unpack, movie, pes, pes_julia, shot_covariance, shot_pairing,
+                     tof_energy_covariance)
 from .panels.common import file_url, init_zoom_overlay
 from .panels.picker import LocalFilePicker
 
@@ -125,6 +126,7 @@ TABS = [
     (ion_pipeline.JOB_NAME, ion_pipeline),
     (ion_delay_scan.JOB_NAME, ion_delay_scan),
     (electron_delay_scan.JOB_NAME, electron_delay_scan),
+    (shot_pairing.PANEL_NAME, shot_pairing),
     (shot_covariance.JOB_NAME, shot_covariance),
     (tof_energy_covariance.JOB_NAME, tof_energy_covariance),
     (ion_live.JOB_NAME, ion_live),
@@ -148,6 +150,7 @@ TAB_ICONS = {
     ion_pipeline.JOB_NAME: "schema",
     ion_delay_scan.JOB_NAME: "show_chart",
     electron_delay_scan.JOB_NAME: "multiline_chart",
+    shot_pairing.PANEL_NAME: "link",
     shot_covariance.JOB_NAME: "scatter_plot",
     tof_energy_covariance.JOB_NAME: "grid_on",
     ion_live.JOB_NAME: "sensors",
@@ -163,7 +166,7 @@ SIDEBAR_GROUPS = (
     )),
     ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
     ("Experimental", ((None, (ion_delay_scan.JOB_NAME, electron_delay_scan.JOB_NAME,
-                              shot_covariance.JOB_NAME, tof_energy_covariance.JOB_NAME)),)),
+                              shot_pairing.PANEL_NAME, shot_covariance.JOB_NAME, tof_energy_covariance.JOB_NAME)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 
