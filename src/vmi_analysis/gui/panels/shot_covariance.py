@@ -21,7 +21,7 @@ from vmi_analysis.tof_energy_covariance import TOF_FIELDS, map_grids
 from .. import shared, theme
 from ..agent_panels import number
 from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
-from ..jobs import Job, ResourceBusyError, Stage
+from ..jobs import TERMINAL, Job, ResourceBusyError, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
 from .centroid import centroid_job
@@ -33,6 +33,8 @@ from .ion_pipeline_options import integer, luna_settings, options_form
 
 JOB_NAME = "Electron–Ion Covariance"
 TOF_JOB_NAME = "TOF–Electron Covariance"
+COVARIANCE_CSV = "covariance.csv"
+RUN_PREFIX = "covariance-"
 TOF_RUN_PREFIX = "tof-energy-covariance-"
 MODULE = [sys.executable, "-m", "vmi_analysis.shot_covariance"]
 CONTROL_LABELS = ("GMD2 only", "GMD2 + 4d yield")
@@ -128,7 +130,7 @@ def scan_job(values, *, tof_map=False):
                ion_root=str(paths["ion"]), electron_root=str(paths["electron"]))
     pairs = pair_positions(paths["ion"], paths["electron"])[:cfg["limit"] or None]
     job = Job(TOF_JOB_NAME if tof_map else JOB_NAME, stages=[], cwd=str(shared.workspace_root()))
-    prefix = TOF_RUN_PREFIX if tof_map else "covariance-"
+    prefix = TOF_RUN_PREFIX if tof_map else RUN_PREFIX
     output = paths["output"] / f"{prefix}{paths['ion'].name}-{job.id}"
     cache = paths["output"] / "electron-delay-checkpoints" / paths["electron"].name
     job.reads = [str(paths[k]) for k in ("ion", "electron", "basis", "repo")]
@@ -538,12 +540,75 @@ def show_energy_results(path, cfg, slides):
 
 def show_results(job):
     output = Path(job.extra["output"])
-    path = output / "covariance.csv"
-    if not path.is_file():
+    path = output / COVARIANCE_CSV
+    if path.is_file():
+        render_results(output, read_covariance_rows(path), job.extra["settings"])
+
+
+def read_covariance_rows(path):
+    with path.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def read_saved_scan(output):
+    rows = read_covariance_rows(output / COVARIANCE_CSV)
+    if not rows:
+        raise ValueError("The saved covariance CSV has no delay rows.")
+    folders = {row["electron_folder"] for row in rows}
+    if any(not name or Path(name).name != name or name in (".", "..") for name in folders):
+        raise ValueError("The saved covariance CSV contains an invalid delay folder.")
+    for row in rows:
+        path = output / row["electron_folder"] / "settings.json"
+        if path.is_file():
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict) or not {"source", "zero_mm", "replicates"}.issubset(cfg):
+                raise ValueError("The saved covariance scan settings are incomplete.")
+            windows_for(cfg)
+            return output, rows, cfg
+    raise ValueError("The saved covariance scan is missing its delay settings.")
+
+
+def find_saved_scan(directory, sources):
+    if not directory.is_dir():
+        raise ValueError("Choose an existing output directory to view saved results.")
+    if (directory / COVARIANCE_CSV).is_file():
+        return read_saved_scan(directory)
+
+    tables = sorted(directory.glob(f"{RUN_PREFIX}*/{COVARIANCE_CSV}"),
+                    key=lambda table: (table.stat().st_mtime_ns, table.parent.name), reverse=True)
+    for table in tables:
+        try:
+            output, rows, cfg = read_saved_scan(table.parent)
+            if all(cfg.get(key) and shared.checked_path(cfg[key]) == expected for key, expected in sources.items()):
+                return output, rows, cfg
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+    raise ValueError("No saved electron–ion covariance scan matches the selected scan roots in this directory.")
+
+
+def show_saved(view, fields):
+    if view.job is not None and view.job.status not in TERMINAL:
+        ui.notify("Wait for the current scan to finish before loading saved results.", type="info")
         return
-    cfg = job.extra["settings"]
-    with path.open(encoding="utf-8") as stream:
-        rows = list(csv.DictReader(stream))
+    try:
+        directory = (fields["output"].value or "").strip()
+        if not directory:
+            raise ValueError("Choose an output directory to view saved results.")
+        sources = {key + "_root": shared.checked_path(value) for key in ("ion", "electron")
+                   if (value := (fields[key].value or "").strip())}
+        output, rows, cfg = find_saved_scan(shared.checked_path(directory), sources)
+        with view.jobs.preview_read_access([output]):
+            view.results.clear()
+            with view.results:
+                render_results(output, rows, cfg)
+            view.open_console()
+    except (OSError, ValueError, KeyError, TypeError, ResourceBusyError) as exc:
+        ui.notify(str(exc), type="warning")
+
+
+def render_results(output, rows, cfg):
+    path = output / COVARIANCE_CSV
+    ui.label(str(output)).classes("vmi-caption break-all")
     yield_slides, energy_slides = [], []
 
     def deck_slides():
@@ -608,7 +673,7 @@ def show_results(job):
                       on_click=lambda _, p=folder/"shots.csv": ui.download(file_url(p))).props("flat")
 
 
-def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=None):
+def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=show_saved):
     job_name = TOF_JOB_NAME if tof_map else JOB_NAME
     view = JobView(jobs, job_name=job_name, results_builder=results_builder)
     summary = ("Map shot-to-shot covariance between ion TOF and electron energy at each delay." if tof_map else
@@ -706,7 +771,6 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=No
         theme.form_section("Uncertainty")
         numbers("replicates", "block", "seed")
         with action_bar(view, "Run TOF covariance scan" if tof_map else "Run covariance scan", on_click=submit):
-            if saved_results is not None:
-                ui.button("View saved results", icon="insights", on_click=lambda: saved_results(view, fields)
-                          ).props("flat color=secondary")
+            ui.button("View saved results", icon="insights", on_click=lambda: saved_results(view, fields)
+                      ).props("flat color=secondary")
     view.place_console()

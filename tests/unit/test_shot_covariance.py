@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,12 +12,44 @@ import h5py
 from vmi_analysis import shot_covariance as scan
 from vmi_analysis.gui.panels.shot_covariance import (
     NUMBERS, control_histogram_figure, covariance_figure, energy_cut_figure, energy_map_figures,
-    pair_positions, yield_figure,
+    find_saved_scan, pair_positions, yield_figure,
 )
 from vmi_analysis.ion_pipeline import PositionData
 
 
 class ShotCovarianceTests(unittest.TestCase):
+    def test_saved_scan_uses_latest_matching_run_or_the_exact_directory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            sources = {"ion_root": root / "ion", "electron_root": root / "electron"}
+            settings = dict(source="clusters", zero_mm=0, replicates=100, subtract_background=False,
+                            low_min=1, low_max=15, band_min=22, band_max=28)
+            settings.update({key: str(path) for key, path in sources.items()})
+
+            def save_run(name, timestamp, cfg):
+                output = root / f"covariance-{name}"
+                delay = output / "185p9_ele"
+                delay.mkdir(parents=True)
+                if cfg is not None:
+                    (delay / "settings.json").write_text(json.dumps(cfg), encoding="utf-8")
+                table = output / "covariance.csv"
+                scan.write_rows(table, [dict(electron_folder=delay.name, delay_mm=185.9)])
+                os.utime(table, (timestamp, timestamp))
+                return output
+
+            older = save_run("first", 1_700_000_000, settings)
+            latest = save_run("latest", 1_700_000_001, dict(settings, low_min=2))
+            save_run("other-scan", 1_700_000_002, dict(settings, electron_root=str(root / "other")))
+            save_run("missing-settings", 1_700_000_003, None)
+
+            output, rows, cfg = find_saved_scan(root, sources)
+            self.assertEqual(output, latest)
+            self.assertEqual(rows[0]["electron_folder"], "185p9_ele")
+            self.assertEqual(cfg["low_min"], 2)
+            self.assertEqual(find_saved_scan(older, {"ion_root": root / "different"})[2], settings)
+            with self.assertRaisesRegex(ValueError, "No saved electron–ion covariance scan"):
+                find_saved_scan(root, {"ion_root": root / "different"})
+
     def test_yield_views_use_matched_shots_and_evaluate_both_controls_at_the_same_reference(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
