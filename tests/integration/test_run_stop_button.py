@@ -22,7 +22,7 @@ def wait_for(predicate, timeout=8):
 
 
 class ButtonFixture(unittest.TestCase):
-    def make_view(self, manager, on_run, job_name="Centroiding", label="Run"):
+    def make_view(self, manager, on_run, job_name="Centroiding", label="Run", results_builder=None):
         callbacks = []
         def button(text="Run", **kwargs):
             callbacks.append(kwargs["on_click"])
@@ -30,7 +30,7 @@ class ButtonFixture(unittest.TestCase):
         client = Client(ui.page("/_test_run_stop"))
         self.addCleanup(client.delete)
         with client, patch.object(theme, "run_button", button):
-            view = JobView(manager, job_name=job_name)
+            view = JobView(manager, job_name=job_name, results_builder=results_builder)
             view.run_button(label, on_click=on_run)
             view.place_console()
         return view, callbacks[0]
@@ -133,6 +133,26 @@ class RunStopButtonTests(ButtonFixture):
         other_view, _ = self.make_view(self.manager, Mock(), "Dark frame")
         self.assertIsNone(other_view.job)
         self.assertEqual(other_view.action_button.text, "Run")
+
+    def test_reload_restores_latest_finished_result_without_submitting(self):
+        previous = Job(name="Centroiding", status="done")
+        finished = Job(name="Centroiding", status="done")
+        self.manager.jobs.return_value = [previous, finished, Job(name="Other", status="done")]
+        finished.log.append("saved result")
+        build_results = Mock()
+        view, _ = self.make_view(self.manager, Mock(), results_builder=build_results)
+
+        self.assertIs(view.job, finished)
+        self.assertTrue(view.results.visible)
+        self.assertEqual(view.action_button.text, "Run")
+        self.assertEqual(view._log_cursor, 1)
+        view.refresh()
+        build_results.assert_called_once_with(finished)
+        self.manager.submit.assert_not_called()
+
+        view.attach(None)
+        view.refresh()
+        self.assertIsNone(view.job)
 
 
 class AttachHookTests(unittest.TestCase):

@@ -12,7 +12,7 @@ from time import monotonic, sleep
 import numpy as np
 from nicegui import app, ui
 
-from ..jobs import Job, JobManager, MANAGER, ResourceBusyError
+from ..jobs import TERMINAL, Job, JobManager, MANAGER, ResourceBusyError
 from .. import shared, theme
 from ..workflow import register_field
 
@@ -534,7 +534,7 @@ class JobView:
         self._reset_results()
         self._sync_console()
         shared.workspace_timer(self._interval, self.refresh)
-        self.refresh()
+        self.refresh(restore_finished=True)
 
     def toggle_console(self) -> None:
         self._console_open = not self._console_open
@@ -612,9 +612,9 @@ class JobView:
             self.jobs.cancel(self.job.id)
             self.refresh()
 
-    def refresh(self) -> None:
+    def refresh(self, *, restore_finished: bool = False) -> None:
         # Reconnect the new page's controls to a job still owned by the server.
-        if self.job_name and (self.job is None or self.job.status in ("done", "failed", "cancelled")):
+        if self.job_name and (self.job is None or self.job.status in TERMINAL):
             owned = [j for j in self.jobs.jobs() if j.name == self.job_name
                      and (self._job_filter is None or self._job_filter(j))]
             active = [j for j in owned if j.status in ("running", "queued")]
@@ -624,7 +624,8 @@ class JobView:
             if owned and owned[-1].extra.get("agent_panel") and self.job is not owned[-1]:
                 self.attach(owned[-1])
                 return
-            if shared.SERVER and self.job is None and owned:
+            if (self.job is None and owned and
+                    (shared.SERVER or (restore_finished and owned[-1].status in TERMINAL))):
                 self.attach(owned[-1])
                 return
         j = self.job

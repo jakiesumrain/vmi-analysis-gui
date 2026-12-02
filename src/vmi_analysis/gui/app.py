@@ -5,6 +5,7 @@ Launch from the repository root:  uv run vmi-analysis
 
 import asyncio
 from importlib.resources import files
+import json
 from math import isfinite
 import os
 
@@ -168,10 +169,12 @@ SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 
 
 @ui.page("/")
-def index() -> None:
+def index(panel: str | None = None, pes_tab: str | None = None) -> None:
     theme.apply_theme()
     account = shared.current_account()
     agent_enabled = shared.agent_enabled()
+    available_panels = {name for name, module in TABS if module is not agent or agent_enabled}
+    initial_panel = panel if panel in available_panels else ("Agent" if agent_enabled else TABS[0][0])
     analysis_history_enabled = analysis_runs.available()
     administrator = account is None or account.admin
     store = shared.settings_store()
@@ -338,19 +341,37 @@ def index() -> None:
     panel_disclosures = {}
     agent_entry = None
 
-    def reveal_active_group(event):
+    def reveal_active_group(name):
         if agent_entry is not None:
-            if event.value == "Agent":
+            if name == "Agent":
                 agent_entry.props('aria-current="page"')
             else:
                 agent_entry.props(remove="aria-current")
-        if disclosure := panel_disclosures.get(event.value):
+        if disclosure := panel_disclosures.get(name):
             ui.run_javascript(f"""
                 for (let group = getHtmlElement({disclosure.id}); group;
                      group = group.parentElement.closest('.vmi-sidebar-disclosure')) {{
                     group.open = true;
                 }}
             """)
+
+    def remember_panel():
+        name = panels.value
+        if name not in available_panels:
+            return
+        current_pes_tab = pes_workflows.value if name == pes.JOB_NAME else None
+        ui.run_javascript(f"""
+            const url = new URL(location.href);
+            url.searchParams.set('panel', {json.dumps(name)});
+            const pesTab = {json.dumps(current_pes_tab)};
+            if (pesTab) url.searchParams.set('pes_tab', pesTab);
+            else url.searchParams.delete('pes_tab');
+            history.replaceState(history.state, '', url);
+        """)
+
+    def change_panel(event):
+        reveal_active_group(event.value)
+        remember_panel()
 
     def sidebar_group(group, sections):
         with ui.element("details").classes("vmi-sidebar-disclosure").props(
@@ -375,7 +396,7 @@ def index() -> None:
             if agent_enabled:
                 with ui.column().classes("vmi-sidebar-agent w-full gap-0"):
                     with ui.row().classes("vmi-sidebar-agent-heading w-full no-wrap items-center gap-0"):
-                        with ui.element("button").props('type="button" aria-label="Agent" aria-current="page"').classes(
+                        with ui.element("button").props('type="button" aria-label="Agent"').classes(
                                 "vmi-sidebar-primary") as agent_entry:
                             ui.label("Agent").classes("vmi-sidebar-agent-label")
                             ui.icon("smart_toy").classes("vmi-sidebar-agent-icon").props('aria-hidden="true"')
@@ -417,7 +438,7 @@ def index() -> None:
                 'role="separator" aria-label="Resize sidebar" aria-orientation="vertical" tabindex="0"')
 
         with ui.column().classes("vmi-workspace"):
-            with ui.tab_panels(value="Agent" if agent_enabled else TABS[0][0], on_change=reveal_active_group).props(
+            with ui.tab_panels(value=initial_panel, on_change=change_panel).props(
                     "transition-prev=fade transition-next=fade").classes("vmi-tab-panels w-full bg-transparent") as panels:
                 pes_workflows = None
 
@@ -450,12 +471,13 @@ def index() -> None:
                                 with ui.tabs().props('align="left" aria-label="PES workflows"').classes("w-full") as tabs:
                                     ui.tab("pyabel", label="PyAbel")
                                     ui.tab("julia", label="PBASEX")
-                                with ui.tab_panels(tabs, value="pyabel", animated=False) \
+                                with ui.tab_panels(tabs, value="julia" if pes_tab == "julia" else "pyabel", animated=False) \
                                         .classes("w-full bg-transparent") as pes_workflows:
                                     with ui.tab_panel("pyabel").classes("q-pa-none"):
                                         module.build(MANAGER, ask_agent=handoff_to_agent, status_slot=pyabel_status)
                                     with ui.tab_panel("julia").classes("q-pa-none"):
                                         pes_julia.build(MANAGER, status_slot=julia_status, ask_agent=handoff_to_agent)
+                                pes_workflows.on_value_change(lambda: remember_panel() if panels.value == pes.JOB_NAME else None)
                                 pyabel_status.bind_visibility_from(pes_workflows, "value", lambda value: value == "pyabel")
                                 julia_status.bind_visibility_from(pes_workflows, "value", lambda value: value == "julia")
                             elif name == ion_pipeline.FALLBACK_JOB_NAME:
@@ -474,6 +496,8 @@ def index() -> None:
     for tabs in tab_groups:
         tabs.bind_value(panels)
     if agent_entry is not None:
+        if initial_panel == "Agent":
+            agent_entry.props('aria-current="page"')
         def open_agent(event):
             if not event.args:
                 set_agent_actions_visible(panels.value != "Agent" or not agent_actions.visible)
@@ -482,7 +506,12 @@ def index() -> None:
         agent_entry.on("click", open_agent, js_handler=(
             "event => emit(Boolean(event.currentTarget.closest('.vmi-sidebar--collapsed')))"
         ))
-    ui.context.client.on_connect(lambda: ui.run_javascript(SIDEBAR_JS.read_text(encoding="utf-8")))
+    def initialize_sidebar():
+        ui.run_javascript(SIDEBAR_JS.read_text(encoding="utf-8"))
+        if panel in available_panels:
+            reveal_active_group(panels.value)
+
+    ui.context.client.on_connect(initialize_sidebar)
 
     with ui.footer().classes(
             "vmi-footer vmi-status-footer px-6 py-2 items-center justify-between"):
