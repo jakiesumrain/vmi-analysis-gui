@@ -1,30 +1,46 @@
 """Run the standard Centroiding spectrum analysis at each electron delay."""
 
 import csv
+from math import isclose, isfinite
 from pathlib import Path
 import re
 
 from nicegui import ui
+import numpy as np
 import plotly.graph_objects as go
+from pybaselines import Baseline
 
 from vmi_analysis.centroiding.options import validate_abel_center
 from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
-from vmi_analysis.imaging.abel_methods import ABEL_METHODS
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, quadrant_transform_options
+from vmi_analysis.ion_pipeline import MM_PER_PS
+from vmi_analysis.pes import integrate_spectral_bins
 
 from .. import shared, theme
 from ..agent_panels import number
-from ..centroid_plots import (SPECTRUM_PLOT_HEIGHT, SPECTRUM_X_DOMAIN, SUMMARY_PLOT_MARGINS,
-                              _style, linear_axis_limits, plot_options)
+from ..centroid_plots import (SERIES_COLORS, SPECTRUM_PLOT_HEIGHT, SPECTRUM_X_DOMAIN, SUMMARY_PLOT_MARGINS,
+                              _style, linear_axis_limits, plot_options, style_delay_scan_fonts)
 from ..jobs import Job, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
+from .abel_quadrants import abel_quadrant_fields
 from .centroid import centroid_job
 from .common import JobView, action_bar, field_grid, file_url, num_input, path_input, persist
+from .ion_delay_scan import positive_gmd2
+from .ion_pipeline import bind_delay_controls, delay_axis_layout, delay_range_fields, resizable_delay_plot
 
 
 JOB_NAME = "Electron Delay Scan"
 DELAY_FOLDER = re.compile(r"^(?:Tr)?(\d+(?:[p.]\d+)?)(?:_\d+)?(?:_?(?:e|ele|electron))?$", re.IGNORECASE)
+GMD2_MATCH_TOLERANCE_MM = 0.0001
+ENERGY_EDGES = (0, 15, 22, 28)
+YIELD_SCENARIOS = {
+    "raw": "Raw spectrum",
+    "endpoint": "Endpoint baseline on 22–28 eV",
+    "asls_upper": "AsLS baseline on 22–28 eV",
+    "asls_both": "AsLS baseline on both windows",
+}
 
 
 def electron_positions(root):
@@ -35,8 +51,11 @@ def electron_positions(root):
 
 
 def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None,
-                      delay_limit=0, abel_method="hansenlaw", daun_nonnegative=False):
+                      delay_limit=0, abel_method="hansenlaw", daun_nonnegative=False,
+                      quadrants=QUADRANT_ORDER, symmetry_axis="none"):
     validate_abel_center(center)
+    quadrant_list = ",".join(quadrants)
+    quadrant_transform_options(quadrant_list, symmetry_axis)
     if abel_method not in ABEL_METHODS:
         raise ValueError("Choose a supported Abel method.")
     if daun_nonnegative and abel_method != "daun":
@@ -98,6 +117,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
             child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir), "--abel-method", abel_method])
+            child.cmd.extend(["--quadrants", quadrant_list, "--symmetry-axis", symmetry_axis])
             if daun_nonnegative:
                 child.cmd.append("--daun-nonnegative")
             if center is not None:
@@ -108,15 +128,20 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
     job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options,
                      center=center, rotation=vmi["histogram"]["abel_rotation_deg"], checkpoint_dir=str(cache),
-                     abel_method=abel_method, daun_nonnegative=daun_nonnegative)
+                     abel_method=abel_method, daun_nonnegative=daun_nonnegative,
+                     quadrants=list(quadrants), symmetry_axis=symmetry_axis)
     return job
 
 
-def spectrum_figure(path, calibrated, axis_options):
+def read_spectrum(path):
     with path.open(encoding="utf-8", newline="") as file:
         rows = list(csv.DictReader(file))
-    fig = go.Figure(go.Scatter(x=[float(row["energy"]) for row in rows],
-                               y=[float(row["intensity"]) for row in rows], mode="lines",
+    return [float(row["energy"]) for row in rows], [float(row["intensity"]) for row in rows]
+
+
+def spectrum_figure(samples, calibrated, axis_options, *, asls=None):
+    energy, intensity = samples
+    fig = go.Figure(go.Scatter(x=energy, y=intensity, mode="lines",
                                hovertemplate="%{x:.6g}<br>Intensity %{y:.6g}<extra></extra>"))
     _style(fig, "")
     margins = dict(SUMMARY_PLOT_MARGINS, t=20)
@@ -125,7 +150,19 @@ def spectrum_figure(path, calibrated, axis_options):
                      domain=SPECTRUM_X_DOMAIN,
                      **axis_options["x"])
     fig.update_yaxes(title_text="Intensity", **axis_options["y"])
-    return fig
+    if calibrated:
+        fig.update_layout(uirevision="electron-spectrum", legend=dict(x=1, xanchor="right", y=1, yanchor="top"))
+        if asls is not None:
+            fig.add_scatter(x=energy, y=asls.tolist(), name="AsLS baseline", visible=False,
+                            mode="lines", line=dict(color="#a21caf"))
+        if (endpoints := endpoint_baseline(energy, intensity)) is not None:
+            fig.add_scatter(x=ENERGY_EDGES[2:], y=endpoints, name="Endpoint baseline", visible=False,
+                            mode="lines", line=dict(color="#b45309", dash="dash"))
+        for (left, right), color in zip((ENERGY_EDGES[:2], ENERGY_EDGES[2:]), SERIES_COLORS):
+            fig.add_vrect(x0=left, x1=right, fillcolor=color, opacity=0.12, line_width=0,
+                          layer="below", visible=False)
+        fig.data[0].showlegend = False
+    return style_delay_scan_fonts(fig)
 
 
 def spectrum_axis_controls(axis_options, calibrated):
@@ -165,29 +202,42 @@ def spectrum_axis_controls(axis_options, calibrated):
     return controls, fields
 
 
-def relayout_axis(chart, axis, low, high):
+def relayout_axis(chart, axis_key, low, high):
     limits = linear_axis_limits(low, high)
+    chart.figure["layout"].setdefault(axis_key, {}).update(limits)
     chart.run_plot_method("relayout", {
-        f"{axis}axis.range": limits["range"],
-        f"{axis}axis.autorange": limits["autorange"],
-        f"{axis}axis.autorangeoptions.minallowed": limits["autorangeoptions"].get("minallowed"),
-        f"{axis}axis.autorangeoptions.maxallowed": limits["autorangeoptions"].get("maxallowed"),
+        f"{axis_key}.range": limits["range"],
+        f"{axis_key}.autorange": limits["autorange"],
+        f"{axis_key}.autorangeoptions.minallowed": limits["autorangeoptions"].get("minallowed"),
+        f"{axis_key}.autorangeoptions.maxallowed": limits["autorangeoptions"].get("maxallowed"),
     })
 
 
-def spectrum_plot(path, calibrated, axis_options, shared_fields):
+def spectrum_plot(samples, calibrated, axis_options, shared_fields, *, asls=None, overlays=None):
     with field_grid():
         y_fields = [num_input(f"Y {bound}", None, step="any").props('placeholder="Shared limit"')
                     for bound in ("min", "max")]
     warning = ui.label("This spectrum’s Y min must be below its Y max."
                        ).classes("vmi-caption text-negative").props("role=status")
     warning.set_visibility(False)
-    figure = spectrum_figure(path, calibrated, axis_options)
+    figure = spectrum_figure(samples, calibrated, axis_options, asls=asls)
     chart = ui.plotly(plot_options(figure)).classes("w-full")
+    if overlays is not None:
+        def toggle_overlays(event):
+            visible = event.value
+            for trace in chart.figure["data"][1:]:
+                trace["visible"] = visible
+            layout = chart.figure["layout"]
+            for shape in layout["shapes"]:
+                shape["visible"] = visible
+            layout["showlegend"] = visible
+            chart.update()
+
+        overlays.on_value_change(toggle_overlays)
 
     def update_x():
         try:
-            relayout_axis(chart, "x", *(field.value for field in shared_fields["x"]))
+            relayout_axis(chart, "xaxis", *(field.value for field in shared_fields["x"]))
         except ValueError:
             # The shared controls display the validation message.
             return
@@ -196,7 +246,7 @@ def spectrum_plot(path, calibrated, axis_options, shared_fields):
         low, high = (individual.value if individual.value is not None else shared_field.value
                      for individual, shared_field in zip(y_fields, shared_fields["y"], strict=True))
         try:
-            relayout_axis(chart, "y", low, high)
+            relayout_axis(chart, "yaxis", low, high)
         except ValueError:
             warning.set_visibility(True)
         else:
@@ -207,6 +257,190 @@ def spectrum_plot(path, calibrated, axis_options, shared_fields):
     for field in (*shared_fields["y"], *y_fields):
         field.on_value_change(update_y)
     return chart
+
+
+def fit_asls_baseline(intensity):
+    intensity = np.asarray(intensity, dtype=float)
+    if intensity.size < 3 or not np.isfinite(intensity).all() or (peak := intensity.max()) <= 0:
+        return None
+    baseline, _ = Baseline().asls(intensity / peak, lam=100, p=0.001, max_iter=50, tol=0.001, diff_order=2)
+    return baseline * peak
+
+
+def endpoint_baseline(energy, intensity):
+    left, right = ENERGY_EDGES[2:]
+    if len(energy) < 2 or energy[0] > left or energy[-1] < right:
+        return None
+    endpoints = np.interp((left, right), energy, intensity)
+    return endpoints.tolist() if np.isfinite(endpoints).all() else None
+
+
+def window_areas(energy, intensity):
+    try:
+        low_area, _, high_area = integrate_spectral_bins(energy, intensity, ENERGY_EDGES)
+    except ValueError:
+        return None, None
+    low = float(low_area) if isfinite(low_area) and energy[-1] >= ENERGY_EDGES[1] else None
+    high = (float(high_area) if isfinite(high_area)
+            and energy[0] <= ENERGY_EDGES[2] and energy[-1] >= ENERGY_EDGES[3] else None)
+    return low, high
+
+
+def yield_pair(low, high):
+    ratio = high / low if high is not None and low is not None and low > 0 else None
+    if ratio is not None and not isfinite(ratio):
+        ratio = None
+    return low, high, ratio
+
+
+def electron_window_yields(energy, intensity, *, asls=None):
+    low, high = window_areas(energy, intensity)
+    endpoint_high = None
+    if high is not None and (endpoints := endpoint_baseline(energy, intensity)) is not None:
+        endpoint_high = high - (ENERGY_EDGES[3] - ENERGY_EDGES[2]) * sum(endpoints) / 2
+    asls_low, asls_high = (None, None) if asls is None else window_areas(
+        energy, np.maximum(np.asarray(intensity) - asls, 0))
+    return {
+        "raw": yield_pair(low, high),
+        "endpoint": yield_pair(low, endpoint_high),
+        "asls_upper": yield_pair(low, asls_high),
+        "asls_both": yield_pair(asls_low, asls_high),
+    }
+
+
+def match_ion_gmd2(path, delays):
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        if not {"delay_mm", "mean_gmd2_na"}.issubset(reader.fieldnames or ()):
+            raise ValueError("Select an ion-delay-energy.csv file with delay_mm and mean_gmd2_na columns.")
+        ion_points = []
+        for row in reader:
+            try:
+                position = float(row["delay_mm"])
+            except (TypeError, ValueError):
+                continue
+            if isfinite(position):
+                ion_points.append((position, positive_gmd2(row["mean_gmd2_na"])))
+
+    matches = {}
+    for delay in delays:
+        nearby = [mean for position, mean in ion_points
+                  if isclose(delay, position, rel_tol=0, abs_tol=GMD2_MATCH_TOLERANCE_MM)]
+        if len(nearby) == 1 and nearby[0] is not None:
+            matches[delay] = nearby[0]
+    return matches
+
+
+def electron_yield_figure(points, *, ratio=False, gmd2_by_delay=None, scenario="endpoint"):
+    delays, folders, low, high, ratios = zip(*sorted(points, key=lambda point: point[:2]))
+    fig = go.Figure()
+    low_label = "0–15 eV above baseline" if scenario == "asls_both" else "0–15 eV"
+    high_label = "22–28 eV" if scenario == "raw" else "22–28 eV above baseline"
+    series = (("22–28 eV / 0–15 eV", ratios),) if ratio else ((low_label, low), (high_label, high))
+    units = "" if ratio else " (arb. units)"
+    customdata = [[name, delay / MM_PER_PS] for name, delay in zip(folders, delays, strict=True)]
+    hover = "%{customdata[0]}<br>%{x:.6g} mm · %{customdata[1]:.6g} ps<br>%{y:.6g}"
+    means = None
+    if not ratio and gmd2_by_delay is not None:
+        units = " (arb. units/nA)"
+        means = [gmd2_by_delay.get(delay) for delay in delays]
+        for data, mean in zip(customdata, means, strict=True):
+            data.append(mean)
+        hover += " per nA<br>Ion mean GMD2 %{customdata[2]:.6g} nA"
+    for index, (label, values) in enumerate(series):
+        color = SERIES_COLORS[index]
+        yaxis = "y" if index == 0 else "y2"
+        if means is not None:
+            values = [value / mean if value is not None and mean is not None else None
+                      for value, mean in zip(values, means, strict=True)]
+        fig.add_scatter(
+            x=delays, y=values, yaxis=yaxis, mode="lines+markers", connectgaps=False, name=label,
+            line=dict(color=color, dash="solid" if index == 0 else "dash"),
+            customdata=customdata, hovertemplate=hover + "<extra>%{fullData.name}</extra>",
+        )
+        axis = dict(title=dict(text=label + units, font=dict(color=color)),
+                    tickfont=dict(color=color), automargin=True)
+        if index == 0:
+            fig.update_layout(yaxis=axis)
+        else:
+            fig.update_layout(yaxis2=dict(**axis, overlaying="y", side="right", anchor="x", showgrid=False))
+    fig.add_scatter(x=[None], y=[None], xaxis="x2", showlegend=False, hoverinfo="skip")
+    _style(fig, "")
+    fig.update_layout(margin=dict(l=96, r=96, t=75, b=66), **delay_axis_layout(delays))
+    return style_delay_scan_fonts(fig)
+
+
+def show_electron_yields(scenarios, calibrated):
+    theme.form_section("Integrated electron yields")
+    if not calibrated:
+        ui.label("Supply α to calculate yields in the 0–15 eV and 22–28 eV windows.").classes("vmi-caption")
+        return []
+    if not any(low is not None or high is not None for _, _, low, high, _ in scenarios["raw"]):
+        ui.label("No spectra cover the energy windows.").classes("vmi-caption")
+        return []
+    ui.label("Endpoint subtraction uses the line between 22 and 28 eV. AsLS uses λ = 100 and p = 0.001. "
+             "Negative AsLS residuals are clipped to zero. Delay time is referenced to 0 mm.").classes("vmi-caption")
+
+    gmd2 = {}
+    delays = {delay for delay, _, low, high, _ in scenarios["raw"] if low is not None or high is not None}
+    yield_charts = {}
+
+    def update_yields():
+        means = gmd2 if normalize.value else None
+        for scenario, chart in yield_charts.items():
+            figure = electron_yield_figure(scenarios[scenario], gmd2_by_delay=means, scenario=scenario)
+            layout = chart.figure["layout"]
+            figure.update_layout(xaxis=layout["xaxis"], xaxis2=layout["xaxis2"], height=None, autosize=True)
+            chart.update_figure(plot_options(figure))
+
+    def load_gmd2():
+        nonlocal gmd2
+        gmd2 = {}
+        message = source_hint
+        if filename := ion_csv.value.strip():
+            try:
+                gmd2 = match_ion_gmd2(shared.checked_path(filename), delays)
+                message = f"Matched positive ion GMD2 at {len(gmd2)} of {len(delays)} electron yield positions."
+            except (OSError, ValueError) as exc:
+                message = str(exc)
+        status.set_text(message)
+        normalize.set_enabled(bool(gmd2))
+        if normalize.value:
+            if gmd2:
+                update_yields()
+            else:
+                normalize.value = False
+
+    ion_csv = path_input("Ion Delay Scan GMD2 CSV", browse="file", filters=[".csv"]).props("debounce=350")
+    normalize = ui.checkbox("Normalize by mean GMD2", on_change=update_yields)
+    normalize.disable()
+    source_hint = "Choose the ion-delay-energy.csv from the corresponding ion scan."
+    status = ui.label(source_hint).classes("vmi-caption").props("role=status")
+    ui.label("Uses the ion scan’s mean GMD2 at matching positions. Unmatched positions appear as gaps. "
+             "The common divisor cancels in the yield ratio.").classes("vmi-caption") \
+        .bind_visibility_from(normalize, "value")
+    ion_csv.on_value_change(load_gmd2)
+
+    def delay_chart(figure):
+        fields = delay_range_fields()
+        chart = resizable_delay_plot(figure)
+        bind_delay_controls(chart, 0, fields)
+        return chart
+
+    slides = []
+    for scenario, label in YIELD_SCENARIOS.items():
+        points = scenarios[scenario]
+        with theme.panel_card():
+            theme.form_section(label)
+            yield_charts[scenario] = delay_chart(electron_yield_figure(points, scenario=scenario))
+            slides.append((f"{label} · Electron yields", "", yield_charts[scenario]))
+            theme.form_section("Yield ratio")
+            if any(ratio is not None for _, _, _, _, ratio in points):
+                ratio_chart = delay_chart(electron_yield_figure(points, ratio=True, scenario=scenario))
+                slides.append((f"{label} · Yield ratio", "22–28 eV divided by 0–15 eV", ratio_chart))
+            else:
+                ui.label("The ratio needs both yields and a positive 0–15 eV yield.").classes("vmi-caption")
+    return slides
 
 
 def show_results(job):
@@ -220,6 +454,11 @@ def show_results(job):
         if job.extra["daun_nonnegative"]:
             method += " (nonnegative)"
         ui.label(f"Abel method · {method}").classes("vmi-caption")
+    if "quadrants" in job.extra:
+        selected = ", ".join(f"Q{index}" for index, name in enumerate(QUADRANT_ORDER)
+                             if name in job.extra["quadrants"])
+        ui.label(f"Abel quadrants · {selected} · Symmetry · {job.extra['symmetry_axis']}"
+                 ).classes("vmi-caption")
     if "checkpoint_dir" in job.extra:
         ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
     calibrated = job.extra["alpha"] is not None
@@ -228,8 +467,13 @@ def show_results(job):
     dataset_name = Path(job.extra["source"]).name
     with ui.row().classes("w-full items-center gap-2") as export_actions:
         powerpoint_button("electron-delay-scan", slides, dataset_name=dataset_name)
+    summary = ui.column().classes("w-full gap-3")
     controls, shared_fields = spectrum_axis_controls(axis_options, calibrated)
+    overlays = ui.checkbox("Show baselines and energy windows") if calibrated else None
+    scenarios = {key: [] for key in YIELD_SCENARIOS}
+    has_spectra = False
     for delay, name, filename, has_input in job.extra["results"]:
+        windows = {}
         title = f"{delay:.12g} mm · {name}"
         with ui.column().classes("w-full gap-3"):
             theme.form_section(title)
@@ -238,15 +482,27 @@ def show_results(job):
                 url = file_url(path)
                 ui.button("Spectrum CSV", icon="download",
                           on_click=lambda url=url: ui.download.from_url(url, filename=SPECTRUM_CSV)).props("flat")
-                chart = spectrum_plot(path, calibrated, axis_options, shared_fields)
+                samples = read_spectrum(path)
+                has_spectra = True
+                baseline = fit_asls_baseline(samples[1]) if calibrated else None
+                chart = spectrum_plot(samples, calibrated, axis_options, shared_fields, asls=baseline, overlays=overlays)
+                if calibrated:
+                    windows = electron_window_yields(*samples, asls=baseline)
                 slides.append((title, f"{dataset_name} · Photoelectron spectrum", chart))
             elif not has_input:
                 ui.label("No matching electron HDF5 files at this delay.").classes("vmi-caption")
             else:
                 ui.label("No spectrum was produced at this delay. See the console for the stage output."
                          ).classes("vmi-caption")
+        for key, points in scenarios.items():
+            points.append((delay, name, *windows.get(key, (None, None, None))))
     controls.set_visibility(bool(slides))
     export_actions.set_visibility(bool(slides))
+    if overlays is not None:
+        overlays.set_visibility(has_spectra)
+    if slides:
+        with summary:
+            slides[:0] = show_electron_yields(scenarios, calibrated)
 
 
 def build(jobs):
@@ -265,7 +521,9 @@ def build(jobs):
                                     alpha.value, center=None if center == (None, None) else center,
                                     rotation=rotation.value, delay_limit=delay_limit.value,
                                     abel_method=method.value,
-                                    daun_nonnegative=method.value == "daun" and nonnegative.value)
+                                    daun_nonnegative=method.value == "daun" and nonnegative.value,
+                                    quadrants=[name for name, field in quadrant_fields.items() if field.value],
+                                    symmetry_axis=symmetry_axis.value)
             view.attach(jobs.submit(job))
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
@@ -294,6 +552,7 @@ def build(jobs):
                  "X is the zero-based column and Y is the zero-based row. "
                  "Leave rotation blank to use the Centroiding angle."
                  ).classes("vmi-caption")
+        quadrant_fields, symmetry_axis = abel_quadrant_fields(save)
         with action_bar(view, "Run electron delay scan", on_click=submit):
             pass
         ui.label("Use the same output directory to reuse matching centroid checkpoints."

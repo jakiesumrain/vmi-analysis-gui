@@ -18,7 +18,7 @@ from vmi_analysis.ion_pipeline_backend import DEFAULT_SHIFT, NAME, SHIFT_HELP, y
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, boolean, number, resolve_path
-from ..centroid_plots import SERIES_COLORS, _style, plot_options
+from ..centroid_plots import SERIES_COLORS, _style, plot_options, style_delay_scan_fonts
 from ..jobs import Job
 from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, adopt_agent_form, field_grid, file_url, num_input,
@@ -207,9 +207,11 @@ def delay_axis_layout(positions_mm, *, zero_mm=0):
     bounds = (low - padding, high + padding)
     ticks, labels = delay_ticks(*bounds, zero_mm=zero_mm)
     return dict(
-        xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, nticks=16, automargin=True),
+        xaxis=dict(side="top", title_text="Delay position (mm)", range=bounds, nticks=16,
+                   showgrid=False, zeroline=False, automargin=True),
         xaxis2=dict(side="bottom", title_text="Delay time (ps)", overlaying="x", matches="x",
-                    anchor="y", showgrid=False, tickmode="array", tickvals=ticks, ticktext=labels, automargin=True),
+                    anchor="y", showgrid=True, gridcolor="#e2e8f0", zeroline=False,
+                    tickmode="array", tickvals=ticks, ticktext=labels, automargin=True),
     )
 
 
@@ -221,6 +223,25 @@ def delay_range_fields():
                        ).classes("vmi-caption text-negative").props("role=status")
     warning.set_visibility(False)
     return minimum, maximum, warning
+
+
+def resizable_delay_plot(figure, *, min_height=260, default_height=460):
+    figure.update_layout(height=None, autosize=True)
+    with field_grid():
+        width = num_input("Plot width (%)", 100, min=30, max=100, step=5).props('placeholder="100"')
+        height = num_input("Plot height (px)", default_height, min=min_height, max=1400, step=20).props(
+            f'placeholder="{default_height}"')
+    chart = ui.plotly(plot_options(figure)).style("min-width: min(360px, 100%)")
+
+    def resize_plot():
+        width_percent = width.value if width.value is not None else 100
+        height_px = height.value if height.value is not None else default_height
+        chart.style(f"width: {width_percent}%; height: {height_px}px")
+
+    resize_plot()
+    width.on_value_change(resize_plot)
+    height.on_value_change(resize_plot)
+    return chart
 
 
 def bind_delay_controls(chart, zero_mm, fields):
@@ -247,7 +268,11 @@ def bind_delay_controls(chart, zero_mm, fields):
     maximum.on_value_change(update_range)
 
     def update_ticks(event):
-        ticks, labels = delay_ticks(*event.args, zero_mm=zero_mm)
+        bounds = event.args
+        ticks, labels = delay_ticks(*bounds, zero_mm=zero_mm)
+        layout = chart.figure["layout"]
+        layout["xaxis"]["range"] = bounds
+        layout["xaxis2"].update(tickvals=ticks, ticktext=labels)
         chart.run_plot_method("relayout", {"xaxis2.tickvals": ticks, "xaxis2.ticktext": labels})
 
     chart.on("plotly_relayout", update_ticks, js_handler=fr"""event => {{
@@ -257,43 +282,57 @@ def bind_delay_controls(chart, zero_mm, fields):
     }}""")
 
 
-def yield_figure(rows, options, names, scales=("linear", "linear"), *, zero_mm=0):
+def yield_figure(rows, options, names, scales=("linear", "linear"), *, zero_mm=0, gmd2_by_folder=None,
+                 delay_scan=False):
     fig = go.Figure()
     count_label = "weighted counts" if options.get("weight_by_gmd2") else "counts"
+    normalized = gmd2_by_folder is not None
+    unit = "per frame per nA" if normalized else "per frame"
+    axis_label = y_label(options) + (" per nA" if normalized else "")
     for index, (name, scale) in enumerate(zip(names, scales)):
         points = sorted((row for row in rows if row["peak"] == name),
                         key=lambda row: float(row["delay_mm"]))
         values = [float(row["hits_per_frame"]) if row["status"] == "OK" and row["hits_per_frame"]
                   else None for row in points]
+        errors = [float(row["poisson_error"]) if row["poisson_error"] else None for row in points]
+        customdata = [[row["folder"], row["counts"], row["selected_frames"]] for row in points]
+        hover = "%{customdata[0]}<br>%{x:.6g} mm · %{y:.5g} " + unit
+        if normalized:
+            means = [gmd2_by_folder.get(row["folder"]) for row in points]
+            values = [value / mean if value is not None and mean else None
+                      for value, mean in zip(values, means, strict=True)]
+            errors = [error / mean if value is not None and error is not None else None
+                      for value, error, mean in zip(values, errors, means, strict=True)]
+            for data, mean in zip(customdata, means, strict=True):
+                data.append(mean)
+            hover += "<br>Mean GMD2: %{customdata[3]:.5g} nA"
         if scale == "log":
             values = [value if value is not None and value > 0 else None for value in values]
         fig.add_scatter(x=[float(row["delay_mm"]) for row in points],
                         y=values, yaxis="y" if index == 0 else "y2",
                         name=name, mode="lines+markers", connectgaps=False,
                         line=dict(color=SERIES_COLORS[index], dash="solid" if index == 0 else "dash"),
-                        customdata=[[row["folder"], row["counts"], row["selected_frames"]] for row in points],
-                        error_y=dict(array=[float(row["poisson_error"]) if row["poisson_error"] else None
-                                            for row in points]),
-                        hovertemplate="%{customdata[0]}<br>%{x:.6g} mm · %{y:.5g} per frame"
-                                      f"<br>%{{customdata[1]}} {count_label} / %{{customdata[2]}} frames"
+                        customdata=customdata, error_y=dict(array=errors),
+                        hovertemplate=hover + f"<br>%{{customdata[1]}} {count_label} / %{{customdata[2]}} frames"
                                       "<extra>%{fullData.name}</extra>")
     # An empty trace makes the matched, labelled bottom axis available to Plotly.
     fig.add_scatter(x=[None], y=[None], xaxis="x2", showlegend=False, hoverinfo="skip")
     decoder = "Standalone decoder" if options.get("backend") == "fallback" else NAME
-    _style(fig, f"Ion yields · {decoder}")
+    title = "GMD2-normalized ion yields" if normalized else "Ion yields"
+    _style(fig, f"{title} · {decoder}")
     positions_mm = [float(row["delay_mm"]) for row in rows]
     fig.update_layout(height=500, margin=dict(l=96, r=96, t=110, b=66),
                       **delay_axis_layout(positions_mm, zero_mm=zero_mm))
     for index, (name, scale) in enumerate(zip(names, scales)):
         color = SERIES_COLORS[index]
-        axis = dict(title=dict(text=f"{name} · {y_label(options)}", font=dict(color=color)),
+        axis = dict(title=dict(text=f"{name} · {axis_label}", font=dict(color=color)),
                     tickfont=dict(color=color), automargin=True, type=scale,
                     rangemode="tozero" if scale == "linear" else "normal")
         if index == 0:
             fig.update_layout(yaxis=axis)
         else:
             fig.update_layout(yaxis2=dict(**axis, overlaying="y", side="right", anchor="x", showgrid=False))
-    return fig
+    return style_delay_scan_fonts(fig) if delay_scan else fig
 
 
 def ratio_figure(rows, numerator, denominator):
@@ -333,13 +372,17 @@ def scaled_plot(figure):
     return replace, chart
 
 
-def peak_yield_plot(rows, options, names, *, zero_mm=0):
+def peak_yield_plot(rows, options, names, *, zero_mm=0, delay_scan=False, gmd2_by_folder=None):
     def update():
         peaks = [left.value, right.value] if right is not None else [left.value]
         scales = [left_scale.value, right_scale.value] if right_scale is not None else [left_scale.value]
-        figure = yield_figure(rows, options, peaks, scales, zero_mm=zero_mm)
+        means = gmd2_by_folder if normalize is not None and normalize.value else None
+        figure = yield_figure(rows, options, peaks, scales, zero_mm=zero_mm, gmd2_by_folder=means,
+                             delay_scan=delay_scan)
         layout = chart.figure["layout"]
         figure.update_layout(xaxis=layout["xaxis"], xaxis2=layout["xaxis2"])
+        if delay_scan:
+            figure.update_layout(height=None, autosize=True)
         chart.update_figure(plot_options(figure))
 
     with field_grid():
@@ -350,8 +393,17 @@ def peak_yield_plot(rows, options, names, *, zero_mm=0):
         right_scale = (ui.select(Y_SCALES, value="linear", label="Right Y-axis scale", on_change=update)
                        .props("outlined dense") if right is not None else None)
     ui.label("0.15 mm = 1 ps. Zero yields are omitted on logarithmic axes.").classes("vmi-caption")
+    normalize = None
+    if gmd2_by_folder is not None:
+        normalize = ui.checkbox("Normalize by mean GMD2", on_change=update)
+        normalize.set_enabled(bool(gmd2_by_folder))
+        if gmd2_by_folder:
+            ui.label("Divides both yields and their counting error bars by the mean GMD2 at each delay. "
+                     "Delays without a positive mean are omitted.").classes("vmi-caption") \
+                .bind_visibility_from(normalize, "value")
     fields = delay_range_fields()
-    chart = ui.plotly(plot_options(yield_figure(rows, options, names[:2], zero_mm=zero_mm))).classes("w-full")
+    figure = yield_figure(rows, options, names[:2], zero_mm=zero_mm, delay_scan=delay_scan)
+    chart = resizable_delay_plot(figure) if delay_scan else ui.plotly(plot_options(figure)).classes("w-full")
     bind_delay_controls(chart, zero_mm, fields)
     return chart
 

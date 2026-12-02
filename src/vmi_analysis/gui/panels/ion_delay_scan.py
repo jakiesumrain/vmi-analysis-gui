@@ -12,7 +12,8 @@ from plotly.subplots import make_subplots
 from nicegui import ui
 
 from vmi_analysis.ion_delay_scan import (
-    COLUMNS, CSV_NAME, DEFAULT_MOMENTUM_SLOPE, ENERGY_LABEL, energy_ev_from_proxy, validate,
+    COLUMNS, CSV_NAME, DEFAULT_MOMENTUM_SLOPE, ENERGY_LABEL, GMD2_LABEL, REUSED_OUTPUT_PREFIX, RUN_NAME,
+    SELECTED_GMD2_COLUMN, energy_ev_from_proxy, source_results_dir, validate,
 )
 from vmi_analysis.ion_momenta import DEFAULT_MM_PER_PIXEL
 from vmi_analysis.ion_pipeline import CSV_NAME as YIELD_CSV
@@ -20,13 +21,14 @@ from vmi_analysis.ion_pipeline import MM_PER_PS, positions
 
 from .. import shared, theme
 from ..agent_panels import boolean, number
-from ..centroid_plots import COLORMAPS, _compact_values, _style, plot_options
+from ..centroid_plots import (COLORMAPS, DELAY_SCAN_TICK_SIZE, DELAY_SCAN_TITLE_SIZE,
+                              _compact_values, _style, plot_options, style_delay_scan_fonts)
 from ..jobs import TERMINAL, Job
 from ..plot_deck import powerpoint_button
 from .common import (JobView, action_bar, field_grid, file_url, num_input,
                      open_folder_button, path_input, persist, zoomable_image)
 from .ion_pipeline import (FIT_SOURCES, _capture_progress, _pipeline_settings, bind_delay_controls,
-                           delay_axis_layout, delay_range_fields, peak_yield_plot)
+                           delay_axis_layout, delay_range_fields, peak_yield_plot, resizable_delay_plot)
 from .ion_pipeline_options import integer, luna_settings, options_form
 
 
@@ -47,6 +49,16 @@ FIELDS = (
     ("momentum_slope", "Momentum slope (a.u./mm)", DEFAULT_MOMENTUM_SLOPE),
     ("zero_mm", "Position at zero delay (mm)", 0),
 )
+
+
+def capture_scan_output(job, line):
+    if line.startswith(REUSED_OUTPUT_PREFIX):
+        run_name = line.removeprefix(REUSED_OUTPUT_PREFIX)
+        if RUN_NAME.fullmatch(run_name):
+            job.extra["output"] = str(Path(job.extra["output"]).with_name(run_name))
+            job.extra["reused"] = True
+            job.progress = 1.0
+    return _capture_progress(job, line)
 
 
 def scan_job(source, parent, values):
@@ -71,44 +83,89 @@ def scan_job(source, parent, values):
         ]
         options["peak_yields"] = _pipeline_settings(options | peak_options, fallback=False)
     job = Job(JOB_NAME, cwd=str(shared.workspace_root()))
-    output = shared.checked_path(parent / f"ion-delay-scan-{job.id}", write=True)
+    group = source_results_dir(parent, source)
+    output = shared.checked_path(group / f"run-{job.id}", write=True)
+    if output.parent != group:
+        raise ValueError("The source results folder must be inside the chosen output directory.")
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_delay_scan", "--input", str(source),
-               "--output-dir", str(output), "--settings", json.dumps(options, allow_nan=False)]
+               "--output-dir", str(output), "--settings", json.dumps(options, allow_nan=False), "--reuse-saved"]
     job.reads = [str(path) for path in inputs]
     job.extra.update(output=str(output),
                      panel_form=dict(options, input=str(source), output=str(parent), dataset_name=source.name))
-    job.consume_output = _capture_progress
+    job.consume_output = capture_scan_output
     return job
 
 
-def scan_figure(rows, zero_mm):
+def positive_gmd2(value):
+    try:
+        mean = float(value)
+    except (TypeError, ValueError):
+        return None
+    return mean if isfinite(mean) and mean > 0 else None
+
+
+def scan_figure(rows, zero_mm, *, gmd2=False, normalize_by_gmd2=False):
     positions_mm = [float(row["delay_mm"]) for row in rows]
-    energies = [float(row["mean_energy_ev"]) if row["mean_energy_ev"] not in ("", None) else None
-                for row in rows]
+    column, label = ("mean_gmd2_na", GMD2_LABEL) if gmd2 else ("mean_energy_ev", ENERGY_LABEL)
+    values = [float(row[column]) if row.get(column) not in ("", None) else None for row in rows]
+    customdata = [[row["folder"], float(row["delay_ps"]), row.get("count")] for row in rows]
+    hover = "%{customdata[0]}<br>%{x:.6g} mm · %{customdata[1]:.6g} ps"
+    empty_message = "No gated momentum measurements"
+    if gmd2:
+        hover += "<br>Mean GMD2 %{y:.6g} nA"
+        empty_message = "No finite GMD2 readings"
+    elif normalize_by_gmd2:
+        label = "Estimated mean kinetic energy / GMD2 (eV/nA)"
+        means = [positive_gmd2(row.get("mean_gmd2_na")) for row in rows]
+        values = [value / mean if value is not None and mean is not None else None
+                  for value, mean in zip(values, means, strict=True)]
+        for data, mean in zip(customdata, means, strict=True):
+            data.append(mean)
+        hover += "<br>%{y:.6g} eV/nA<br>Mean GMD2 %{customdata[3]:.6g} nA<br>N = %{customdata[2]}"
+        empty_message = "No energy measurements with a positive mean GMD2"
+    else:
+        hover += "<br>Estimated mean kinetic energy %{y:.6g} eV<br>N = %{customdata[2]}"
     figure = go.Figure(go.Scatter(
-        x=positions_mm, y=energies, mode="lines+markers", connectgaps=False,
-        customdata=[[row["folder"], float(row["delay_ps"]), row["count"]] for row in rows],
-        hovertemplate="%{customdata[0]}<br>%{x:.6g} mm · %{customdata[1]:.6g} ps"
-                      "<br>Estimated mean kinetic energy %{y:.6g} eV<br>N = %{customdata[2]}<extra></extra>",
+        x=positions_mm, y=values, mode="lines+markers", connectgaps=False,
+        customdata=customdata, hovertemplate=hover + "<extra></extra>",
     ))
     figure.add_scatter(x=[None], y=[None], xaxis="x2", hoverinfo="skip", showlegend=False)
     _style(figure, "")
     figure.update_layout(
         height=460, margin=dict(l=75, r=30, t=70, b=65),
-        yaxis=dict(title_text=ENERGY_LABEL, automargin=True),
+        yaxis=dict(title_text=label, automargin=True),
         **delay_axis_layout(positions_mm, zero_mm=zero_mm),
     )
-    if all(energy is None for energy in energies):
+    if all(value is None for value in values):
         figure.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
-                              text="No gated momentum measurements")
-    return figure
+                              text=empty_message)
+    return style_delay_scan_fonts(figure)
 
 
-def scan_plot(rows, *, zero_mm=None):
+def scan_plot(rows, *, zero_mm=None, gmd2=False):
     if zero_mm is None:
         zero_mm = float(rows[0]["delay_mm"]) - float(rows[0]["delay_ps"]) * MM_PER_PS
+
+    def update():
+        figure = scan_figure(rows, zero_mm, normalize_by_gmd2=normalize.value)
+        layout = chart.figure["layout"]
+        figure.update_layout(xaxis=layout["xaxis"], xaxis2=layout["xaxis2"], height=None, autosize=True)
+        chart.update_figure(plot_options(figure))
+
+    if not gmd2:
+        can_normalize = any(row.get("mean_energy_ev") not in ("", None) and positive_gmd2(row.get("mean_gmd2_na"))
+                            for row in rows)
+        normalize = ui.checkbox("Normalize by mean GMD2", on_change=update)
+        normalize.set_enabled(can_normalize)
+        if can_normalize:
+            ui.label("Divides the mean kinetic energy by the mean GMD2 at each delay. "
+                     "Delays without a positive mean are omitted.").classes("vmi-caption") \
+                .bind_visibility_from(normalize, "value")
+        else:
+            ui.label("Normalization needs an energy measurement and a positive saved mean GMD2 at the same delay."
+                     ).classes("vmi-caption")
     fields = delay_range_fields()
-    chart = ui.plotly(plot_options(scan_figure(rows, zero_mm))).classes("w-full")
+    chart = resizable_delay_plot(scan_figure(rows, zero_mm, gmd2=gmd2))
     bind_delay_controls(chart, zero_mm, fields)
     return chart
 
@@ -139,7 +196,8 @@ def axis_view(limits, full_range, bin_width, revision):
 def momentum_figure(row, edges, counts, profile, colormap, scale, limits, radial_limits=(None, None),
                     map_limits=((None, None), (None, None))):
     low, high = limits
-    colorbar = dict(title=dict(text="Counts per bin", side="top"), thickness=10,
+    colorbar = dict(title=dict(text="Counts per bin", side="top", font=dict(size=DELAY_SCAN_TITLE_SIZE)),
+                    tickfont=dict(size=DELAY_SCAN_TICK_SIZE), thickness=10,
                     orientation="h", len=0.52, x=0.26, xanchor="center", y=-0.22, yanchor="top")
     if scale == "log":
         positive = counts > 0
@@ -188,7 +246,7 @@ def momentum_figure(row, edges, counts, profile, colormap, scale, limits, radial
     if not int(row["count"]):
         color = "white" if scale == "linear" else "#475569"
         figure.add_annotation(x=0, y=0, showarrow=False, text="No hits in the TOF gate", font=dict(color=color))
-    return figure
+    return style_delay_scan_fonts(figure)
 
 
 def delay_caption(row):
@@ -314,7 +372,7 @@ def read_scan(output):
         rows = list(reader)
     fields = set(reader.fieldnames or ())
     energy_column = "mean_energy_ev" if "mean_energy_ev" in fields else LEGACY_ENERGY_COLUMN
-    required = (set(COLUMNS) - {"mean_energy_ev"}) | {energy_column}
+    required = (set(COLUMNS) - {"mean_energy_ev", "mean_gmd2_na"}) | {energy_column}
     if not rows or not required.issubset(fields):
         raise ValueError("The saved scan CSV is empty or missing required columns.")
     try:
@@ -323,6 +381,8 @@ def read_scan(output):
             number(float(row["delay_ps"]))
             if row[energy_column]:
                 number(float(row[energy_column]))
+            if row.get("mean_gmd2_na"):
+                number(float(row["mean_gmd2_na"]))
             if row["image"]:
                 image = Path(row["image"])
                 if image.name != row["image"] or image.suffix.lower() != ".png" or int(row["count"]) < 0:
@@ -332,25 +392,30 @@ def read_scan(output):
     return table, rows
 
 
-def latest_saved_scan(directory):
+def latest_saved_scan(directory, source=None):
     if not directory.is_dir():
         raise ValueError("Choose an existing output directory to view saved results.")
     if (directory / CSV_NAME).is_file():
         return directory, *read_scan(directory)
 
     scans = []
-    for child in directory.glob("ion-delay-scan-*"):
+    groups = [child for child in directory.glob("ion-delay-scan-*") if child.is_dir() and not child.is_symlink()]
+    preferred = source_results_dir(directory, source) if source is not None else None
+    candidates = [*groups, *directory.glob("run-*")]
+    for group in groups:
+        candidates.extend(group.glob("run-*"))
+    for child in candidates:
         if child.is_symlink() or not child.is_dir():
             continue
         try:
             output = shared.checked_path(child)
             table = shared.checked_path(output / CSV_NAME)
-            if table.is_relative_to(output) and table.is_file():
-                scans.append((table.stat().st_mtime_ns, output))
+            if output.is_relative_to(directory) and table.is_relative_to(output) and table.is_file():
+                scans.append((output.parent == preferred, table.stat().st_mtime_ns, output))
         except (OSError, ValueError):
             continue
 
-    for _, output in sorted(scans, reverse=True):
+    for _, _, output in sorted(scans, reverse=True):
         try:
             return output, *read_scan(output)
         except (OSError, ValueError):
@@ -362,7 +427,19 @@ def show_results(job):
     output = shared.checked_path(job.extra["output"])
     if (output / CSV_NAME).is_file():
         table, rows = read_scan(output)
+        if job.extra.get("reused"):
+            ui.label("Loaded saved results for this source.").classes("vmi-caption")
         render_results(output, table, rows, job.extra.get("panel_form", {}))
+
+
+def yield_gmd2_by_folder(scan_rows, yield_rows, *, gated):
+    source, column = (yield_rows, SELECTED_GMD2_COLUMN) if gated else (scan_rows, "mean_gmd2_na")
+    means = {}
+    for row in source:
+        if (mean := positive_gmd2(row.get(column))) is not None:
+            means[row["folder"]] = mean
+    return {row["folder"]: means[row["folder"]] for row in yield_rows
+            if row["status"] == "OK" and row["folder"] in means}
 
 
 def render_results(output, table, rows, settings):
@@ -410,13 +487,28 @@ def render_results(output, table, rows, settings):
             ui.button("Yield CSV", icon="download",
                       on_click=lambda: ui.download.from_url(url, filename=YIELD_CSV)).props("flat")
             if any(row["status"] == "OK" for row in yield_rows):
+                gmd2 = yield_gmd2_by_folder(rows, yield_rows, gated=yield_options.get("gate_gmd", False))
+                if not gmd2:
+                    ui.label("Normalization needs a positive saved mean GMD2 for the yield shots."
+                             ).classes("vmi-caption")
                 chart = peak_yield_plot(yield_rows, options=settings | yield_options,
                                         names=[peak["name"] for peak in yield_options["peaks"]],
-                                        zero_mm=settings.get("zero_mm", 0))
+                                        zero_mm=settings.get("zero_mm", 0), delay_scan=True,
+                                        gmd2_by_folder=gmd2)
                 slides.append(("Peak yield comparison", "", chart))
             else:
                 status = next((row["status"] for row in yield_rows), "No peak measurements were saved.")
                 ui.label(status).classes("vmi-caption")
+    with theme.panel_card():
+        theme.form_section("Mean GMD2 across the scan")
+        if "mean_gmd2_na" in rows[0]:
+            caption = "Mean of all finite GMD2 readings at each delay."
+            ui.label(caption).classes("vmi-caption")
+            chart = scan_plot(rows, zero_mm=settings.get("zero_mm"), gmd2=True)
+            slides.append(("Mean GMD2 across the scan", caption, chart))
+        else:
+            ui.label("This saved scan has no mean GMD2 values. Run the scan again to include them."
+                     ).classes("vmi-caption")
     with theme.panel_card():
         theme.form_section("Transverse momentum by delay")
         if gate:
@@ -433,7 +525,7 @@ def render_results(output, table, rows, settings):
         with field_grid(4):
             map_fields = [
                 tuple(num_input(f"{axis} {bound} (a.u.)", value, step="any").props('placeholder="Auto"')
-                      for bound, value in (("min", -400), ("max", 400)))
+                      for bound, value in (("min", -2000), ("max", 2000)))
                 for axis in ("pₓ", "pᵧ")
             ]
         map_warning = ui.label("Each momentum axis needs finite limits with min below max."
@@ -448,7 +540,7 @@ def render_results(output, table, rows, settings):
                 field.on_value_change(update_map_warning)
         with field_grid():
             radial_min = num_input("p⊥ X min (a.u.)", 0, step="any").props('placeholder="Auto"')
-            radial_max = num_input("p⊥ X max (a.u.)", 300, step="any").props('placeholder="Auto"')
+            radial_max = num_input("p⊥ X max (a.u.)", 1000, step="any").props('placeholder="Auto"')
         radial_warning = ui.label("Enter a nonnegative X min and a positive X max above it."
                                   ).classes("vmi-caption text-negative")
         radial_warning.set_visibility(False)
@@ -521,7 +613,9 @@ def build(jobs):
             directory = (widgets["output"].value or "").strip()
             if not directory:
                 raise ValueError("Choose an output directory to view saved results.")
-            output, table, rows = latest_saved_scan(shared.checked_path(directory))
+            source = (widgets["input"].value or "").strip()
+            output, table, rows = latest_saved_scan(shared.checked_path(directory),
+                                                    shared.checked_path(source) if source else None)
             settings_path = shared.checked_path(output / "settings.json")
             settings = {}
             if settings_path.is_relative_to(output) and settings_path.is_file():

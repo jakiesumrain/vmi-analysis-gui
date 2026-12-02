@@ -26,6 +26,8 @@ RESULT_COLORMAP_DEFAULTS = {
 PLOT_CONFIG = {"scrollZoom": False, "displaylogo": False, "responsive": True,
                "doubleClick": "reset", "toImageButtonOptions": {"format": "png", "scale": 2}}
 
+DELAY_SCAN_TITLE_SIZE = 22
+DELAY_SCAN_TICK_SIZE = 19
 SERIES_COLORS = ("#1e40af", "#d97706", "#15803d", "#dc2626", "#7c3aed", "#0284c7")
 
 
@@ -64,6 +66,14 @@ def _style(fig, title):
                      linecolor="#dbeafe", tickfont={"color": "#64748b"},
                      title_font={"color": "#475569"})
     return fig
+
+
+def style_delay_scan_fonts(figure):
+    figure.update_layout(title_font_size=DELAY_SCAN_TITLE_SIZE)
+    axis_fonts = dict(title_font_size=DELAY_SCAN_TITLE_SIZE, tickfont_size=DELAY_SCAN_TICK_SIZE)
+    figure.update_xaxes(**axis_fonts)
+    figure.update_yaxes(**axis_fonts)
+    return figure
 
 
 def _heatmap(data, *, logarithmic=False, colorbar=None):

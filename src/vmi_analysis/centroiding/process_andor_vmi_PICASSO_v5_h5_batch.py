@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import sys
 import glob
+import json
 from itertools import groupby, islice
 from operator import itemgetter
 from pathlib import Path
@@ -759,6 +760,7 @@ def perform_abel_transform(vmi_2d):
             transform_options=transform_options(CLI_ARGS.abel_method,
                                                 daun_nonnegative=CLI_ARGS.daun_nonnegative),
             verbose=False,
+            **CLI_ARGS.quadrant_options,
         )
         vmi_3d = tr.transform
         print(f"[Abel] Reconstructed 3D distribution: {vmi_3d.shape}")
@@ -856,8 +858,6 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
         return im
 
     ax1 = plt.subplot(2, 2, 1)
-    # Use the same geometry as the Abel transform when displaying both images.
-    raw_disp = center_and_rotate(vmi_2d, verbose=False) if abel_available and n_events else vmi_2d
     save_plot_data(os.path.join(OUTPUT_DIR, SUMMARY_DATA), {
         "n_events": int(n_events), "n_frames": int(n_frames),
         "box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT,
@@ -865,10 +865,10 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
         "circular_mask": ENABLE_CIRCULAR_MASK, "alpha": ENERGY_CALIBRATION.alpha,
         "x_min": SPECTRUM_X_MIN, "x_max": SPECTRUM_X_MAX,
         "y_min": SPECTRUM_Y_MIN, "y_max": SPECTRUM_Y_MAX,
-    }, raw=raw_disp, abel=vmi_3d if vmi_3d is not None else np.empty((0, 0)),
+    }, raw=vmi_2d, abel=vmi_3d if vmi_3d is not None else np.empty((0, 0)),
         energy=energy if energy is not None else np.array([]),
         intensity=pes if pes is not None else np.array([]))
-    im1 = _mesh_axes(ax1, raw_disp, f"2D VMI Image (Raw, log)\n{n_events} events")
+    im1 = _mesh_axes(ax1, vmi_2d, f"2D VMI Image (Raw, log)\n{n_events} events")
     plt.colorbar(im1, ax=ax1, label='Counts')
 
     ax2 = plt.subplot(2, 2, 2)
@@ -1149,6 +1149,11 @@ def main():
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")
+    if CLI_ARGS.checkpoint_only:
+        with (Path(OUTPUT_DIR) / "checkpoint.json").open("x", encoding="utf-8") as stream:
+            json.dump(dict(path=str(checkpoint_path.resolve()), camera_shape=img_shape,
+                           acquisition_frames=n_total_frames), stream)
+        return
     # The checkpoint exists on disk — downstream steps read it in chunks.
 
     # ========================================================================

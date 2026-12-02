@@ -24,6 +24,7 @@ dependencies = [
     "tomlkit>=0.15.2",
     "tqdm>=4.66.0",
     "python-pptx>=1.0.2",
+    "pybaselines>=1.2.1",
 ]
 
 [build-system]
@@ -44,7 +45,7 @@ include = ["vmi_analysis*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"vmi_analysis" = ["pes_julia_bridge.jl"]
+"vmi_analysis" = ["pes_julia_bridge.jl", "shot_yields.jl"]
 "vmi_analysis.gui.assets" = ["*.css", "*.html", "*.js", "*.svg"]
 
 [[tool.uv.index]]

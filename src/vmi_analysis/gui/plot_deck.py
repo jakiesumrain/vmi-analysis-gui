@@ -50,15 +50,24 @@ def plot_deck(slides):
     return buffer.getvalue()
 
 
-async def capture_plot(chart):
-    result = await ui.run_javascript(f"return await ({PLOT_CAPTURE})({chart.id})", timeout=30)
+async def _capture(arguments):
+    result = await ui.run_javascript(f"return await ({PLOT_CAPTURE})({arguments})", timeout=30)
     if not isinstance(result, dict) or not result.get("image", "").startswith("data:image/png;base64,"):
         raise ValueError(result.get("error", "Could not capture a plot.") if isinstance(result, dict)
                          else "Could not capture a plot.")
     return b64decode(result["image"].split(",", 1)[1], validate=True)
 
 
-def powerpoint_button(prefix, slides, *, dataset_name=None):
+async def capture_plot(chart, *, align_delay_axes=True):
+    return await _capture(f"{{id: {chart.id}, alignDelayAxes: {str(align_delay_axes).lower()}}}")
+
+
+async def capture_figure(figure):
+    """Capture a figure without adding another chart to the page."""
+    return await _capture(f"{{figure: {figure.to_json()}}}")
+
+
+def powerpoint_button(prefix, slides, *, dataset_name=None, align_delay_axes=True):
     """Download the current charts using the common slide layout."""
     filename = f"{prefix}-{dataset_name}.pptx" if dataset_name else f"{prefix}.pptx"
 
@@ -66,13 +75,20 @@ def powerpoint_button(prefix, slides, *, dataset_name=None):
         button.disable()
         progress.set_visibility(True)
         try:
+            selected = slides() if callable(slides) else slides
+            selected = [(title, caption() if callable(caption) else caption, source)
+                        for title, caption, source in selected]
+            if not selected:
+                raise ValueError("No plots are available to export.")
             images = []
-            for index, (title, subtitle, source) in enumerate(slides, 1):
-                progress.set_text(f"Preparing slide {index} of {len(slides)}…")
+            for index, (title, subtitle, source) in enumerate(selected, 1):
+                progress.set_text(f"Preparing slide {index} of {len(selected)}…")
                 if isinstance(source, Path):
                     png = await run.io_bound(source.read_bytes)
+                elif callable(source):
+                    png = await source()
                 elif source is not None:
-                    png = await capture_plot(source)
+                    png = await capture_plot(source, align_delay_axes=align_delay_axes)
                 else:
                     png = None
                 images.append((title, subtitle, png))
@@ -88,3 +104,4 @@ def powerpoint_button(prefix, slides, *, dataset_name=None):
     button = ui.button("Export to PowerPoint", icon="slideshow", on_click=export).props("flat")
     progress = ui.label().classes("vmi-caption").props("role=status")
     progress.set_visibility(False)
+    return button

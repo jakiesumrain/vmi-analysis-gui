@@ -47,7 +47,7 @@ def luna_settings(values):
     return options
 
 
-def options_form(save, *, fallback=False):
+def options_form(save, *, fallback=False, default_source=LUNA_DEFAULTS["source"]):
     if fallback:
         from vmi_analysis.tpx3_analysis import UNWRAP_MODE
 
@@ -60,7 +60,7 @@ def options_form(save, *, fallback=False):
     theme.form_section("LUNA decoding")
     with field_grid():
         save(ui.select(COUNT_SOURCES,
-                                value=LUNA_DEFAULTS["source"], label="Count source").props("outlined dense"), "source")
+                                value=default_source, label="Count source").props("outlined dense"), "source")
         timewalk = save(ui.checkbox("Apply timewalk correction", value=LUNA_DEFAULTS["timewalk"]), "timewalk")
     ui.label("Uses the 32-byte acquisition prefix and the TDC1 rising edge. "
              "Runs LUNA separately for each detected acquisition.").classes("vmi-subtitle")

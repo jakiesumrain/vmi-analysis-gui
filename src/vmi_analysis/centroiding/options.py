@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import tomllib
 
-from vmi_analysis.imaging.abel_methods import ABEL_METHODS
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, SYMMETRY_AXES, quadrant_transform_options
 
 
 DEFAULT_CONFIG = {"vmi_picasso": {
@@ -112,8 +112,14 @@ def parse_centroid_args(argv=None):
                         help="Use Daun's nonnegative solver for inverse Abel reconstruction")
     parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
                         help="Fixed zero-based histogram pixel center for Abel inversion")
+    parser.add_argument("--quadrants", default=",".join(QUADRANT_ORDER),
+                        help="Comma-separated detector quadrants after rotation: ur, ul, ll, lr")
+    parser.add_argument("--symmetry-axis", choices=SYMMETRY_AXES, default="none",
+                        help="Symmetry averaging for Abel inversion")
     parser.add_argument("--checkpoint-cache", type=Path,
                         help="Directory for reusable checkpoints keyed by raw inputs and detection settings.")
+    parser.add_argument("--checkpoint-only", action="store_true",
+                        help="Stop after centroiding and write checkpoint.json in the output directory.")
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}
@@ -147,6 +153,7 @@ def parse_centroid_args(argv=None):
                 section(args.settings, group)[key] = getattr(args, attr)
         validate_settings(args.settings, require_input=True)
         validate_abel_center(args.abel_center)
+        args.quadrant_options = quadrant_transform_options(args.quadrants, args.symmetry_axis)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     return args

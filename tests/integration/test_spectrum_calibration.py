@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from vmi_analysis.centroiding.options import load_settings, parse_centroid_args
 from vmi_analysis.centroiding.spectrum_calibration import (
     CalibrationSettings, XE_4D_3_2_IP_EV, XE_4D_5_2_IP_EV, fit_xe_4d, scale_spectrum,
 )
@@ -152,6 +153,37 @@ class CentroidScriptCalibrationTests(unittest.TestCase):
             self.assertEqual(image[5, 5], 0.0)
         self.assertEqual(center.call_args.args[1], (2, 3))
 
+    def test_electron_delay_passes_quadrants_to_the_rotated_abel_image(self):
+        from vmi_analysis.gui.panels import electron_delay_scan
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            delay = root / "186p025e"
+            delay.mkdir()
+            (delay / "RAW-001.h5").touch()
+            with patch.object(electron_delay_scan, "centroid_settings", side_effect=load_settings):
+                job = electron_delay_scan.electron_scan_job(
+                    root, root / "output", 5, 300, None, rotation=90, quadrants=["ul"], symmetry_axis="both")
+                with self.assertRaisesRegex(ValueError, "upper and one lower"):
+                    electron_delay_scan.electron_scan_job(
+                        root, root / "output", 5, 300, None, quadrants=["ul"], symmetry_axis="vertical")
+            args = parse_centroid_args(job.stages[0].cmd[3:])
+            self.assertEqual(args.quadrant_options, {"use_quadrants": (False, True, False, False),
+                                                     "symmetry_axis": (0, 1)})
+            self.assertEqual(job.extra["quadrants"], ["ul"])
+            self.assertEqual(job.extra["rotation"], 90)
+            raw = np.zeros((33, 33))
+            raw[16, 16] = 10
+            raw[13, 19] = 4
+            with patch.dict(self.env, CLI_ARGS=args, ABEL_ROTATION_DEG=90, OUTPUT_DIR=folder), \
+                    patch.object(self.env["abel"].tools.center, "center_image", return_value=raw), \
+                    patch.object(self.env["abel"], "Transform", wraps=self.env["abel"].Transform) as transform:
+                _, energy, _ = self.env["perform_abel_transform"](raw)
+            np.testing.assert_array_equal(transform.call_args.args[0], np.rot90(raw))
+            self.assertEqual(transform.call_args.kwargs["use_quadrants"], (False, True, False, False))
+            self.assertEqual(transform.call_args.kwargs["symmetry_axis"], (0, 1))
+            self.assertGreater(energy.size, 0)
+
     def test_script_csv_and_console_use_input_alpha_independently_of_fit(self):
         q, y, _, _, _, _ = synthetic_spectrum()
         radius = np.sqrt(q)
@@ -257,12 +289,11 @@ class CentroidScriptCalibrationTests(unittest.TestCase):
                 with h5py.File(path, "w") as store:
                     store.create_dataset("raw/data", data=np.zeros((2, 8, 8), dtype=np.uint16))
             frame_info = [(str(path), index) for path in files for index in range(2)]
-            with (patch.dict(self.env, OUTPUT_DIR=folder, CHECKPOINT_FILE="raw.h5", ENABLE_PARALLEL=False,
-                             FRAME_LIMIT=4, ENABLE_MEDIAN_SUBTRACTION=False),
+            checkpoint = Path(folder) / "raw.h5"
+            with (patch.dict(self.env, ENABLE_PARALLEL=False, FRAME_LIMIT=4, ENABLE_MEDIAN_SUBTRACTION=False),
                   patch.object(self.env["localize"], "identify", side_effect=[RuntimeError("failed fit"), []]),
                   redirect_stdout(io.StringIO())):
-                self.env["run_batch_processing_picasso"](frame_info, 4, None, None)
-            checkpoint = Path(folder) / "raw.h5"
+                self.env["run_batch_processing_picasso"](frame_info, 4, None, None, checkpoint)
             with h5py.File(checkpoint) as store:
                 np.testing.assert_array_equal(store["frame_roster/status"][:],
                                               [FAILED, FAILED, PROCESSED, PROCESSED, SKIPPED, SKIPPED])

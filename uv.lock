@@ -2793,6 +2793,19 @@ wheels = [
 ]
 
 [[package]]
+name = "pybaselines"
+version = "1.2.1"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
+dependencies = [
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/7b/45/60ed7d059023b45eb45a4279356379d13ef883b7efd1c48242e0c1a30d3a/pybaselines-1.2.1.tar.gz", hash = "sha256:5cae63e00cc9f469e446d05e64c731b87a54dbfd9b70ef049e46cf80fc91ad1a" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/3d/66/f044d53935b142d47ce2a65b8c4f51fdb5ca85ee1035fb2b7857971b122e/pybaselines-1.2.1-py3-none-any.whl", hash = "sha256:d8f224a0b5ac4cdcef861bc60533131c37255b4d1193f18a410bc37fe5217c73" },
+]
+
+[[package]]
 name = "pycparser"
 version = "3.12"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
@@ -4007,6 +4020,7 @@ dependencies = [
     { name = "picassosr" },
     { name = "plotly" },
     { name = "pyabel" },
+    { name = "pybaselines" },
     { name = "python-pptx" },
     { name = "pyyaml" },
     { name = "scienceplots" },
@@ -4033,6 +4047,7 @@ requires-dist = [
     { name = "picassosr", specifier = ">=0.10.3" },
     { name = "plotly", specifier = ">=6.0.0" },
     { name = "pyabel", specifier = ">=0.9.1" },
+    { name = "pybaselines", specifier = ">=1.2.1" },
     { name = "python-pptx", specifier = ">=1.0.2" },
     { name = "pyyaml", specifier = ">=6.0.0" },
     { name = "pyzmq", marker = "extra == 'live'", specifier = ">=26" },

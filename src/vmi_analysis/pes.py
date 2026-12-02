@@ -13,7 +13,8 @@ from scipy.signal import find_peaks
 from scipy.special import voigt_profile
 
 from .centroiding.plot_data import save_plot_data
-from .imaging.abel_methods import ABEL_METHODS, transform_options
+from .imaging.abel_methods import (ABEL_METHODS, QUADRANT_LABELS, QUADRANT_ORDER,
+                                   SYMMETRY_AXES, parse_quadrants, transform_options)
 from .imaging.centering import brightest_pixel
 
 _FWHM_PER_SIGMA = 2 * np.sqrt(2 * np.log(2))
@@ -21,23 +22,6 @@ SPECTRUM_DENSITY_VERSION = 1
 BETA_ORDERS = (0, 2, 4, 6, 8, 10)
 MAX_RESAMPLED_BINS = 10_000
 BASELINE_PARAMETERS = {"None": 0, "Constant": 1, "Linear": 2}
-QUADRANT_ORDER = ("ur", "ul", "ll", "lr")
-QUADRANT_LABELS = {"ur": "Upper right", "ul": "Upper left",
-                   "ll": "Lower left", "lr": "Lower right"}
-SYMMETRY_AXES = {"none": None, "vertical": 0, "horizontal": 1, "both": (0, 1)}
-
-
-def parse_quadrants(value):
-    """Convert a comma-separated quadrant list to PyAbel's Q0..Q3 booleans."""
-    names = [name.strip().lower() for name in str(value or "").split(",") if name.strip()]
-    unknown = [name for name in names if name not in QUADRANT_LABELS]
-    if unknown:
-        raise ValueError(f"Unknown quadrant(s): {', '.join(unknown)}. "
-                         f"Choose from {', '.join(QUADRANT_ORDER)}.")
-    selected = tuple(name in names for name in QUADRANT_ORDER)
-    if not any(selected):
-        raise ValueError("Select at least one detector quadrant.")
-    return selected
 
 
 @dataclass(frozen=True)

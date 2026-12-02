@@ -193,13 +193,21 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             write(output.parent / (output.stem + "_segments"))
     elif module in ("vmi_analysis.ion_pipeline", "vmi_analysis.ion_delay_scan"):
         read(value("--input"))
-        write(value("--output-dir"))
+        output = value("--output-dir")
+        if output and module == "vmi_analysis.ion_delay_scan" and "--reuse-saved" in args:
+            write(canonical_path(output, cwd).parent)
+        else:
+            write(output)
     elif module == "vmi_analysis.ion_verification":
         read(value("--input"))
         write(value("--output"))
     elif module == "vmi_analysis.ion_momenta":
         read_collection(value("--input"))
         write(value("--output"))
+    elif module == "vmi_analysis.tof_energy_covariance":
+        if len(args) >= 3 and args[0] in ("position", "recalculate"):
+            read(args[1])
+            write(args[2])
     elif module == "vmi_analysis.ion_tof":
         read_collection(value("--input"))
         read_collection(value("--metadata"))
