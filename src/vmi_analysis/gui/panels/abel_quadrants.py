@@ -7,6 +7,14 @@ from vmi_analysis.imaging.abel_methods import QUADRANT_LABELS, QUADRANT_ORDER
 from .common import check_grid, field_grid
 
 
+def detector_quadrant_fields(save):
+    with check_grid():
+        return {
+            name: save(ui.checkbox(f"{QUADRANT_LABELS[name]} (Q{index})", value=True), f"quadrant_{name}")
+            for index, name in enumerate(QUADRANT_ORDER)
+        }
+
+
 def abel_quadrant_fields(save, *, backend=None):
     with ui.expansion("Abel inversion options", icon="tune", value=False).classes(
             "w-full vmi-abel-options").props(
@@ -20,12 +28,7 @@ def abel_quadrant_fields(save, *, backend=None):
                 .bind_visibility_from(backend, "value", lambda value: value == "pbasex")
         with ui.row().classes("w-full items-start gap-x-8 gap-y-4"):
             with ui.column().classes("flex-1 min-w-64"):
-                with check_grid():
-                    quadrant_fields = {
-                        name: save(ui.checkbox(f"{QUADRANT_LABELS[name]} (Q{index})", value=True),
-                                   f"quadrant_{name}")
-                        for index, name in enumerate(QUADRANT_ORDER)
-                    }
+                quadrant_fields = detector_quadrant_fields(save)
                 with field_grid() as symmetry_controls:
                     symmetry_axis = save(ui.select(
                         {"none": "None (independent quadrants)", "vertical": "Vertical axis",

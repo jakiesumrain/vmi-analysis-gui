@@ -55,6 +55,35 @@ class CentroidPlotTests(unittest.TestCase):
                         plot = _interactive_plot(figure, tuning=tuning)
                     selects = [e for e in client.elements.values() if e.__class__.__name__ == "Select"]
                     self.assertEqual(len(selects), 1 if tuning else 2)
+                    limits = {e.label: e for e in client.elements.values() if isinstance(e, ui.number)
+                              and "(counts)" in e.label}
+                    self.assertEqual(len(limits), 0 if tuning else 4)
+                    if limits:
+                        raw_min = limits["Raw VMI Vmin (counts)"]
+                        raw_max = limits["Raw VMI Vmax (counts)"]
+                        abel_min = limits["Abel VMI Vmin (counts)"]
+                        with patch.object(plot, "run_plot_method") as restyle:
+                            raw_min.value = 2
+                            raw_max.value = 5
+                            raw, abel = plot.figure["data"][:2]
+                            np.testing.assert_allclose([raw["zmin"], raw["zmax"]], np.log10([2, 5]))
+                            self.assertEqual(raw["colorbar"]["ticktext"], ["2", "5"])
+                            self.assertEqual(abel["zmax"], 1)
+                            restyle.assert_called_with("restyle", {
+                                "zmin": raw["zmin"], "zmax": raw["zmax"],
+                                "colorbar.tickvals": [raw["colorbar"]["tickvals"]],
+                                "colorbar.ticktext": [["2", "5"]],
+                            }, [0])
+                            raw_min.value = 0
+                            self.assertEqual(raw_min.error, "Enter positive counts.")
+                            self.assertAlmostEqual(raw["zmin"], np.log10(2))
+                            raw_min.value = None
+                            raw_max.value = None
+                            self.assertIsNone(raw_min.error)
+                            self.assertEqual((raw["zmin"], raw["zmax"]), (-2, 2))
+                            abel_min.value = .025
+                            self.assertAlmostEqual(abel["zmin"], np.log10(.025))
+                            self.assertEqual(raw["zmin"], -2)
                     for index, select in enumerate(selects):
                         with patch.object(plot, "run_plot_method") as restyle:
                             for name in COLORMAPS:

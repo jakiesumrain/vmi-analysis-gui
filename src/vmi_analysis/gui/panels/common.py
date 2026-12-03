@@ -14,6 +14,7 @@ from nicegui import app, ui
 
 from ..jobs import TERMINAL, Job, JobManager, MANAGER, ResourceBusyError
 from .. import shared, theme
+from ..centroid_plots import linear_axis_limits
 from ..workflow import register_field
 
 from importlib.resources import files
@@ -266,6 +267,46 @@ def num_input(label: str, value, fmt: str | None = None, **kw) -> ui.number:
         kwargs["format"] = fmt
     kwargs.update(kw)
     return ui.number(**kwargs).props("outlined dense")
+
+
+def relayout_axis(chart, axis_key, low, high):
+    limits = linear_axis_limits(low, high)
+    chart.figure["layout"].setdefault(axis_key, {}).update(limits)
+    chart.run_plot_method("relayout", {
+        f"{axis_key}.range": limits["range"],
+        f"{axis_key}.autorange": limits["autorange"],
+        f"{axis_key}.autorangeoptions.minallowed": limits["autorangeoptions"].get("minallowed"),
+        f"{axis_key}.autorangeoptions.maxallowed": limits["autorangeoptions"].get("maxallowed"),
+    })
+
+
+def plot_range_fields(label, unit=""):
+    suffix = f" ({unit})" if unit else ""
+    with field_grid():
+        minimum, maximum = [num_input(f"{label} {bound}{suffix}", None, step="any")
+                            .props('placeholder="Auto"') for bound in ("min", "max")]
+    warning = ui.label(f"Enter finite {label} limits with min below max.").classes(
+        "vmi-caption text-negative").props("role=status")
+    warning.set_visibility(False)
+    return minimum, maximum, warning
+
+
+def bind_plot_range(chart, axis_key, fields):
+    minimum, maximum, warning = fields
+    defaults = tuple(chart.figure["layout"][axis_key].get("range") or (None, None))
+
+    def update_range():
+        low, high = (field.value if field.value is not None else default
+                     for field, default in zip((minimum, maximum), defaults, strict=True))
+        try:
+            relayout_axis(chart, axis_key, low, high)
+        except ValueError:
+            warning.set_visibility(True)
+        else:
+            warning.set_visibility(False)
+
+    minimum.on_value_change(update_range)
+    maximum.on_value_change(update_range)
 
 
 def persist(widget, key: str):

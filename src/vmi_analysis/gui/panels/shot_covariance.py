@@ -26,8 +26,9 @@ from ..jobs import TERMINAL, Job, ResourceBusyError, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
 from .centroid import centroid_job
-from .common import JobView, action_bar, check_grid, field_grid, file_url, num_input, path_input, persist
-from .electron_delay_scan import electron_positions, relayout_axis
+from .common import (JobView, action_bar, bind_plot_range, check_grid, field_grid, file_url, num_input, path_input,
+                     persist, plot_range_fields)
+from .electron_delay_scan import electron_positions
 from .ion_pipeline import bind_delay_controls, delay_axis_layout, delay_range_fields, resizable_delay_plot
 from .ion_pipeline_options import integer, luna_settings, options_form
 
@@ -346,35 +347,6 @@ def control_histogram_figure(histogram, x_label, reference, color):
                          yaxis=dict(title_text="Matched shots per bin", rangemode="tozero", automargin=True))
     figure.add_vline(x=reference, line_color="#475569", line_dash="dash", line_width=2)
     return style_delay_scan_fonts(figure)
-
-
-def plot_range_fields(label, unit=""):
-    suffix = f" ({unit})" if unit else ""
-    with field_grid():
-        minimum, maximum = [num_input(f"{label} {bound}{suffix}", None, step="any")
-                            .props('placeholder="Auto"') for bound in ("min", "max")]
-    warning = ui.label(f"Enter finite {label} limits with min below max.").classes(
-        "vmi-caption text-negative").props("role=status")
-    warning.set_visibility(False)
-    return minimum, maximum, warning
-
-
-def bind_plot_range(chart, axis_key, fields):
-    minimum, maximum, warning = fields
-    defaults = tuple(chart.figure["layout"][axis_key].get("range") or (None, None))
-
-    def update_range():
-        low, high = (field.value if field.value is not None else default
-                     for field, default in zip((minimum, maximum), defaults, strict=True))
-        try:
-            relayout_axis(chart, axis_key, low, high)
-        except ValueError:
-            warning.set_visibility(True)
-        else:
-            warning.set_visibility(False)
-
-    minimum.on_value_change(update_range)
-    maximum.on_value_change(update_range)
 
 
 def covariance_plot(figure, *, x_unit="ps", y_unit="", zero_mm=None, default_height=460, min_height=260,

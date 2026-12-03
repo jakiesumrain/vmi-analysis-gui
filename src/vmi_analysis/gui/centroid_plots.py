@@ -1,6 +1,7 @@
 """Plotly views of exported Centroiding data, without rerunning analysis."""
 
 from html import escape
+from math import ceil, floor, isfinite, log10
 
 import numpy as np
 import plotly.graph_objects as go
@@ -76,6 +77,26 @@ def style_delay_scan_fonts(figure):
     return figure
 
 
+def _log_colorbar_ticks(low, high, *, include_endpoints=False):
+    ticks = list(range(ceil(low), floor(high) + 1, max(1, ceil((high - low) / 5))))
+    if include_endpoints:
+        ticks = sorted({low, high, *ticks})
+    labels = [f"10<sup>{int(tick)}</sup>" if tick == int(tick) else f"{10 ** tick:.6g}" for tick in ticks]
+    return ticks, labels
+
+
+def log_count_limits(minimum, maximum, defaults):
+    """Resolve count inputs into log-domain color limits and count-domain labels."""
+    if any(value is not None and (not isfinite(value) or value <= 0) for value in (minimum, maximum)):
+        raise ValueError("Enter positive counts.")
+    low = defaults[0] if minimum is None else log10(minimum)
+    high = defaults[1] if maximum is None else log10(maximum)
+    if low >= high:
+        raise ValueError("Vmin must be below Vmax.")
+    ticks, labels = _log_colorbar_ticks(low, high, include_endpoints=minimum is not None or maximum is not None)
+    return low, high, ticks, labels
+
+
 def _heatmap(data, *, logarithmic=False, colorbar=None):
     original = np.asarray(data, dtype=float)
     if original.ndim != 2 or original.size == 0:
@@ -87,12 +108,12 @@ def _heatmap(data, *, logarithmic=False, colorbar=None):
         z = np.full(original.shape, np.nan, dtype=np.float32)
         valid = np.isfinite(original) & (original > 0)
         z[valid] = np.log10(original[valid])
-        ticks = list(range(int(np.ceil(high - 4)), int(np.floor(high)) + 1))
+        ticks, labels = _log_colorbar_ticks(float(high - 4), float(high))
         return go.Heatmap(z=z, customdata=_compact_values(original), zmin=high - 4, zmax=high,
                           colorscale="Turbo", zsmooth=False, hoverongaps=False,
                           hovertemplate="X: %{x:.0f} px<br>Y: %{y:.0f} px<br>Counts: %{customdata:.6g}<extra></extra>",
                           colorbar={"title": {"text": "Counts"}, "tickvals": ticks,
-                                    "ticktext": [f"10<sup>{tick}</sup>" for tick in ticks], **(colorbar or {})})
+                                    "ticktext": labels, **(colorbar or {})})
     finite = original[np.isfinite(original)]
     maximum = float(np.percentile(finite, 99.9)) if finite.size else 1.0
     return go.Heatmap(z=_compact_values(original), zmin=0, zmax=max(maximum, 1e-12), colorscale="Gray",

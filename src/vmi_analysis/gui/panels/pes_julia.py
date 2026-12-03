@@ -16,13 +16,14 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from vmi_analysis.paths import WORKSPACE_ROOT
+from vmi_analysis.imaging.abel_methods import QUADRANT_LABELS, QUADRANT_ORDER
 from vmi_analysis.pes_block_length import read_diagnostics, recommend
 from vmi_analysis.pes import (BASELINE_PARAMETERS, anisotropy_values, default_uniform_bin_width,
                               evaluate_fit_for_plot, integrate_spectral_bins, uniform_bin_edges)
 from vmi_analysis.pes_julia import (
-    DEFAULT_CONFIDENCE, DEFAULT_REPLICATES, DEFAULT_SEED, HDF5_SUFFIXES, MODES, ROTATIONS,
+    ALL_QUADRANTS, DEFAULT_CONFIDENCE, DEFAULT_REPLICATES, DEFAULT_SEED, HDF5_SUFFIXES, MODES, ROTATIONS,
     INVERSION_SETTINGS as _INVERSION,
-    analysis_options, input_file, julia_executable, legacy_energy_grid, pbasex_repo_path,
+    analysis_options, input_file, julia_executable, legacy_energy_grid, normalize_quadrants, pbasex_repo_path,
 )
 from vmi_analysis.pes_julia_fit import (PROFILES, append_fit_archive, archive_peaks, fit_settings, load_fit,
                                         load_fit_archive, load_spectrum)
@@ -31,6 +32,7 @@ from .. import shared, theme
 from ..agent_panels import PanelOperation, PanelView, require_completed_job
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, plot_options
 from ..jobs import Job, ResourceBusyError
+from .abel_quadrants import detector_quadrant_fields
 from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input, path_input,
                      persist)
 from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _csv_download, _style_comparison_plot
@@ -68,6 +70,15 @@ def init_plots():
 def _local():
     if shared.SERVER:
         raise ValueError(LOCAL_MESSAGE)
+
+
+def _quadrant_description(quadrants):
+    selected = normalize_quadrants(quadrants)
+    if selected == ALL_QUADRANTS:
+        return "All four"
+    names = selected.split(",")
+    return ", ".join(f"Q{index} {QUADRANT_LABELS[name].lower()}"
+                     for index, name in enumerate(QUADRANT_ORDER) if name in names)
 
 
 def _path(value, *, cwd, label):
@@ -112,7 +123,8 @@ def spectrum_job(source, basis, pbasex_repo, **settings):
         raise ValueError("The center is outside the count image.")
     job = _julia_job(JOB_NAME, "counts", source, basis, repo, options, ("--spectrum-only",), SPECTRUM, cwd=cwd)
     job.extra["image_shape"] = [rows, columns]
-    job.extra["panel_form"] = {**{key: options[key] for key in _INVERSION}, "counts": str(source),
+    job.extra["panel_form"] = {**{key: options[key] for key in _INVERSION}, "quadrants": options["quadrants"],
+                               "counts": str(source),
                                "basis": str(basis), "pbasex_repo": str(repo)}
     return job
 
@@ -196,7 +208,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
                     or [len(geometry["y_edges"]) - 1, len(geometry["x_edges"]) - 1] != image_shape
                     or not isclose(geometry.attrs.get("resolution_factor", 0), form["resolution"])):
                 raise ValueError("The checkpoint must match the count image's histogram shape and resolution.")
-    options = analysis_options(mode, **{key: form[key] for key in _INVERSION},
+    options = analysis_options(mode, **{key: form[key] for key in _INVERSION}, quadrants=form.get("quadrants"),
                                windows=[peak["window"] for peak in peaks],
                                window_batch=window_batch, **settings)
     if block_diagnostics:
@@ -209,7 +221,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
     job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form,
-                     fit_record=str(record_path), basis=str(basis))
+                     fit_record=str(record_path), basis=str(basis), quadrants=options["quadrants"])
     return job
 
 
@@ -224,7 +236,8 @@ def _prepare_spectrum(jobs, params):
     job = spectrum_job(source, settings.pop("basis", ""), settings.pop("pbasex_repo", ""), **settings)
     form = job.extra["panel_form"]
     return job, {"Count image": form["counts"], "Basis": form["basis"], "PBASEX-Julia checkout": form["pbasex_repo"],
-                 "Inversion": {key: form[key] for key in _INVERSION}}
+                 "Inversion": {key: form[key] for key in _INVERSION},
+                 "Detector quadrants after rotation": _quadrant_description(form["quadrants"])}
 
 
 def _prepare_fit(jobs, params):
@@ -242,6 +255,7 @@ def _prepare_uncertainty(jobs, params):
     form = job.extra["panel_form"]
     return job, {"Estimator": MODES[form["mode"]], "Input": job.reads[0], "Fit": job.extra["fit_record"],
                  "Basis": job.extra["basis"],
+                 "Detector quadrants after rotation": _quadrant_description(job.extra["quadrants"]),
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  **{key: form[key] for key in _BOOTSTRAP if key in form}}
 
@@ -253,6 +267,7 @@ def _prepare_block_length(jobs, params):
     job = uncertainty_job(jobs, fit_job, mode="shots", block_diagnostics=True, **settings)
     form = job.extra["panel_form"]
     return job, {"Checkpoint": form["shots"], "Fit": job.extra["fit_record"], "Basis": job.extra["basis"],
+                 "Detector quadrants after rotation": _quadrant_description(job.extra["quadrants"]),
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
                  "Replicates per block length": form["replicates"], "Random seed": form["seed"],
                  "Confidence level": form["confidence"], "Windows per batch": form["window_batch"]}
@@ -295,6 +310,8 @@ def agent_operations():
             "regularization": {"type": "number", "default": 0},
             "center_x": {"type": "integer or null", "description": "One-based column before rotation."},
             "center_y": {"type": "integer or null", "description": "One-based row before rotation."},
+            "quadrants": {"type": "string", "default": ALL_QUADRANTS,
+                          "description": "Comma-separated detector quadrants after rotation: ur, ul, ll, lr."},
         }, _prepare_spectrum, SPECTRUM),
         operation(FIT_OPERATION, FIT_JOB_NAME, "Fit selected peaks to a completed native pBASEX spectrum.", {
             "spectrum_job_id": {"type": "job ID", "required": True},
@@ -530,6 +547,8 @@ def _show_uncertainties(jobs, job):
     theme.form_section("Shot-bootstrap errors" if bootstrap else "Poisson counting errors")
     if basis := job.extra.get("basis"):
         ui.label(f"Basis · {basis}").classes("vmi-caption break-all")
+    ui.label(f"Detector quadrants after rotation · {_quadrant_description(job.extra.get('quadrants'))}") \
+        .classes("vmi-caption")
     rows = []
     yields = []
     yield_names = []
@@ -580,6 +599,8 @@ def _show_block_diagnostics(jobs, job, apply):
     form = job.extra["panel_form"]
     ui.label(f"{shots:,} shots in acquisition order · {form['replicates']:,} draws per tested length "
              f"· {form['confidence']:.2%} confidence").classes("vmi-caption")
+    ui.label(f"Detector quadrants after rotation · {_quadrant_description(job.extra.get('quadrants'))}") \
+        .classes("vmi-caption")
     if suggestion:
         length, low, high = suggestion
         with ui.row().classes("items-center gap-3"):
@@ -671,11 +692,29 @@ def build(jobs, *, status_slot, ask_agent=None):
         active = [j for j in candidates if j.status in ("running", "queued")]
         view.attach(next(iter(active), candidates[-1] if candidates else None))
 
-    def restore_fields(job, fields, namespace=OPERATION):
-        form = adopt_agent_form(job, namespace)
+    def restore_fields(job, fields, *, settings=None):
+        form = adopt_agent_form(job, OPERATION, settings=settings)
         for key, value in form.items():
             if key in fields:
                 fields[key].value = value
+
+    def show_fit_quadrants():
+        archive_path = error_fields[ARCHIVE].value.strip()
+        fit_quadrants_label.set_visibility(False)
+        if archive_path:
+            try:
+                path = shared.checked_path(archive_path, cwd=shared.workspace_root())
+                with jobs.preview_read_access([path]):
+                    archive, _ = load_fit_archive(path)
+                form = archive["context"]["inversion"]
+            except (ValueError, OSError, ResourceBusyError):
+                return
+        elif state.get("fit") is not None:
+            form = state["spectrum"].extra["panel_form"]
+        else:
+            return
+        fit_quadrants_label.set_text(f"Fit quadrants after rotation · {_quadrant_description(form.get('quadrants'))}")
+        fit_quadrants_label.set_visibility(True)
 
     def uncertainty_matches(job):
         selected = error_fields[ARCHIVE].value.strip()
@@ -745,6 +784,7 @@ def build(jobs, *, status_slot, ask_agent=None):
     def reset_fit(job):
         state.pop("fit", None)
         state.pop("fit_record", None)
+        show_fit_quadrants()
         clear_current_fit_uncertainties()
         refresh_spectrum()
         settings = _fit_panel_settings(job)
@@ -813,6 +853,7 @@ def build(jobs, *, status_slot, ask_agent=None):
             _fit_figure(record, state["energy"], state["intensity"], state["axis_title"], unit)))
         if job.extra.get(ARCHIVE) and not error_fields[ARCHIVE].value.strip():
             error_fields[ARCHIVE].value = job.extra[ARCHIVE]
+        show_fit_quadrants()
         if uncertainty_view.job is None:
             latest(uncertainty_view, uncertainty_matches)
 
@@ -821,7 +862,11 @@ def build(jobs, *, status_slot, ask_agent=None):
         fit_card.set_visibility(False)
         fit_view.attach(None)
         clear_current_fit_uncertainties()
-        restore_fields(job, generation_fields)
+        settings = job.extra.get("panel_form", {}).copy()
+        selected = normalize_quadrants(settings.pop("quadrants", None)).split(",")
+        settings.update({f"quadrant_{name}": name in selected for name in QUADRANT_ORDER})
+        restore_fields(job, generation_fields, settings=settings)
+        show_fit_quadrants()
 
     def show_spectrum(job):
         if job.status != "done":
@@ -950,7 +995,9 @@ def build(jobs, *, status_slot, ask_agent=None):
     def generate():
         report(generation_error, lambda: spectrum_job(
             generation_fields["counts"].value, generation_fields["basis"].value,
-            generation_fields["pbasex_repo"].value, **{key: generation_fields[key].value for key in _INVERSION}),
+            generation_fields["pbasex_repo"].value,
+            quadrants=",".join(name for name, field in quadrant_fields.items() if field.value),
+            **{key: generation_fields[key].value for key in _INVERSION}),
             spectrum_view)
 
     def fit():
@@ -1039,8 +1086,8 @@ def build(jobs, *, status_slot, ask_agent=None):
             block_review.clear()
             with block_review:
                 theme.form_section("Review Agent block-length diagnostic")
-                for label in ("Checkpoint", "Fit", "Basis", "Replicates per block length", "Confidence level",
-                              "Random seed", "Windows per batch"):
+                for label in ("Checkpoint", "Fit", "Basis", "Detector quadrants after rotation",
+                              "Replicates per block length", "Confidence level", "Random seed", "Windows per batch"):
                     ui.label(f"{label} · {summary[label]}").classes("break-all")
                 with ui.row().classes("gap-2"):
                     async def accept():
@@ -1099,6 +1146,8 @@ def build(jobs, *, status_slot, ask_agent=None):
             form_field(generation_fields, "rotation", ui.select(list(ROTATIONS), value=0,
                        label="Rotation (° counterclockwise)").props("outlined dense"))
         ui.label("Leave the center blank to use the image midpoint.").classes("vmi-caption")
+        with ui.expansion("Detector quadrants after rotation", icon="tune").classes("w-full vmi-abel-options"):
+            quadrant_fields = detector_quadrant_fields(lambda field, key: form_field(generation_fields, key, field))
         generation_error = error_label()
         with action_bar(spectrum_view, "Generate pBASEX spectrum", on_click=generate):
             pass
@@ -1139,11 +1188,15 @@ def build(jobs, *, status_slot, ask_agent=None):
     with theme.panel_card().classes("vmi-pes-julia"):
         theme.panel_header("Peak uncertainties", view=uncertainty_view)
         ui.label("Uses each saved FWHM window. Overlapping windows include shared signal.").classes("vmi-caption")
-        form_field(error_fields, ARCHIVE,
-                   path_input("Saved fit results (.json)", browse="file", filters=[".json"]))
+        archive_input = form_field(error_fields, ARCHIVE,
+                                   path_input("Saved fit results (.json)", browse="file", filters=[".json"]))
         ui.label("Leave blank to use the current fit. Select a file to use all peaks saved in it.").classes("vmi-caption")
         ui.label("Uncertainties and block-length diagnostics use the selected pBASEX basis. "
-                 "The fit supplies the integration windows and their coordinate settings.").classes("vmi-caption")
+                 "The fit supplies the integration windows, inversion settings, and detector quadrants.") \
+            .classes("vmi-caption")
+        fit_quadrants_label = ui.label().classes("vmi-caption")
+        archive_input.on_value_change(show_fit_quadrants)
+        show_fit_quadrants()
         mode = form_field(error_fields, "mode", ui.select(
             MODES, value="counts", label="Uncertainty input").props("outlined dense").classes("w-full"))
         with ui.column().classes("w-full").bind_visibility_from(mode, "value", lambda value: value == "shots"):

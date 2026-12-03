@@ -12,6 +12,7 @@ import numpy as np
 
 from .paths import validate_distinct_output
 from .pes import BASELINE_PARAMETERS, PeakGuess, fit_peaks, same_peak_window
+from .pes_julia import normalize_quadrants
 
 FIT_SCHEMA = "vmi-pbasex-peak-fit/1"
 ARCHIVE_SCHEMA = "vmi-pbasex-fit-archive/1"
@@ -96,13 +97,13 @@ def _validate_context(context):
             or not isinstance(shape, list) or len(shape) != 2
             or any(type(dimension) is not int or dimension < 1 for dimension in shape)):
         raise ValueError("The fit archive has invalid inversion settings or image shape.")
-    return context
+    return {**context, "inversion": {**form, "quadrants": normalize_quadrants(form.get("quadrants"))}}
 
 
 def _validate_archive(archive):
     if not isinstance(archive, dict) or archive.get("schema") != ARCHIVE_SCHEMA:
         raise ValueError("Choose a PBASEX fit results file created by the Peak fitting panel.")
-    _validate_context(archive.get("context"))
+    archive["context"] = _validate_context(archive.get("context"))
     if not isinstance(archive.get("fits"), list) or not archive["fits"]:
         raise ValueError("The fit results file contains no fits.")
     for fit in archive["fits"]:

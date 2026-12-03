@@ -14,7 +14,7 @@ import tomllib
 import h5py
 import numpy as np
 
-from .imaging.abel_methods import parse_quadrants
+from .imaging.abel_methods import QUADRANT_ORDER, parse_quadrants
 from .imaging.centering import brightest_pixel
 from .paths import GENERATED_DIR, validate_distinct_output
 
@@ -23,11 +23,18 @@ HDF5_SUFFIXES = (".h5", ".hdf5")
 INPUT_SUFFIXES = {"counts": (".npy",), "shots": HDF5_SUFFIXES}
 ROTATIONS = (0, 90, 180, 270)
 INVERSION_SETTINGS = ("alpha", "resolution", "rotation", "regularization", "center_x", "center_y")
+ALL_QUADRANTS = ",".join(QUADRANT_ORDER)
 DEFAULT_REPLICATES = 1000
 DEFAULT_CONFIDENCE = 0.95
 DEFAULT_SEED = 42
 MAX_UNIFORM_BINS = 10_000
 PBASEX_UUID = "c378d021-f22a-41a2-8b8b-18f6716cb0a9"
+
+
+def normalize_quadrants(quadrants=None):
+    """Canonical names for a post-rotation mask. Older fits used all quadrants."""
+    selected = parse_quadrants(ALL_QUADRANTS if quadrants is None else quadrants)
+    return ",".join(name for name, enabled in zip(QUADRANT_ORDER, selected, strict=True) if enabled)
 
 
 def _number(value, label, *, minimum=0, strict=False, integer=False):
@@ -92,7 +99,7 @@ def legacy_energy_grid(text):
 def analysis_options(mode, *, alpha=None, resolution=1, rotation=0, regularization=0,
                      center_x=None, center_y=None, windows=(), replicates=DEFAULT_REPLICATES,
                      confidence=DEFAULT_CONFIDENCE, block_length=1, seed=DEFAULT_SEED,
-                     e_min=None, e_max=None, delta_e=None, window_batch=1):
+                     e_min=None, e_max=None, delta_e=None, window_batch=1, quadrants=None):
     if not isinstance(mode, str) or mode not in MODES:
         raise ValueError("Choose integer counts or a shot-resolved checkpoint.")
     if rotation not in ROTATIONS or isinstance(rotation, bool):
@@ -120,7 +127,7 @@ def analysis_options(mode, *, alpha=None, resolution=1, rotation=0, regularizati
         raise ValueError("Enter at least one energy window for shot bootstrap.")
     options = dict(alpha=None if alpha is None else _number(alpha, "Alpha", strict=True),
                    rotation=int(rotation), regularization=_number(regularization, "Regularization"),
-                   center_x=center_x, center_y=center_y, windows=limits)
+                   center_x=center_x, center_y=center_y, windows=limits, quadrants=normalize_quadrants(quadrants))
     if mode == "counts":
         options["resolution"] = _number(resolution, "Bins per detector pixel", strict=True)
     else:
@@ -223,9 +230,8 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         raise ValueError("Block-length diagnostics require a shot checkpoint and a fitted peak record.")
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
         raise ValueError("Spectrum-only runs require a count image and no integration windows.")
-    if not spectrum_only and (quadrants is not None or brightest_center):
-        raise ValueError("Quadrant selection and brightest-pixel centering require a spectrum-only run.")
-    quadrant_filter = parse_quadrants(quadrants) if quadrants is not None else None
+    if not spectrum_only and brightest_center:
+        raise ValueError("Brightest-pixel centering requires a spectrum-only run.")
     extra_inputs = []
     archived_inversion = None
     if fit_record:
@@ -245,8 +251,12 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
                     option = "--" + key.replace("_", "-")
                     raise ValueError(f"{option} conflicts with the saved fit calibration or inversion settings.")
                 settings[key] = saved
+            saved_quadrants = normalize_quadrants(archived_inversion.get("quadrants"))
+            if quadrants is not None and normalize_quadrants(quadrants) != saved_quadrants:
+                raise ValueError("--quadrants conflicts with the saved fit quadrant selection.")
+            quadrants = saved_quadrants
         extra_inputs.append(("fitted peak record", fit_record))
-    options = analysis_options(mode, **settings)
+    options = analysis_options(mode, quadrants=quadrants, **settings)
     source = input_file(source, INPUT_SUFFIXES[mode], MODES[mode].lower())
     if mode == "shots" and archived_inversion is not None:
         resolution = _number(settings["resolution"], "Bins per detector pixel", strict=True)
@@ -294,7 +304,8 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         arguments.extend((windows_file, output_kind))
         if mode == "shots":
             arguments.append(options["window_batch"])
-        elif quadrant_filter is not None and not all(quadrant_filter):
+        if options["quadrants"] != ALL_QUADRANTS:
+            quadrant_filter = parse_quadrants(options["quadrants"])
             arguments.append(",".join(str(int(selected)) for selected in quadrant_filter))
         script = Path(__file__).with_name("pes_julia_bridge.jl")
         subprocess.run([binary, "--startup-file=no", f"--project={environment}", str(script),
@@ -310,7 +321,7 @@ def main():
     parser.add_argument("basis")
     parser.add_argument("--pbasex-repo", help="Path to the local PBASEX-Julia checkout")
     parser.add_argument("--spectrum-only", action="store_true", help="Run plain pBASEX on a count image")
-    parser.add_argument("--quadrants", help="Spectrum-only detector quadrants after rotation: ur, ul, ll, lr")
+    parser.add_argument("--quadrants", help="Detector quadrants after rotation: ur, ul, ll, lr (default: all)")
     parser.add_argument("--brightest-center", action="store_true",
                         help="Use the brightest pixel if no spectrum center is supplied")
     parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
