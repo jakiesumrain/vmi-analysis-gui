@@ -14,6 +14,8 @@ import tomllib
 import h5py
 import numpy as np
 
+from .imaging.abel_methods import parse_quadrants
+from .imaging.centering import brightest_pixel
 from .paths import GENERATED_DIR, validate_distinct_output
 
 MODES = {"counts": "Integer count image", "shots": "Shot-resolved checkpoint"}
@@ -216,11 +218,14 @@ def input_file(path, suffixes, label):
 
 
 def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
-        fit_record_digest=None, block_diagnostics=False, **settings):
+        fit_record_digest=None, block_diagnostics=False, quadrants=None, brightest_center=False, **settings):
     if block_diagnostics and (mode != "shots" or not fit_record):
         raise ValueError("Block-length diagnostics require a shot checkpoint and a fitted peak record.")
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
         raise ValueError("Spectrum-only runs require a count image and no integration windows.")
+    if not spectrum_only and (quadrants is not None or brightest_center):
+        raise ValueError("Quadrant selection and brightest-pixel centering require a spectrum-only run.")
+    quadrant_filter = parse_quadrants(quadrants) if quadrants is not None else None
     extra_inputs = []
     archived_inversion = None
     if fit_record:
@@ -260,9 +265,15 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         if mode == "counts":
             with source.open("rb") as stream:
                 counts = np.load(stream, allow_pickle=False)
-            if (not isinstance(counts, np.ndarray) or counts.ndim != 2 or not counts.size or counts.dtype.kind not in "iu"
+            allowed_types = "iuf" if spectrum_only else "iu"
+            if (not isinstance(counts, np.ndarray) or counts.ndim != 2 or not counts.size
+                    or counts.dtype.kind not in allowed_types or not np.isfinite(counts).all()
                     or np.any(counts < 0) or counts.max() > 2**53):
-                raise ValueError("The count image must be a nonempty 2D array of nonnegative integers representable in Float64.")
+                description = "finite nonnegative values" if spectrum_only else "nonnegative integers"
+                raise ValueError(f"The count image must be a nonempty 2D array of {description} representable in Float64.")
+            if brightest_center and options["center_x"] is None:
+                row, col = brightest_pixel(counts)
+                options.update(center_x=col + 1, center_y=row + 1)
             with h5py.File(basis, "r") as basis_file:
                 geometry = basis_file["geometry"].asstr()[()] if "geometry" in basis_file else "quadrant"
             source = folder / "counts.bin"
@@ -283,6 +294,8 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         arguments.extend((windows_file, output_kind))
         if mode == "shots":
             arguments.append(options["window_batch"])
+        elif quadrant_filter is not None and not all(quadrant_filter):
+            arguments.append(",".join(str(int(selected)) for selected in quadrant_filter))
         script = Path(__file__).with_name("pes_julia_bridge.jl")
         subprocess.run([binary, "--startup-file=no", f"--project={environment}", str(script),
                         *map(str, arguments)], env=_julia_environment(), check=True)
@@ -297,6 +310,9 @@ def main():
     parser.add_argument("basis")
     parser.add_argument("--pbasex-repo", help="Path to the local PBASEX-Julia checkout")
     parser.add_argument("--spectrum-only", action="store_true", help="Run plain pBASEX on a count image")
+    parser.add_argument("--quadrants", help="Spectrum-only detector quadrants after rotation: ur, ul, ll, lr")
+    parser.add_argument("--brightest-center", action="store_true",
+                        help="Use the brightest pixel if no spectrum center is supplied")
     parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
     parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
     parser.add_argument("--block-diagnostics", action="store_true",

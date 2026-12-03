@@ -10,11 +10,13 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    centroid_cli_args, load_settings, options, section as _section, validate_settings,
+    ABEL_CENTER_KEYS, centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
+    validate_settings,
 )
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 from vmi_analysis.centroiding.plot_data import (ABEL_IMAGE, RAW_IMAGE, SPECTRUM_CSV,
                                                 SUMMARY_DATA, SUMMARY_PNG, TUNING_DATA, TUNING_PNG)
+from vmi_analysis.imaging.abel_methods import QUADRANT_LABELS, SYMMETRY_AXES
 
 from ..agent_panels import PanelOperation, boolean, resolve_path
 from ..shared import centroid_dir, checked_path, settings_store
@@ -23,6 +25,7 @@ from .. import theme
 from ..centroid_plots import (COLORMAPS, PLOT_HEIGHT, RESULT_COLORMAP_DEFAULTS,
                               linear_axis_limits, tuning_figure, summary_figure, plot_options)
 from ..settings import centroid_settings, storage_key, output_dir as _output_dir
+from .abel_quadrants import abel_quadrant_fields
 from .common import (JobView, REPO_ROOT, action_bar, adopt_agent_form, field_grid, file_url,
                      num_input, open_folder_button, path_input, persist, zoomable_image,
                      delete_outputs)
@@ -71,6 +74,9 @@ FIELDS = [
     ("histogram", "enable_abel", "bool", "Abel inversion"),
     ("histogram", "abel_rotation_deg", "float", "Image rotation before Abel inversion (°)"),
     ("histogram", "resolution_factor", "int", "Histogram resolution factor"),
+    ("histogram", "abel_brightest", "bool", "Use brightest pixel as center"),
+    ("histogram", "abel_center_x", "float", "Center X (histogram px)"),
+    ("histogram", "abel_center_y", "float", "Center Y (histogram px)"),
     ("energy_calibration", "alpha", "float", "α (eV/pixel²; empty = uncalibrated)"),
     ("energy_calibration", "fit_xe_4d", "bool", "Fit Xe 4d doublet → hν and α in console"),
     ("energy_calibration", "fit_min_px2", "float", "Xe fit min (pixel²; empty = auto)"),
@@ -161,6 +167,13 @@ def agent_operations():
     parameters["h5_dir"]["description"] = "Required directory containing camera HDF5 files"
     parameters["output_dir"]["description"] = "Output directory. Defaults to centroiding/vmi_output in the workspace."
     parameters["gmd_map_path"]["description"] = "Existing timestamp map required for Agent batch GMD weighting"
+    for key, coordinate in zip(ABEL_CENTER_KEYS, ("column", "row"), strict=True):
+        parameters[key]["description"] = (f"Zero-based histogram {coordinate} before rotation. "
+                                          "Set abel_brightest to false and supply both coordinates.")
+    for name, label in QUADRANT_LABELS.items():
+        parameters[f"quadrant_{name}"]["description"] = f"Use the {label.lower()} quadrant after rotation"
+    parameters["symmetry_axis"].update(choices=list(SYMMETRY_AXES),
+                                       description="Symmetry averaging for the selected detector quadrants")
     parameters["reuse_checkpoint"] = {
         "type": "boolean", "default": False,
         "description": "Allow a compatible saved checkpoint to skip detection. Applies only to batch runs.",
@@ -229,9 +242,13 @@ def _prepare_agent(_jobs, params):
         summary["Checkpoint"] = job.extra["checkpoint"]
         summary["Checkpoint policy"] = ("Reuse a compatible checkpoint if present and skip localization"
                                         if reuse else "Calculate new localizations")
+        if vmi["histogram"]["enable_abel"]:
+            summary["Abel quadrants"] = selected_quadrants(vmi["histogram"])
+            summary["Symmetry axis"] = vmi["histogram"]["symmetry_axis"]
     labels = {key: label for _, key, _, label in FIELDS}
     for group, key, _ in options():
-        if key in ("output_dir", "tuning_only", "checkpoint_file", "meta_column_gmd"):
+        if key in ("output_dir", "tuning_only", "checkpoint_file", "meta_column_gmd", "symmetry_axis") \
+                or key.startswith("quadrant_"):
             continue
         value = _section(snapshot, group)[key]
         if (key in labels and value not in (None, "")) or key in params:
@@ -277,6 +294,29 @@ def build(jobs: JobManager) -> None:
                     wid.props('hint="Align the polarization vertically. Use 0° if it is already vertical. '
                               'Positive angles rotate counterclockwise."')
 
+    def save_abel_field(widget, key):
+        widget.bind_enabled_from(widgets[("histogram", "enable_abel", "bool")], "value")
+        kind = "str" if key == "symmetry_axis" else "bool"
+        widgets[("histogram", key, kind)] = persist(widget, storage_key("histogram", key))
+        return widget
+
+    def bind_abel_center_fields():
+        enabled = widgets[("histogram", "enable_abel", "bool")]
+        brightest = widgets[("histogram", "abel_brightest", "bool")]
+        brightest.bind_enabled_from(enabled, "value")
+        coordinates = [widgets[("histogram", key, "float")] for key in ABEL_CENTER_KEYS]
+
+        def update_coordinates(_=None):
+            for field in coordinates:
+                field.set_enabled(enabled.value and not brightest.value)
+
+        for field, axis in zip(coordinates, ("column", "row"), strict=True):
+            field.min = 0
+            field.props(f'hint="Zero-based {axis} before rotation"')
+        enabled.on_value_change(update_coordinates)
+        brightest.on_value_change(update_coordinates)
+        update_coordinates()
+
     section_toggle_props = 'header-class="vmi-section-toggle text-primary" expand-icon-class="text-primary"'
     with theme.panel_card():
         render_fields("vmi_picasso", "Paths and detection")
@@ -284,6 +324,8 @@ def build(jobs: JobManager) -> None:
             render_fields("vmi_picasso", advanced=True)
         render_fields("processing", "Processing")
         render_fields("histogram", "Histogram")
+        bind_abel_center_fields()
+        abel_quadrant_fields(save_abel_field)
         with ui.expansion("Energy Calibration", icon="show_chart") \
                 .classes("w-full").props(section_toggle_props):
             ui.label("E = α × r². Intensity is unchanged. Leave α empty for pixel². Xe fitting reports "
@@ -369,7 +411,7 @@ def _save(widgets) -> bool:
             elif (v is None or v == "") and section == "energy_calibration":
                 sec[key] = None
             elif (v is None or v == "") and key in ("tuning_frame_index", "mask_center_x",
-                                                   "mask_center_y", "mask_radius"):
+                                                   "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS):
                 sec[key] = None
             else:
                 sec[key] = (int(v or 0) if kind == "int"

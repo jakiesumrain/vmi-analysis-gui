@@ -4,17 +4,17 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import h5py
 
 from vmi_analysis import shot_covariance as scan
 from vmi_analysis.gui.panels.shot_covariance import (
-    NUMBERS, control_histogram_figure, covariance_figure, energy_cut_figure, energy_map_figures,
-    find_saved_scan, pair_positions, yield_figure,
+    NUMBERS, TOF_NUMBERS, control_histogram_figure, covariance_figure, energy_cut_figure, energy_map_figures,
+    find_saved_scan, pair_positions, scan_job, yield_figure,
 )
-from vmi_analysis.gui.panels import shot_pairing
+from vmi_analysis.gui.panels import shot_covariance as panel, shot_pairing
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
 from vmi_analysis.ion_acquisition import PREFIX
 from vmi_analysis.ion_pipeline import PositionData
@@ -22,6 +22,91 @@ from vmi_analysis.shot_pairing import CameraFrame, ShotPairs, pair_shots
 
 
 class ShotCovarianceTests(unittest.TestCase):
+    def test_backend_selector_switches_options_in_both_panels(self):
+        from nicegui import Client, ui
+
+        manager = Mock()
+        manager.jobs.return_value = []
+        for tof_map in (False, True):
+            with self.subTest(tof_map=tof_map):
+                client = Client(ui.page("/_test_covariance_backend"))
+                self.addCleanup(client.delete)
+                store = {}
+                with client, patch("vmi_analysis.gui.shared.settings_store", return_value=store):
+                    panel.build(manager, tof_map=tof_map)
+                    fields = {getattr(element, "label", None): element for element in client.elements.values()}
+                    backend = fields["Inversion backend"]
+                    basis = fields["pBASEX basis (.h5)"].parent_slot.parent
+                    method = fields["PyAbel method"].parent_slot.parent
+                    self.assertEqual(backend.value, "pbasex")
+                    self.assertTrue(basis.visible)
+                    self.assertFalse(method.visible)
+                    backend.value = "pyabel"
+                    self.assertFalse(basis.visible)
+                    self.assertTrue(method.visible)
+                    key = "tof_energy_covariance" if tof_map else "shot_covariance"
+                    self.assertEqual(store[f"{key}.electron_backend"], "pyabel")
+
+    def test_both_pyabel_jobs_skip_julia_and_basis_requirements(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            ion, electron = root / "ion", root / "electron"
+            (ion / "Tr185p5_ion").mkdir(parents=True)
+            camera = electron / "185p5_ele"
+            camera.mkdir(parents=True)
+            (camera / "RAW-fixture.h5").touch()
+            values = {key: default for key, (_, default) in (NUMBERS | TOF_NUMBERS).items()}
+            values.update(ion=str(ion), electron=str(electron), output=str(root / "out"),
+                          electron_backend="pyabel", rotation=90, pattern="*.h5", dataset="raw/data",
+                          subtract_background=False, abel_method="three_point", symmetry_axis="both",
+                          q0=False, q1=True, q2=False, q3=False)
+            with patch("vmi_analysis.gui.panels.shot_covariance.julia_executable",
+                       side_effect=AssertionError("PyAbel requested Julia")):
+                for tof_map in (False, True):
+                    with self.subTest(tof_map=tof_map):
+                        job = scan_job(values, tof_map=tof_map)
+                        settings = json.loads(job.stages[1].cmd[-1])
+                        self.assertEqual(settings["electron_backend"], "pyabel")
+                        self.assertEqual(settings["abel_method"], "three_point")
+                        self.assertEqual(settings["quadrants"], [0, 1, 0, 0])
+                        self.assertNotIn("basis", settings)
+                        self.assertNotIn("repo", settings)
+
+    def test_electron_yield_backend_dispatch_preserves_successful_shot_ids(self):
+        import pandas as pd
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "camera.h5"
+            pd.DataFrame({"x": [12., 13., 10.], "y": [7., 5., 10.], "frame": [2, 0, 2]}).to_hdf(
+                raw, key="localizations", format="table")
+            with h5py.File(raw, "a") as file:
+                write_frame_roster(file, [(raw, i) for i in range(4)], [PROCESSED, FAILED, PROCESSED, PROCESSED])
+            settings = dict(resolution=1, center_x=10, center_y=10, alpha=.4, rotation=90,
+                            quadrants=[0, 1, 0, 0], symmetry_axis="both", electron_backend="pyabel")
+            camera = {"path": str(raw), "camera_shape": [21, 21]}
+            with patch.object(scan, "julia_runtime", side_effect=AssertionError("PyAbel requested Julia")):
+                ids, yields = scan.electron_yields(camera, root, settings, [(0, 14), (15, 22)])
+                matched_ids, matched_yields = scan.electron_yields(
+                    camera, root, settings, [(0, 14), (15, 22)], selected_shots=[3, 0])
+            np.testing.assert_array_equal(ids, [0, 2, 3])
+            self.assertTrue(np.any(yields[:2]))
+            np.testing.assert_array_equal(yields[-1], [0, 0])
+            np.testing.assert_array_equal(matched_ids, [3, 0])
+            np.testing.assert_array_equal(matched_yields, yields[[2, 0]])
+
+            def julia(command, **kwargs):
+                self.assertEqual(command[8:11], ["90", "12", "0,1,0,0"])
+                np.savetxt(command[6], [[0, 5], [2, 7], [3, 0]], delimiter=",")
+
+            legacy = dict(settings, basis="basis.h5", repo="PBASEX-Julia", reg=12)
+            del legacy["electron_backend"]
+            with patch.object(scan, "julia_runtime", return_value=("julia", "project")), \
+                    patch.object(scan.subprocess, "run", side_effect=julia):
+                ids, yields = scan.electron_yields(camera, root, legacy, [(0, 14)])
+            np.testing.assert_array_equal(ids, [0, 2, 3])
+            np.testing.assert_array_equal(yields[:, 0], [5, 7, 0])
+
     def test_pairing_panel_restores_edited_inputs(self):
         from nicegui import Client, ui
 
@@ -315,6 +400,16 @@ class ShotCovarianceTests(unittest.TestCase):
             self.assertEqual(result.ion_numbers[result.ion_index[selected]].tolist(), [120 + i for i in expected])
             self.assertTrue(paired_ids[0] > paired_ids[-1])
             np.testing.assert_array_equal(yields[:, 0], paired_ids * 2)
+
+            with patch.object(scan, "electron_yields", return_value=(paired_ids, yields)) as project:
+                _, pyabel_selected, pyabel_ids, pyabel_yields = scan.matched_camera_yields(
+                    ion, root, {"gmd_shift": -1, "electron_backend": "pyabel"}, [(0, 15)]
+                )
+            self.assertLess(len(paired_ids), len(ids))
+            np.testing.assert_array_equal(project.call_args.kwargs["selected_shots"], paired_ids)
+            np.testing.assert_array_equal(pyabel_selected, selected)
+            np.testing.assert_array_equal(pyabel_ids, paired_ids)
+            np.testing.assert_array_equal(pyabel_yields, yields)
 
     def test_uniform_timestamps_cannot_disambiguate_a_frame_shift(self):
         from vmi_analysis.shot_pairing import _match_clocks

@@ -10,10 +10,11 @@ from nicegui import run, ui
 import plotly.graph_objects as go
 
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS
 from vmi_analysis.ion_pipeline import positions
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, input_file, julia_executable, pbasex_repo_path
 from vmi_analysis.shot_covariance import (
-    COVARIANCE_KEYS, ENERGY_CSV, ENERGY_FIELDS, YIELD_REFERENCE_4D, YIELD_REFERENCE_GMD2,
+    COVARIANCE_KEYS, ELECTRON_BACKENDS, ENERGY_CSV, ENERGY_FIELDS, YIELD_REFERENCE_4D, YIELD_REFERENCE_GMD2,
     YIELD_SERIES, energy_windows, four_d_windows, restore_standard_errors, saved_yields, validate_energy_coverage, windows_for,
     yields_at_reference,
 )
@@ -64,6 +65,14 @@ TOF_NUMBERS = {
 }
 
 
+def inversion_label(cfg):
+    backend = cfg.get("electron_backend", "pbasex")
+    label = ELECTRON_BACKENDS[backend]
+    if backend == "pyabel":
+        label += f" · {ABEL_METHODS[cfg.get('abel_method', 'hansenlaw')]}"
+    return label
+
+
 def pair_positions(ions, electrons):
     def index(entries):
         result = {}
@@ -84,9 +93,13 @@ def pair_positions(ions, electrons):
 
 def scan_job(values, *, tof_map=False):
     if shared.SERVER:
-        raise ValueError("The Julia pBASEX workflow requires a local server.")
+        raise ValueError("The covariance workflow requires a local server.")
+    backend = values.get("electron_backend", "pbasex")
+    if backend not in ELECTRON_BACKENDS:
+        raise ValueError("Choose a supported electron inversion backend.")
     paths = {}
-    for key in ("ion", "electron", "output", "basis", "repo"):
+    julia_inputs = ("basis", "repo") if backend == "pbasex" else ()
+    for key in ("ion", "electron", "output", *julia_inputs):
         if not values.get(key) or not values[key].strip():
             raise ValueError(f"Choose the {key} path.")
         paths[key] = shared.checked_path(values[key].strip(), write=key == "output")
@@ -94,15 +107,22 @@ def scan_job(values, *, tof_map=False):
         raise ValueError("Choose two existing scan roots.")
     if paths["output"].exists() and not paths["output"].is_dir():
         raise ValueError("Choose a directory for the covariance results.")
-    julia_executable()
     cfg = luna_settings(values)
-    cfg.update(repo=str(pbasex_repo_path(paths["repo"])),
-               basis=str(input_file(paths["basis"], HDF5_SUFFIXES, "pBASEX basis")),
-               subtract_background=values["subtract_background"], rotation=values["rotation"])
+    cfg.update(electron_backend=backend, subtract_background=values["subtract_background"],
+               rotation=values["rotation"])
+    if backend == "pbasex":
+        julia_executable()
+        cfg.update(repo=str(pbasex_repo_path(paths["repo"])),
+                   basis=str(input_file(paths["basis"], HDF5_SUFFIXES, "pBASEX basis")))
+    else:
+        cfg.update(abel_method=values.get("abel_method", "hansenlaw"),
+                   symmetry_axis=values.get("symmetry_axis", "none"))
     cfg["quadrants"] = [int(values.get(f"q{i}", True)) for i in range(4)]
     if not any(cfg["quadrants"]):
         raise ValueError("Select at least one detector quadrant.")
     for key, (label, _) in (TOF_NUMBERS if tof_map else NUMBERS).items():
+        if key == "reg" and backend == "pyabel":
+            continue
         if key.startswith(("left_", "right_")) and not cfg["subtract_background"]:
             continue
         cfg[key] = integer(values[key], label) if key in INTEGERS else number(values[key])
@@ -113,7 +133,7 @@ def scan_job(values, *, tof_map=False):
         windows = windows_for(cfg) + energy_windows(cfg)
         if not 0 <= cfg["tof_min"] < cfg["tof_max"]:
             raise ValueError("Enter increasing Xe⁺ TOF bounds in ns.")
-    if min(cfg["center_x"], cfg["center_y"], cfg["reg"], cfg["gradient"], cfg["limit"], cfg["seed"]) < 0:
+    if min(cfg["center_x"], cfg["center_y"], cfg.get("reg", 0), cfg["gradient"], cfg["limit"], cfg["seed"]) < 0:
         raise ValueError("Center, regularization, gradient, delay limit and seed must be nonnegative.")
     if cfg["rotation"] not in (0, 90, 180, 270) or cfg["alpha"] <= 0 or cfg["resolution"] < 1:
         raise ValueError("Choose a quarter-turn rotation and positive calibration and histogram resolution.")
@@ -133,7 +153,7 @@ def scan_job(values, *, tof_map=False):
     prefix = TOF_RUN_PREFIX if tof_map else RUN_PREFIX
     output = paths["output"] / f"{prefix}{paths['ion'].name}-{job.id}"
     cache = paths["output"] / "electron-delay-checkpoints" / paths["electron"].name
-    job.reads = [str(paths[k]) for k in ("ion", "electron", "basis", "repo")]
+    job.reads = [str(paths[k]) for k in ("ion", "electron", *julia_inputs)]
     job.writes = [str(output)]
     job.extra.update(output=str(output), settings=cfg)
     snapshot = centroid_settings()
@@ -143,6 +163,7 @@ def scan_job(values, *, tof_map=False):
     vmi.update(box_size=cfg["box"], min_net_gradient=cfg["gradient"], h5_pattern=pattern,
                h5_dataset=values["dataset"].strip())
     vmi["processing"].update(frame_limit=0, tuning_only=False)
+    vmi["histogram"]["enable_abel"] = False
     vmi["gmd"]["enable_gmd_weighting"] = False
     command = [sys.executable, "-m", "vmi_analysis.tof_energy_covariance"] if tof_map else MODULE
     for delay, ion, electron in pairs:
@@ -282,7 +303,8 @@ def energy_cut_figure(rows, *, show_sigma=True, show_interval=False):
 def yield_figure(rows, cfg, mode, low_band, ion_unit, *, show_sigma=True, show_interval=False):
     positions = [float(row["delay_mm"]) for row in rows]
     names = ("Xe⁺", f"{low_band[0]:g}–{low_band[1]:g} eV electrons")
-    units = (f"{ion_unit}/shot", "fitted yield/shot")
+    electron_unit = "integrated yield" if cfg.get("electron_backend") == "pyabel" else "fitted yield"
+    units = (f"{ion_unit}/shot", f"{electron_unit}/shot")
     context = [[float(row["delay_ps"]), int(row["matched"])] for row in rows]
     fig = go.Figure()
     for index, (series, name, unit) in enumerate(zip(YIELD_SERIES, names, units, strict=True)):
@@ -432,9 +454,10 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
 
             theme.form_section("Adjusted mean yields")
             ui.label("Each delay's linear fit is evaluated at the same reference values.").classes("vmi-caption")
+            band_unit = "integrated yield units" if cfg.get("electron_backend") == "pyabel" else "fitted units"
             with field_grid():
                 gmd2 = num_input("Reference GMD2 (nA)", YIELD_REFERENCE_GMD2, step="any")
-                band = num_input("Reference 4d yield (fitted units)", YIELD_REFERENCE_4D, step="any")
+                band = num_input(f"Reference 4d yield ({band_unit})", YIELD_REFERENCE_4D, step="any")
             warning = ui.label("Enter two finite reference values. The plot shows the last valid pair."
                                ).classes("vmi-caption text-negative").props("role=status")
             warning.set_visibility(False)
@@ -450,7 +473,7 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
             )
 
             def reference_caption():
-                return f"GMD2 {reference[0]:g} nA · 4d yield {reference[1]:g} fitted units"
+                return f"GMD2 {reference[0]:g} nA · 4d yield {reference[1]:g} {band_unit}"
 
             slides.append(("Adjusted mean yields", reference_caption, adjusted_chart))
 
@@ -461,9 +484,9 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
             gmd_chart = covariance_plot(control_histogram_figure(histograms["gmd2"], "GMD2 (nA)",
                                                                 gmd2.value, SERIES_COLORS[0]),
                                         x_unit="nA", default_height=350)
-            band_chart = covariance_plot(control_histogram_figure(histograms["4d"], "4d yield (fitted units)",
+            band_chart = covariance_plot(control_histogram_figure(histograms["4d"], f"4d yield ({band_unit})",
                                                                  band.value, SERIES_COLORS[1]),
-                                         x_unit="fitted units", default_height=350)
+                                         x_unit=band_unit, default_height=350)
             slides.extend((("GMD2 distribution", reference_caption, gmd_chart),
                            ("4d yield distribution", reference_caption, band_chart)))
 
@@ -622,9 +645,11 @@ def render_results(output, rows, cfg):
     theme.form_section("Partial covariance by delay")
     low, band, *_ = windows_for(cfg)
     ion_unit = "pixel hits" if cfg["source"] == "pixels" else "clustered arrivals"
-    caption = (f"Low electrons {low[0]:g}–{low[1]:g} eV · 4d control {band[0]:g}–{band[1]:g} eV"
+    caption = (f"{inversion_label(cfg)} · Low electrons {low[0]:g}–{low[1]:g} eV · "
+               f"4d control {band[0]:g}–{band[1]:g} eV"
                + (" above local continuum" if cfg["subtract_background"] else " including continuum"))
-    ui.label(f"{caption} · Units of covariance are {ion_unit} × fitted electron yield.").classes("vmi-caption")
+    electron_unit = "integrated" if cfg.get("electron_backend") == "pyabel" else "fitted"
+    ui.label(f"{caption} · Covariance units are {ion_unit} × {electron_unit} electron yield.").classes("vmi-caption")
     sigma, interval = uncertainty_fields(cfg["replicates"], show_sigma=False, show_interval=True)
     sigma_status = ui.label("").classes("vmi-caption").props("role=status")
     sigma_status.set_visibility(False)
@@ -680,7 +705,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
                "Measure shot-to-shot Xe⁺ and electron yield covariance at each delay.")
     theme.panel_header(job_name, summary, view=view)
     if shared.SERVER:
-        ui.label("This pBASEX panel runs on a local server.").classes("vmi-caption")
+        ui.label("This covariance panel runs on a local server.").classes("vmi-caption")
         return
     fields = {}
     store = shared.settings_store()
@@ -728,7 +753,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
         else:
             numbers("tof_min", "tof_max", "gmd_shift")
         ui.label("GMD2 row j belongs to ion frame j + shift within its acquisition. "
-                 "Electron and ion shots pair in acquisition order.").classes("vmi-caption")
+                 "Electron and ion shots are matched by hardware timestamps.").classes("vmi-caption")
         options_form(save, default_source="clusters")
         theme.form_section("Electron centroiding")
         with field_grid():
@@ -737,9 +762,11 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
         numbers("box", "gradient")
         ui.label("Other detection settings come from Centroiding. Matching checkpoints in the output "
                  "directory are reused.").classes("vmi-caption")
-        theme.form_section("Electron pBASEX inversion")
+        theme.form_section("Electron inversion")
+        backend = save(ui.select(ELECTRON_BACKENDS, value="pbasex", label="Inversion backend")
+                       .classes("w-full").props("outlined dense"), "electron_backend")
         sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
-        with field_grid():
+        with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
             save(path_input("pBASEX basis (.h5)", store.get("pes_julia.basis", ""), browse="file",
                             filters=list(HDF5_SUFFIXES)), "basis")
             save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
@@ -751,8 +778,18 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
                 saved_key = "pes_julia.regularization" if key == "reg" else "pes_julia.alpha"
                 if store.get(saved_key) is not None:
                     value = store[saved_key]
-                save(num_input(label, value, step="any"), key)
+                field = save(num_input(label, value, step="any"), key)
+                if key == "reg":
+                    field.bind_visibility_from(backend, "value", lambda value: value == "pbasex")
             save(ui.select([0, 90, 180, 270], value=90, label="Rotation (° CCW)").props("outlined dense"), "rotation")
+        with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pyabel"):
+            save(ui.select(ABEL_METHODS, value="hansenlaw", label="PyAbel method")
+                 .props("outlined dense"), "abel_method")
+            save(ui.select({"none": "None (independent quadrants)", "vertical": "Vertical axis",
+                            "horizontal": "Horizontal axis", "both": "Both axes"},
+                           value="none", label="PyAbel symmetry axis").props("outlined dense"), "symmetry_axis")
+        ui.label("PyAbel inverts each shot separately and keeps signed energy-window yields.") \
+            .classes("vmi-caption").bind_visibility_from(backend, "value", lambda value: value == "pyabel")
         with ui.expansion("Detector quadrants after rotation", icon="tune").classes("w-full"), field_grid(4):
             for i, name in enumerate(("Upper right", "Upper left", "Lower left", "Lower right")):
                 save(ui.checkbox(f"{name} (Q{i})", value=True), f"q{i}")

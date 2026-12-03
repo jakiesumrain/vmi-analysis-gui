@@ -153,8 +153,10 @@ def run_position(folder, output, delay, settings):
     total = len(pairs.ion_numbers)
     metadata.update(ion_folder=folder.name, electron_folder=output.name, delay_mm=delay,
                     delay_ps=(delay - settings["zero_mm"]) / MM_PER_PS, total=total, processed=len(ids),
-                    timing_pairs=pairs.timing_count,
+                    timing_pairs=pairs.timing_count, electron_backend=settings.get("electron_backend", "pbasex"),
                     settings_json=json.dumps(settings))
+    if metadata["electron_backend"] == "pyabel":
+        metadata["abel_method"] = settings.get("abel_method", "hansenlaw")
     print(f"{delay:g} mm: {len(matched)}/{total} complete, usable shots "
           f"from {pairs.timing_count} ion–camera timestamp pairs. "
           f"Calculating {counts.shape[1]} × {electron.shape[1]} covariance cells.", flush=True)

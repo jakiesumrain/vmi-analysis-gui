@@ -115,8 +115,9 @@ function main(args)
             origin = something(center, (cols ÷ 2 + 1, rows ÷ 2 + 1))
             turns = mod(settings.rotation ÷ 90, 4)
             grid = rotated_grid(size(counts), origin, turns)
+            quadrants = length(args) >= 16 ? (; quadrant_filter=parse.(Int, split(args[16], ','))) : (;)
             pbasex(iszero(turns) ? counts : rotl90(counts, turns);
-                   basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false)
+                   basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
         elseif kind == "peaks"
             pbasex_counts(counts; settings..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
         else

@@ -88,6 +88,24 @@ class JuliaPESBridgeTests(unittest.TestCase):
                 pes_julia.run("shots", source, self.basis, self.output)
         launch.assert_not_called()
 
+    def test_spectrum_only_accepts_weighted_histogram_and_selected_quadrants(self):
+        counts = np.array([[.5, 1., 8.25], [3., 4., 5.]])
+        source = self.root / "weighted.npy"
+        np.save(source, counts)
+
+        def julia(command, *, check, env):
+            mode, data, _, output, *options = command[4:]
+            self.assertEqual(mode, "counts")
+            self.assertEqual(options[2:5], ["90", "3", "1"])  # rotation and brightest (column, row)
+            self.assertEqual(options[10:], ["spectrum", "0,1,1,0"])
+            np.testing.assert_array_equal(np.fromfile(data, dtype=np.float64).reshape(counts.shape, order="F"), counts)
+            Path(output).write_text("completed", encoding="utf-8")
+
+        with patch.object(pes_julia.subprocess, "run", side_effect=julia):
+            pes_julia.run("counts", source, self.basis, self.output, spectrum_only=True,
+                          quadrants="ul,ll", brightest_center=True, rotation=90)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "completed")
+
     def test_uniform_grid_validates_exact_coverage_and_migrates_adjacent_windows(self):
         self.assertEqual(pes_julia.uniform_windows(30000, 40000, 1000)[-1], (39000, 40000))
         with self.assertRaisesRegex(ValueError, "whole multiple"):
