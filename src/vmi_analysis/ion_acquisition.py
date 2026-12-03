@@ -13,10 +13,16 @@ SCHEMA = "vmi-luna-segments-1"
 
 
 def read_timing(path):
+    wall, tdc, _ = read_frame_timing(path)
+    return wall, tdc
+
+
+def read_frame_timing(path):
+    """Read wall time in ns, the TDC1 rising-edge tick, and GMD2 in nA."""
     raw = path.read_bytes()
     if len(raw) < PREFIX.size:
         raise ValueError(f"{path.name} has an incomplete acquisition header.")
-    sec, ns, _, _ = PREFIX.unpack_from(raw)
+    sec, ns, _, gmd2 = PREFIX.unpack_from(raw)
     if not 0 <= ns < 10**9 or (len(raw) - PREFIX.size) % 8:
         raise ValueError(f"Invalid TPX3 acquisition header or packet length in {path.name}.")
     words = np.frombuffer(raw, dtype="<u8", offset=PREFIX.size)
@@ -27,7 +33,7 @@ def read_timing(path):
     coarse = (word >> 12) & 0xFFFFFFFF
     fine = ((((word >> 5) & 0xF) - 1) << 9) // 12
     tdc = coarse * 250_000 + ((word & 0xE00) | (fine & 0x1FF)) * (250_000 / 4096)
-    return sec * 10**9 + ns, tdc
+    return sec * 10**9 + ns, tdc, gmd2 * 1e9
 
 
 def acquisition_splits(wall_ns, tdc_ticks):

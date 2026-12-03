@@ -10,6 +10,7 @@ from vmi_analysis import tof_energy_covariance as scan
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.ion_pipeline import PositionData
 from vmi_analysis.shot_covariance import partial_covariance
+from vmi_analysis.shot_pairing import CameraFrame, ShotPairs
 
 
 class TofEnergyCovarianceTests(unittest.TestCase):
@@ -51,8 +52,14 @@ class TofEnergyCovarianceTests(unittest.TestCase):
             rng = np.random.default_rng(55)
             yields = rng.random((6, 6))
             gmd = np.array([1., 4., 2., 1., np.nan, 3.])
-            with patch.object(scan, "matched_camera_yields", return_value=(ids, yields, ids + 9, range(6))) as camera, \
-                    patch.object(scan, "decode_ion_shots", return_value=(position, gmd, np.zeros(6))) as ion:
+            kept = np.isfinite(gmd)
+            indices = ids[kept]
+            frames = tuple(CameraFrame(root / "raw.h5", i, i + 10) for i in ids)
+            pairs = ShotPairs(ids + 9, np.zeros(6), frames, indices, indices, indices,
+                              gmd[kept], np.zeros(len(indices)), 6)
+            with patch.object(scan, "matched_camera_yields",
+                              return_value=(pairs, np.arange(len(indices)), indices, yields[kept])) as camera, \
+                    patch.object(scan, "decode_ion_shots", return_value=position) as ion:
                 scan.run_position(root / "ion185", destination, 185, settings)
             self.assertEqual(ion.call_count, 1)
             self.assertEqual(camera.call_args.args[-1], [(22, 28), (20, 22), (28, 30),
@@ -61,8 +68,9 @@ class TofEnergyCovarianceTests(unittest.TestCase):
             with h5py.File(path, "r") as file:
                 shots = file["shots"]
                 np.testing.assert_array_equal(shots["ion_frame"], [9, 10, 11, 12, 14])
+                np.testing.assert_array_equal(shots["gmd2_frame"], shots["ion_frame"][:])
+                np.testing.assert_array_equal(shots["camera_counter"], [10, 11, 12, 13, 15])
                 np.testing.assert_array_equal(shots["tof_counts"], [[1, 1], [0, 1], [0, 0], [0, 0], [1, 0]])
-                kept = np.isfinite(gmd)
                 np.testing.assert_allclose(shots["electron_yields"], yields[kept, 3:])
                 np.testing.assert_allclose(shots["4d_yield"], yields[kept, 0] - 1.5 * (yields[kept, 1] + yields[kept, 2]))
                 self.assertEqual(file.attrs["matched"], 5)

@@ -14,7 +14,11 @@ from vmi_analysis.gui.panels.shot_covariance import (
     NUMBERS, control_histogram_figure, covariance_figure, energy_cut_figure, energy_map_figures,
     find_saved_scan, pair_positions, yield_figure,
 )
+from vmi_analysis.gui.panels.shot_pairing import alignment_rows
+from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
+from vmi_analysis.ion_acquisition import PREFIX
 from vmi_analysis.ion_pipeline import PositionData
+from vmi_analysis.shot_pairing import CameraFrame, ShotPairs, pair_shots
 
 
 class ShotCovarianceTests(unittest.TestCase):
@@ -157,25 +161,26 @@ class ShotCovarianceTests(unittest.TestCase):
             out = root/"185p5_ele"
             ion.mkdir()
             out.mkdir()
-            (out/"checkpoint.json").write_text('{"acquisition_frames": 10}', encoding="utf-8")
             (root/"185p5_gmd").mkdir()
             self.assertEqual(pair_positions(root, root), [(185.5, ion, out)])
-            for i in range(10, 20):
-                (ion/f"test_frame_{i}.tpx3").touch()
             position = PositionData(185.5, np.array([9399., 9400., 10500., 10501.]),
                                     np.array([0, 0, 0, 1]), np.arange(10.), [5, 5])
-            ids = np.array([0, 1, 3, 4, 5, 6, 7, 8, 9])
+            ids = np.array([0, 1, 3, 5, 6, 7, 8])
+            frames = tuple(CameraFrame(root / "camera.h5", i, i) for i in range(10))
+            pairs = ShotPairs(np.arange(10, 20), np.repeat([0, 1], 5), frames,
+                              ids, ids, ids + 1, position.gmd2_na[ids + 1], np.zeros(len(ids)), 10)
             bands = np.column_stack((ids**2, ids**3, ids+1, ids+1, ids**2/4, 3*ids**2/4))
             cfg = {k: v for k, (_, v) in NUMBERS.items()}
             cfg.update(subtract_background=True, source="clusters", replicates=50, map_energy_max=2)
-            with patch.object(scan, "electron_yields", return_value=(ids, bands)) as projection, patch.object(
+            with patch.object(scan, "matched_camera_yields",
+                              return_value=(pairs, np.arange(len(ids)), ids, bands)) as projection, patch.object(
                     scan, "decode", return_value=position):
                 scan.run_position(ion, out, 185.5, cfg)
             self.assertEqual(projection.call_args.args[-1][-2:], [(0., 1.), (1., 2.)])
             with (out/"shots.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual([int(r["ion_frame"]) for r in rows], (ids+10).tolist())
-            self.assertEqual([r["ion_frame"] for r in rows if r["included"] == "0"], ["14", "19"])
+            self.assertTrue(all(r["included"] == "1" for r in rows))
             self.assertEqual(int(rows[0]["xe_gate_count"]), 2)
             self.assertEqual(int(rows[1]["xe_gate_count"]), 0)
             self.assertEqual(float(rows[0]["4d_control"]), -3.)
@@ -214,45 +219,82 @@ class ShotCovarianceTests(unittest.TestCase):
                 self.assertEqual(figure.layout.xaxis.title.text, "Delay time (ps)")
             self.assertEqual(maps[0].layout.coloraxis, maps[1].layout.coloraxis)
             self.assertEqual(list(energy_cut_figure(bins).data[0].x), [.5, 1.5])
-            (ion/"test_frame_12.tpx3").unlink()
-            with self.assertRaisesRegex(ValueError, "pairing requires"):
-                scan.ion_frames(ion)
 
-    def test_repeated_camera_runs_use_the_unique_coincident_run_and_original_ids(self):
+    def test_hardware_pairing_survives_gaps_reordered_files_and_camera_restarts(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            roster = root/"roster.h5"
-            manifest = root/"checkpoint.json"
-            camera = {"path": str(roster), "acquisition_frames": 8}
-            manifest.write_text(json.dumps(camera), encoding="utf-8")
-            sources = []
-            for name, start in (("early", 100), ("coincident", 200)):
-                raw = root/(name + ".h5")
-                sources.extend([str(raw)] * 4)
-                with h5py.File(raw, "w") as f:
-                    f["raw/meta"] = [[i, 0, 0, start+i, 0] for i in range(4)]
-            with h5py.File(roster, "w") as f:
-                f["frame_roster/id"] = np.arange(8)
-                f["frame_roster/source_file"] = np.array(sources, dtype=h5py.string_dtype())
-                f["frame_roster/frame_in_file"] = [0, 1, 2, 3] * 2
-            paths = [root/f"test_frame_{i}.tpx3" for i in range(120, 124)]
-            for path in paths:
-                path.touch()
-            yields = np.arange(14.).reshape(7, 2)
-            ids = np.array([0, 1, 2, 3, 4, 6, 7])  # failed electron shot 5 retains its slot
-            counts = np.array([21, 22, 23, 24])
-            cfg = {k: v for k, (_, v) in NUMBERS.items()}
-            for key in scan.ENERGY_FIELDS:
-                del cfg[key]
-            cfg.update(subtract_background=False, replicates=0)
-            with (patch.object(scan, "read_timing", side_effect=[(200e9, 0), (203e9, 0)]),
-                  patch.object(scan, "electron_yields", return_value=(ids, yields)),
-                  patch.object(scan, "ion_shots", return_value=(counts, counts, np.zeros(4, dtype=int)))):
-                scan.run_position(root, root, 1.0, cfg)
-            with (root/"shots.csv").open() as f:
-                rows = list(csv.DictReader(f))
-            self.assertEqual([(int(r["electron_shot"]), int(r["ion_frame"]), int(r["xe_gate_count"]))
-                              for r in rows], [(4, 120, 21), (6, 122, 23), (7, 123, 24)])
-            with patch.object(scan, "read_timing", side_effect=[(99e9, 0), (202e9, 0)]):
-                with self.assertRaisesRegex(ValueError, "unique complete camera run"):
-                    scan.camera_run(manifest, camera, paths, "raw/meta")
+            root = Path(directory).resolve()
+            ion = root / "ion"
+            ion.mkdir()
+            slots = np.arange(24, dtype=np.int64)
+            jitter = np.random.default_rng(8).integers(-2000, 2000, size=len(slots)) * 25
+            frame_ns = slots * 100_000_000 + jitter + 100_000
+            wall_seconds = 200
+            for slot in slots[slots != 12]:
+                reading = np.nan if slot == 8 else (slot + 1) * 1e-9
+                sec, ns = divmod(wall_seconds * 10**9 + frame_ns[slot], 10**9)
+                tdc = (0x6F << 56) | ((int(frame_ns[slot]) // 25) << 12) | (1 << 5)
+                (ion / f"test_frame_{120 + slot}.tpx3").write_bytes(
+                    PREFIX.pack(sec, ns, 0, reading) + tdc.to_bytes(8, "little")
+                )
+
+            def camera_file(name, start, indices):
+                path = root / name
+                times = start * 10**9 + frame_ns[indices] + 19_000_000
+                with h5py.File(path, "w") as file:
+                    file["raw/meta"] = np.column_stack((indices,
+                        frame_ns[indices] // 25 + 50_000_000, np.zeros(len(times), dtype=np.int64),
+                        times // 10**9, times % 10**9))
+                    file.create_dataset("raw/data", shape=(len(times), 1, 1), dtype="u1")
+                return path, len(indices)
+
+            files = [
+                camera_file("a-late.h5", 200, slots[14:]),
+                camera_file("b-unrelated.h5", 100, slots),
+                camera_file("z-early.h5", 200, np.array([i for i in range(2, 14) if i != 5])),
+            ]
+            roster = root / "checkpoint.h5"
+            sources = [(file, row) for file, length in files for row in range(length)]
+            outcomes = np.full(len(sources), PROCESSED)
+            failed = sources.index((files[2][0], 1))  # camera counter 3
+            outcomes[failed] = FAILED
+            with h5py.File(roster, "w") as file:
+                write_frame_roster(file, sources, outcomes)
+            (root / "checkpoint.json").write_text(
+                json.dumps({"path": str(roster), "acquisition_frames": len(sources)}), encoding="utf-8"
+            )
+            pairs = pair_shots(ion, [file for file, _ in files], shift=-1)
+            expected = [i for i in range(2, 23) if i not in (5, 7, 11, 12)]
+            self.assertEqual(pairs.ion_numbers[pairs.ion_index].tolist(), [120 + i for i in expected])
+            self.assertEqual([pairs.camera_frames[c].counter for c in pairs.camera_index], expected)
+            self.assertEqual(pairs.ion_numbers[pairs.gmd_index].tolist(), [121 + i for i in expected])
+            np.testing.assert_allclose(pairs.gmd2_na, np.array(expected) + 2)
+            timeline, = pairs.timelines
+            by_slot = {row["slot"]: row for row in alignment_rows(pairs, timeline)}
+            self.assertEqual((by_slot[2]["ion"], by_slot[2]["counter"], by_slot[2]["source"]), (122, 2, 123))
+            self.assertTrue(by_slot[2]["first_match"])
+            self.assertEqual(by_slot[5]["ion"], 125)
+            self.assertNotIn("counter", by_slot[5])
+            self.assertNotIn("gmd", by_slot[5])
+            self.assertEqual(by_slot[12]["counter"], 12)
+            self.assertNotIn("ion", by_slot[12])
+            self.assertAlmostEqual(by_slot[13]["ion_gap"], (frame_ns[13] - frame_ns[11]) / 1e6)
+            self.assertIn("residual", by_slot[7])
+            self.assertNotIn("gmd", by_slot[7])
+
+            ids = np.flatnonzero(outcomes == PROCESSED)
+            with patch.object(scan, "electron_yields", return_value=(ids, ids[:, None] * 2)):
+                result, selected, paired_ids, yields = scan.matched_camera_yields(
+                    ion, root, {"gmd_shift": -1}, [(0, 15)]
+                )
+            expected.remove(3)
+            self.assertEqual(result.ion_numbers[result.ion_index[selected]].tolist(), [120 + i for i in expected])
+            self.assertTrue(paired_ids[0] > paired_ids[-1])
+            np.testing.assert_array_equal(yields[:, 0], paired_ids * 2)
+
+    def test_uniform_timestamps_cannot_disambiguate_a_frame_shift(self):
+        from vmi_analysis.shot_pairing import _match_clocks
+
+        time = np.arange(40) / 10
+        wall = np.rint(time * 1e9).astype(np.int64)
+        with self.assertRaisesRegex(ValueError, "multiple equally plausible"):
+            _match_clocks(wall, time, wall + 19_000_000, time)

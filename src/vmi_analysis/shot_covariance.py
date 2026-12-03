@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-from itertools import groupby
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -12,12 +11,11 @@ import h5py
 import numpy as np
 
 from .circularization.checkpoint import correct_checkpoint
-from .ion_acquisition import read_timing
-from .ion_luna import FRAME_SUFFIX, frame_order, input_files
+from .centroiding.frame_roster import PROCESSED, successful_shots
 from .ion_pipeline import MM_PER_PS
 from .ion_pipeline_backend import decode
-from .ion_tof import gmd2_by_frame
 from .pes_julia import julia_runtime, _julia_environment, uniform_windows
+from .shot_pairing import pair_shots
 
 
 COVARIANCE_KEYS = ("gmd", "gmd_4d")
@@ -161,7 +159,8 @@ def matched_shots(output, row):
     values = np.array([[float(shot[key]) for key in SHOT_VALUES] for shot in shots])
     if not np.isfinite(values).all():
         return None
-    ids, segments = np.array([(int(shot["electron_shot"]), int(shot["segment"])) for shot in shots]).T
+    id_column = "ion_frame" if "gmd2_frame" in shots[0] else "electron_shot"
+    ids, segments = np.array([(int(shot[id_column]), int(shot["segment"])) for shot in shots]).T
     return values, ids, segments
 
 
@@ -281,120 +280,86 @@ def electron_yields(camera, scratch, settings, windows):
     return roster, data[:, 1:]
 
 
-def ion_frames(folder):
-    paths = frame_order(input_files(folder))
-    if paths is None:
-        raise ValueError("Ion files need acquisition frame numbers.")
-    numbers = np.array([int(FRAME_SUFFIX.search(p.stem)[1]) for p in paths], dtype=np.int64)
-    slots = numbers - numbers[0]
-    if not np.array_equal(slots, np.arange(len(paths))):
-        raise ValueError(f"{folder.name}: acquisition-order pairing requires consecutive ion frame numbers.")
-    return paths, numbers
-
-
-def camera_run(manifest, camera, ion_paths, meta_key):
-    """Locate a complete overlapping camera run when a folder contains extra frames."""
-    n = camera["acquisition_frames"]
-    count = len(ion_paths)
-    if count == n:
-        return range(n)
-    error = f"{count} ion frames for {n} camera frames in {manifest.parent.name}."
-    with h5py.File(camera["path"]) as checkpoint:
-        roster = checkpoint["frame_roster"]
-        sources = roster["source_file"].asstr()[:]
-        if not np.array_equal(roster["id"][:], np.arange(n)):
-            raise ValueError(f"{error} The camera checkpoint needs a complete acquisition roster.")
-        local_indices = roster["frame_in_file"][:]
-    counters, times = [], []
-    for name, group in groupby(enumerate(sources), key=lambda item: item[1]):
-        indices = [i for i, _ in group]
-        with h5py.File(name) as raw:
-            meta = raw.get(meta_key)
-            if meta is None or meta.ndim != 2 or meta.shape[1] < 5 or len(meta) != len(indices):
-                raise ValueError(f"{error} Missing complete camera frame metadata in {name}.")
-            if not np.array_equal(local_indices[indices], np.arange(len(meta))):
-                raise ValueError(f"{error} Inconsistent camera frame order in {name}.")
-            counters.extend(meta[:, 0])
-            times.extend(meta[:, 3].astype(float) + meta[:, 4] * 1e-9)
-    restarts = np.flatnonzero(np.asarray(counters[1:]) == 0) + 1
-    bounds = [0, *restarts, n]
-    ion_start, ion_end = (read_timing(p)[0] * 1e-9 for p in (ion_paths[0], ion_paths[-1]))
-    overlapping = []
-    for start, stop in zip(bounds, bounds[1:]):
-        if (not np.array_equal(counters[start:stop], np.arange(stop-start))
-                or not np.all(np.diff(times[start:stop]) > 0)):
-            raise ValueError(f"{error} Camera counters or timestamps do not describe complete runs.")
-        left, right = times[start], times[stop-1]
-        overlap = min(right, ion_end) - max(left, ion_start)
-        if overlap > 0:
-            coverage = overlap / max(right - left, ion_end - ion_start)
-            overlapping.append((range(start, stop), coverage))
-    if len(overlapping) != 1 or len(overlapping[0][0]) != count or overlapping[0][1] < 0.9:
-        raise ValueError(f"{error} Cannot identify a unique complete camera run with matching shot count "
-                         "and at least 90% clock overlap. Check acquisition metadata.")
-    selected, coverage = overlapping[0]
-    print(f"Paired camera shots {selected.start}–{selected.stop-1} from {Path(sources[selected.start]).name} "
-          f"through {Path(sources[selected.stop-1]).name} ({coverage:.1%} acquisition overlap).", flush=True)
-    return selected
-
-
-def decode_ion_shots(folder, delay, output, settings, total_frames):
+def decode_ion_shots(folder, delay, output, settings, pairs):
     position = decode(folder, delay, output, dict(settings, keep_dumps=False))
-    if len(position.gmd2_na) != total_frames:
-        raise ValueError("Ion frame count changed during decoding.")
-    lengths = position.segment_lengths
-    gmd = gmd2_by_frame(position.gmd2_na, np.cumsum([0, *lengths]), settings["gmd_shift"])
-    return position, gmd, np.repeat(np.arange(len(lengths)), lengths)
-
-
-def ion_shots(folder, delay, output, settings, total_frames):
-    position, gmd, segments = decode_ion_shots(folder, delay, output, settings, total_frames)
-    gate = (position.tof_ns >= settings["tof_min"]) & (position.tof_ns <= settings["tof_max"])
-    counts = np.bincount(position.frame_index[gate], minlength=total_frames)
-    return counts, gmd, segments
+    segments = np.repeat(np.arange(len(position.segment_lengths)), position.segment_lengths)
+    if (len(position.gmd2_na) != len(pairs.ion_numbers) or not np.array_equal(segments, pairs.ion_segment)
+            or not np.array_equal(position.gmd2_na[pairs.gmd_index], pairs.gmd2_na)):
+        raise ValueError("Ion frames or GMD2 readings changed during decoding.")
+    return position
 
 
 def matched_camera_yields(folder, output, settings, windows):
     manifest = output / "checkpoint.json"
     camera = json.loads(manifest.read_text(encoding="utf-8"))
-    paths, numbers = ion_frames(folder)
-    run = camera_run(manifest, camera, paths, settings.get("camera_meta", "raw/meta"))
+    with h5py.File(camera["path"], "r") as file:
+        processed = successful_shots(file)
+        roster = file["frame_roster"]
+        sources = roster["source_file"].asstr()[:]
+        rows = roster["frame_in_file"][:]
+        ids = roster["id"][:]
+        status = roster["status"][:]
+    lookup = {(Path(source).resolve(), int(row)): (int(shot), int(outcome))
+              for source, row, shot, outcome in zip(sources, rows, ids, status, strict=True)}
+    if len(lookup) != len(ids) or len(ids) != camera["acquisition_frames"]:
+        raise ValueError("The camera checkpoint needs a complete acquisition roster.")
+
+    pairs = pair_shots(folder, sources, shift=settings["gmd_shift"],
+                       meta_key=settings.get("camera_meta", "raw/meta"),
+                       data_key=settings.get("camera_dataset", "raw/data"))
+    raw_keys = {(frame.file, frame.row) for frame in pairs.camera_frames}
+    if raw_keys != lookup.keys():
+        raise ValueError("Raw camera frames differ from the checkpoint acquisition roster.")
+    camera_keys = [(pairs.camera_frames[c].file, pairs.camera_frames[c].row) for c in pairs.camera_index]
+    paired_ids = np.array([lookup[key][0] for key in camera_keys], dtype=np.int64)
+    selected = np.flatnonzero([lookup[key][1] == PROCESSED for key in camera_keys])
+    if not len(selected):
+        return pairs, selected, paired_ids[selected], np.empty((0, len(windows)))
+
     with TemporaryDirectory(dir=output) as scratch:
-        ids, yields = electron_yields(camera, Path(scratch), settings, windows)
-    if np.any((ids < 0) | (ids >= camera["acquisition_frames"])):
-        raise ValueError("Electron shot IDs fall outside the acquisition.")
-    inside = (ids >= run.start) & (ids < run.stop)
-    return ids[inside], yields[inside], numbers, run
+        shot_ids, yields = electron_yields(camera, Path(scratch), settings, windows)
+    if not np.array_equal(shot_ids, processed):
+        raise ValueError("Electron shot IDs differ from the processed camera frames.")
+    return pairs, selected, paired_ids[selected], yields[np.searchsorted(shot_ids, paired_ids[selected])]
 
 
 def run_position(folder, output, delay, settings):
     windows = windows_for(settings)
     map_windows = energy_windows(settings)
-    ids, yields, numbers, run = matched_camera_yields(folder, output, settings, windows + map_windows)
-    slots = ids - run.start
-    counts, gmd, segments = ion_shots(folder, delay, output, settings, len(run))
-    rows = np.column_stack((counts[slots], yields[:, 0], band_signal(yields, windows), gmd[slots]))
-    selected = np.isfinite(rows).all(axis=1)
+    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows + map_windows)
+    position = decode_ion_shots(folder, delay, output, settings, pairs)
+    gate = (position.tof_ns >= settings["tof_min"]) & (position.tof_ns <= settings["tof_max"])
+    total = len(pairs.ion_numbers)
+    counts = np.bincount(position.frame_index[gate], minlength=total)
+    rows = np.column_stack((counts[pairs.ion_index[matched]], yields[:, 0],
+                            band_signal(yields, windows), pairs.gmd2_na[matched]))
+    selected = np.isfinite(rows).all(axis=1) & np.isfinite(yields).all(axis=1)
+    matched = matched[selected]
+    ion = pairs.ion_index[matched]
+    numbers, segments = pairs.ion_numbers[ion], pairs.ion_segment[ion]
     with (output / "shots.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
-        writer.writerow(["electron_shot", "ion_frame", "segment", *SHOT_VALUES, "included", "raw_4d_yield"])
-        writer.writerows((s, numbers[k], segments[k], counts[k], *r[1:], int(keep), raw)
-                         for s, k, r, keep, raw in zip(ids, slots, rows, selected, yields[:, 1], strict=True))
-    spectral_yields = yields[selected, len(windows):]
-    if not np.isfinite(spectral_yields).all():
-        raise ValueError("pBASEX returned nonfinite electron yields in the map bins.")
-    result, *bins = summarize_windows(np.column_stack((rows[selected], spectral_yields)), ids[selected],
-                                     segments[slots[selected]], settings["replicates"],
-                                     settings["block"], settings["seed"])
+        writer.writerow(["electron_shot", "ion_frame", "segment", *SHOT_VALUES, "included", "raw_4d_yield",
+                         "gmd2_frame", "camera_file", "camera_row", "camera_counter", "clock_residual_us"])
+        for shot, number, segment, values, raw, k in zip(ids[selected], numbers, segments, rows[selected],
+                                                          yields[selected, 1], matched, strict=True):
+            frame = pairs.camera_frames[pairs.camera_index[k]]
+            writer.writerow([shot, number, segment, int(values[0]), *values[1:], 1, raw,
+                             pairs.ion_numbers[pairs.gmd_index[k]],
+                             frame.file.name, frame.row, frame.counter, pairs.residual_us[k]])
+    result, *bins = summarize_windows(np.column_stack((rows[selected], yields[selected, len(windows):])),
+                                     numbers, segments, settings["replicates"], settings["block"], settings["seed"])
     coordinates = dict(electron_folder=output.name, ion_folder=folder.name, delay_mm=delay,
-                       delay_ps=(delay-settings["zero_mm"])/MM_PER_PS, matched=int(selected.sum()))
-    write_rows(output / "covariance.csv", [dict(**coordinates, total=len(run), processed=len(ids), **result)])
+                       delay_ps=(delay-settings["zero_mm"])/MM_PER_PS, matched=len(matched))
+    write_rows(output / "covariance.csv", [dict(**coordinates, total=total, processed=len(ids),
+                                              timing_pairs=pairs.timing_count, **result)])
     if map_windows:
         write_rows(output / ENERGY_CSV, [
             dict(**coordinates, energy_min_ev=low, energy_max_ev=high, **stats)
             for (low, high), stats in zip(map_windows, bins, strict=True)
         ])
-    print(f"{delay:g} mm: {selected.sum()}/{len(run)} matched shots. "
+    print(f"{delay:g} mm: {len(matched)}/{total} complete, usable shots "
+          f"from {pairs.timing_count} ion–camera timestamp pairs. "
           f"Partial covariances: {result['gmd']:.6g}, {result['gmd_4d']:.6g}", flush=True)
     if not all(np.isfinite(result[k]) for k in ("gmd", "gmd_4d")):
         print("Undefined covariance: too few matched shots or linearly dependent controls.", flush=True)

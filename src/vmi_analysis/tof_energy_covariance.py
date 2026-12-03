@@ -80,9 +80,10 @@ def summarize_maps(shots, *, replicates, block, seed):
 
     # Bound memory while reusing the same seeded shot resamples for every TOF slice and both maps.
     rows_per_chunk = max(1, (48 << 20) // (replicates * 16 * electrons.shape[1]))
+    shot_ids = shots["ion_frame"] if "gmd2_frame" in shots else shots["electron_shot"]
     for start in range(0, counts.shape[1], rows_per_chunk):
         rows = slice(start, start + rows_per_chunk)
-        draw_indices = bootstrap_shots(shots["electron_shot"], shots["segment"], replicates, block, seed)
+        draw_indices = bootstrap_shots(shot_ids, shots["segment"], replicates, block, seed)
         draws = np.empty((replicates, *point[:, rows].shape))
         count = 0
         for sample in draw_indices:
@@ -128,26 +129,34 @@ def run_position(folder, output, delay, settings):
     control_windows = four_d_windows(settings)
     windows = control_windows + electron_windows
     validate_energy_coverage(settings, windows)
-    ids, yields, numbers, acquisition = matched_camera_yields(folder, output, settings, windows)
-    position, gmd, segments = decode_ion_shots(folder, delay, output, settings, len(acquisition))
-    slots = ids - acquisition.start
+    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows)
+    position = decode_ion_shots(folder, delay, output, settings, pairs)
     counts = ion_tof_histograms(position, tof_edges)
     electron = yields[:, len(control_windows):]
     band = band_signal(yields, control_windows, band_index=0)
-    selected = np.isfinite(gmd[slots]) & np.isfinite(band) & np.isfinite(electron).all(axis=1)
-    matched = slots[selected]
-    shots = dict(electron_shot=ids[selected], ion_frame=numbers[matched], segment=segments[matched],
-                 tof_counts=counts[matched], electron_yields=electron[selected], gmd2_na=gmd[matched],
-                 raw_4d_yield=yields[selected, 0])
+    selected = np.isfinite(band) & np.isfinite(yields).all(axis=1)
+    matched = matched[selected]
+    ion = pairs.ion_index[matched]
+    camera = [pairs.camera_frames[c] for c in pairs.camera_index[matched]]
+    shots = dict(electron_shot=ids[selected], ion_frame=pairs.ion_numbers[ion], segment=pairs.ion_segment[ion],
+                 tof_counts=counts[ion], electron_yields=electron[selected], gmd2_na=pairs.gmd2_na[matched],
+                 raw_4d_yield=yields[selected, 0], gmd2_frame=pairs.ion_numbers[pairs.gmd_index[matched]],
+                 camera_file=np.array([frame.file.name for frame in camera], dtype=h5py.string_dtype()),
+                 camera_row=np.array([frame.row for frame in camera], dtype=np.int64),
+                 camera_counter=np.array([frame.counter for frame in camera], dtype=np.int64),
+                 clock_residual_us=pairs.residual_us[matched])
     shots["4d_yield"] = band[selected]
     axes = dict(tof_edges_ns=tof_edges,
                 electron_edges_ev=np.array([electron_windows[0][0], *(hi for _, hi in electron_windows)]))
     metadata = {key: settings[key] for key in ("ion_root", "electron_root", "source", "band_min", "band_max",
                                                "subtract_background", "replicates", "block", "seed")}
+    total = len(pairs.ion_numbers)
     metadata.update(ion_folder=folder.name, electron_folder=output.name, delay_mm=delay,
-                    delay_ps=(delay - settings["zero_mm"]) / MM_PER_PS, total=len(acquisition), processed=len(ids),
+                    delay_ps=(delay - settings["zero_mm"]) / MM_PER_PS, total=total, processed=len(ids),
+                    timing_pairs=pairs.timing_count,
                     settings_json=json.dumps(settings))
-    print(f"{delay:g} mm: {len(matched)}/{len(acquisition)} matched shots. "
+    print(f"{delay:g} mm: {len(matched)}/{total} complete, usable shots "
+          f"from {pairs.timing_count} ion–camera timestamp pairs. "
           f"Calculating {counts.shape[1]} × {electron.shape[1]} covariance cells.", flush=True)
     write_archive(output / ARCHIVE, metadata, axes, shots)
 
