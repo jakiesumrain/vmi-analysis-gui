@@ -82,9 +82,11 @@ end
 function main(args)
     mode, source, basis, output, alpha, reg, rotation, x, y = args[1:9]
     center = isempty(x) ? nothing : (parse(Int, x), parse(Int, y))
-    settings = (; basis, center, alpha=parse(Float64, alpha), reg=parse(Float64, reg),
-                 rotation=parse(Int, rotation))
     bootstrap = mode == "shots"
+    filter_index = bootstrap ? 17 : 16
+    quadrants = length(args) >= filter_index ? (; quadrant_filter=parse.(Int, split(args[filter_index], ','))) : (;)
+    settings = (; basis, center, alpha=parse(Float64, alpha), reg=parse(Float64, reg),
+                 rotation=parse(Int, rotation), quadrants...)
     kind = args[15]
     windows = [Tuple(parse.(Float64, split(line))) for line in eachline(args[14])]
     analysis = if bootstrap
@@ -115,7 +117,6 @@ function main(args)
             origin = something(center, (cols ÷ 2 + 1, rows ÷ 2 + 1))
             turns = mod(settings.rotation ÷ 90, 4)
             grid = rotated_grid(size(counts), origin, turns)
-            quadrants = length(args) >= 16 ? (; quadrant_filter=parse.(Int, split(args[16], ','))) : (;)
             pbasex(iszero(turns) ? counts : rotl90(counts, turns);
                    basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
         elseif kind == "peaks"

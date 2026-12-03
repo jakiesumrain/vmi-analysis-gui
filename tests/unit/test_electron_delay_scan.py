@@ -1,15 +1,18 @@
+import asyncio
+from io import BytesIO
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 
 from vmi_analysis.centroiding.options import load_settings, parse_centroid_args
-from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV
+from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA, save_plot_data
 from vmi_analysis.gui.panels.electron_delay_scan import (
-    PBASEX_SPECTRUM, electron_scan_job, electron_window_yields, electron_yield_figure, fit_asls_baseline,
-    histogram_figure, match_ion_gmd2, read_spectrum, show_results, spectrum_figure,
+    PBASEX_SPECTRUM, YIELD_SCENARIOS, electron_scan_job, electron_window_yields, electron_yield_figure, find_saved_scan,
+    fit_asls_baseline, histogram_figure, match_ion_gmd2, read_spectrum, save_scan_settings, show_electron_yields,
+    show_results, spectrum_figure,
 )
 from vmi_analysis.gui.jobs import Job
 
@@ -97,8 +100,11 @@ class ElectronDelayScanTests(unittest.TestCase):
         self.assertEqual(tuple(figure.layout.yaxis.range), (-.5, 2.5))
         self.assertEqual(figure.layout.yaxis.scaleanchor, "x")
 
-    def test_saved_histogram_appears_before_its_spectrum_in_the_same_row(self):
+    def test_saved_histogram_appears_beside_its_spectrum_in_the_panel_and_deck(self):
         from nicegui import Client, ui
+        from PIL import Image
+        from pptx import Presentation
+        from vmi_analysis.gui.plot_deck import plot_deck
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -107,20 +113,47 @@ class ElectronDelayScanTests(unittest.TestCase):
                 delay.mkdir()
                 (delay / SPECTRUM_CSV).write_text("energy,intensity\n0,1\n2,4\n", encoding="utf-8")
             np.save(first / RAW_IMAGE, np.ones((3, 3)))
+            third = root / "186p5_ele"
+            third.mkdir()
+            np.save(third / RAW_IMAGE, np.ones((3, 3)))
             job = Job("Electron Delay Scan", extra=dict(
                 source=str(root), alpha=None, axis_options={"x": {}, "y": {}},
                 results=[(185.5, first.name, str(first / SPECTRUM_CSV), True),
-                         (186.0, second.name, str(second / SPECTRUM_CSV), True)]))
+                         (186.0, second.name, str(second / SPECTRUM_CSV), True),
+                         (186.5, third.name, str(third / SPECTRUM_CSV), True)]))
             client = Client(ui.page("/_test_electron_delay_histograms"))
             self.addCleanup(client.delete)
-            with client, patch("vmi_analysis.gui.panels.electron_delay_scan.file_url", return_value="/test.csv"):
+            with client, patch("vmi_analysis.gui.panels.electron_delay_scan.file_url", return_value="/test.csv"), \
+                    patch("vmi_analysis.gui.panels.electron_delay_scan.powerpoint_button") as export:
                 show_results(job)
             charts = [element for element in client.elements.values() if isinstance(element, ui.plotly)]
-            histogram, spectrum, legacy_spectrum = charts
+            histogram, spectrum, legacy_spectrum, standalone_histogram = charts
             self.assertEqual(histogram.figure["data"][0]["type"], "heatmap")
             self.assertEqual(spectrum.figure["data"][0]["type"], "scatter")
             self.assertIs(histogram.parent_slot, spectrum.parent_slot)
             self.assertIsNot(histogram.parent_slot, legacy_spectrum.parent_slot)
+
+            slides = export.call_args.args[1]
+            self.assertEqual(len(slides), 3)
+            self.assertIs(slides[1][2], legacy_spectrum)
+            self.assertIs(slides[2][2], standalone_histogram)
+            images = []
+            for width, color in ((510, "navy"), (780, "white")):
+                buffer = BytesIO()
+                Image.new("RGB", (width, 590), color).save(buffer, "PNG")
+                images.append(buffer.getvalue())
+            with patch("vmi_analysis.gui.panels.electron_delay_scan.capture_plot",
+                       new_callable=AsyncMock, side_effect=images) as capture:
+                pair = asyncio.run(slides[0][2]())
+            self.assertEqual([call.args[0] for call in capture.call_args_list], [histogram, spectrum])
+
+            deck = Presentation(BytesIO(plot_deck([(*slides[0][:2], pair), (*slides[1][:2], images[1])])))
+            left, right = list(deck.slides[0].shapes)[2:]
+            self.assertEqual((left.image.blob, right.image.blob), tuple(images))
+            self.assertLess(left.left + left.width, right.left)
+            self.assertEqual(left.top, right.top)
+            self.assertLess(right.left + right.width, deck.slide_width)
+            self.assertEqual(len(deck.slides[1].shapes), 3)
 
     def test_scan_uses_its_own_abel_center_and_quadrants(self):
         with TemporaryDirectory() as directory:
@@ -142,6 +175,40 @@ class ElectronDelayScanTests(unittest.TestCase):
             self.assertEqual(args.quadrant_options, {"use_quadrants": (False, True, False, False),
                                                     "symmetry_axis": (0, 1)})
 
+    def test_reload_selects_matching_source_or_opens_an_exact_legacy_run(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source = root / "ODLele4"
+            source_input = root / "ODL4"
+            for run_id, input_path in (("11111111", source), ("22222222", root / "different-scan")):
+                run = root / f"electron-delay-scan-{run_id}"
+                delay = run / "182p2_ele"
+                delay.mkdir(parents=True)
+                np.save(delay / RAW_IMAGE, np.ones((3, 3)))
+                job = Job("Electron Delay Scan", extra=dict(
+                    output=str(run), source=str(input_path),
+                    requested_source=str(source_input if input_path == source else input_path),
+                    alpha=.001, backend="pbasex", quadrants=["ul", "ll"], results=[
+                        (182.2, delay.name, str(delay / PBASEX_SPECTRUM), True),
+                        (183.4, "183p4_ele", str(run / "183p4_ele" / PBASEX_SPECTRUM), False),
+                    ]))
+                save_scan_settings(job)
+            loaded = find_saved_scan(root, source_input)
+            self.assertEqual(loaded["source"], str(source))
+            self.assertEqual(loaded["quadrants"], ["ul", "ll"])
+            self.assertEqual(loaded["alpha"], .001)
+            self.assertEqual([row[-1] for row in loaded["results"]], [True, False])
+
+            legacy = root / "electron-delay-scan-33333333"
+            delay = legacy / "185p25_ele"
+            delay.mkdir(parents=True)
+            (delay / SPECTRUM_CSV).touch()
+            save_plot_data(delay / SUMMARY_DATA, {"alpha": None, "x_min": 0, "x_max": 20})
+            reopened = find_saved_scan(legacy, source)
+            self.assertIsNone(reopened["alpha"])
+            self.assertEqual(reopened["axis_options"]["x"]["range"], [0, 20])
+            self.assertEqual(reopened["results"], [(185.25, delay.name, str(delay / SPECTRUM_CSV), True)])
+
     def test_integrates_nonuniform_samples_and_subtracts_endpoint_line(self):
         energy = [0.1, 5, 16, 21, 22, 24, 28, 31]
         intensity = [2, 2, 2, 2, 2, 8, 5, 5]
@@ -149,6 +216,31 @@ class ElectronDelayScanTests(unittest.TestCase):
         self.assertAlmostEqual(low, 29.8)
         self.assertAlmostEqual(high, 15)
         self.assertAlmostEqual(ratio, 15 / 29.8)
+
+    def test_yield_charts_keep_independent_y_limits_when_normalized(self):
+        from nicegui import Client, ui
+
+        client = Client(ui.page("/_test_electron_yield_ranges"))
+        self.addCleanup(client.delete)
+        points = [(182.2, "182p2_ele", 10, 5, .5)]
+        scenarios = dict.fromkeys(YIELD_SCENARIOS, points)
+        with client:
+            slides = show_electron_yields(scenarios, True)
+            fields = [element for element in client.elements.values() if isinstance(element, ui.number)]
+            for label, value in (("0–15 eV Y min", 2), ("0–15 eV Y max", 8), ("22–28 eV Y min", -1),
+                                 ("22–28 eV Y max", 3), ("Y min", .2), ("Y max", .7)):
+                next(field for field in fields if field.label == label).value = value
+            checkbox = next(element for element in client.elements.values() if isinstance(element, ui.checkbox)
+                            and element.text == "Normalize by mean GMD2")
+            checkbox.enable()
+            checkbox.value = True
+
+        yields, ratio = slides[0][2].figure["layout"], slides[1][2].figure["layout"]
+        self.assertEqual(list(yields["yaxis"]["range"]), [2, 8])
+        self.assertEqual(list(yields["yaxis2"]["range"]), [-1, 3])
+        self.assertEqual(list(ratio["yaxis"]["range"]), [.2, .7])
+        self.assertIn("arb. units/nA", yields["yaxis2"]["title"]["text"])
+        self.assertNotIn("range", slides[2][2].figure["layout"]["yaxis"])
 
     def test_missing_window_endpoint_leaves_a_gap_and_negative_peak_is_retained(self):
         self.assertEqual(electron_window_yields([1, 15, 22, 27], [2, 2, 2, 2])["endpoint"], (28., None, None))

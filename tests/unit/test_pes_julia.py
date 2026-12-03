@@ -162,7 +162,8 @@ class JuliaPESBridgeTests(unittest.TestCase):
         spectrum.write_text("kind,order,coordinate,value\n" + "".join(
             f"native,0,{x},{y}\n" for x, y in zip(energy, intensity)), encoding="utf-8")
         form = dict(counts=str(counts), basis=str(self.basis.resolve()), pbasex_repo=str(repo),
-                    alpha=.25, resolution=2, rotation=90, regularization=.5, center_x=2, center_y=2)
+                    alpha=.25, resolution=2, rotation=90, regularization=.5, center_x=2, center_y=2,
+                    quadrants="ll, ul")
         context = dict(inversion=form, image_shape=[2, 3])
         parent = Job(panel.JOB_NAME)
         parent.extra.update({panel.SPECTRUM: str(spectrum)}, panel_form=form, image_shape=[2, 3])
@@ -188,9 +189,21 @@ class JuliaPESBridgeTests(unittest.TestCase):
         before = archive.read_bytes()
         stored, digest = pes_julia_fit.load_fit_archive(archive)
         self.assertEqual(len(stored["fits"]), 2)
+        self.assertEqual(stored["context"]["inversion"]["quadrants"], "ul,ll")
+        legacy_path = root / "legacy-fits.json"
+        legacy = json.loads(before)
+        del legacy["context"]["inversion"]["quadrants"]
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+        _, legacy_form = pes_julia_fit.load_uncertainty_fit(legacy_path)
+        self.assertEqual(legacy_form["quadrants"], pes_julia.ALL_QUADRANTS)
+        self.assertEqual(pes_julia_fit.append_fit_archive(
+            legacy_path, first_record, legacy["context"], fit_output=first.extra[panel.FIT]), (0, 0))
         with self.assertRaisesRegex(ValueError, "different fit results file"):
             pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 17], fit_archive=archive,
                               archive_context=dict(context, inversion=dict(form, rotation=180)))
+        with self.assertRaisesRegex(ValueError, "different fit results file"):
+            pes_julia_fit.append_fit_archive(archive, first_record, dict(context, inversion=dict(form, quadrants="ur")),
+                                             fit_output=first.extra[panel.FIT])
         with self.assertRaises(ValueError):
             pes_julia_fit.run(spectrum, root / "rejected.json", region=[4, 4],
                               fit_archive=archive, archive_context=context)
@@ -219,13 +232,27 @@ class JuliaPESBridgeTests(unittest.TestCase):
                 "fit_archive": str(archive), "mode": "shots", "shots": str(shots), "basis": str(alternate_basis)})
         self.assertEqual(job.extra["peak_windows"], fits)
         self.assertEqual(review["FWHM windows"], [p["window"] for p in fits])
+        self.assertEqual(review["Detector quadrants after rotation"], "Q1 upper left, Q2 lower left")
         self.assertIn(str(archive), job.reads)
         self.assertIn(digest, job.cmd)
         self.assertEqual(shot_job.extra["peak_windows"], fits)
         self.assertEqual(shot_job.reads[0], str(shots))
         self.assertEqual(shot_job.cmd[5], str(alternate_basis))
         self.assertEqual(shot_job.reads[1], str(alternate_basis))
+        self.assertEqual(shot_job.extra["quadrants"], "ul,ll")
         self.assertEqual(jobs.jobs(), [])
+
+        client = Client(ui.page("/_test_pbasex_fit_quadrants"))
+        self.addCleanup(client.delete)
+        store = {f"{panel.OPERATION}.{panel.ARCHIVE}": str(archive)}
+        with client, patch.object(shared, "settings_store", return_value=store):
+            panel.build(jobs, status_slot=ui.column())
+            fields = [field for field in client.elements.values() if isinstance(field, ui.checkbox)
+                      and " (Q" in field.text]
+            self.assertEqual([field.value for field in fields], [True] * 4)
+            captions = [label for label in client.elements.values() if isinstance(label, ui.label)]
+            self.assertTrue(any(label.visible and label.text == "Fit quadrants after rotation · Q1 upper left, Q2 lower left"
+                                for label in captions))
 
         def julia(command, *, check, env):
             self.assertEqual(command[8:13], ["0.25", "0.5", "90", "2", "2"])
@@ -234,6 +261,7 @@ class JuliaPESBridgeTests(unittest.TestCase):
             self.assertEqual(Path(command[17]).read_text().splitlines(),
                              [f"{low!r}\t{high!r}" for low, high in review["FWHM windows"]])
             self.assertEqual(command[18], "peaks")
+            self.assertEqual(command[19:] if command[4] == "counts" else command[20:], ["0,1,1,0"])
             Path(command[7]).write_text("success")
 
         with patch.object(pes_julia.subprocess, "run", side_effect=julia):
@@ -243,6 +271,8 @@ class JuliaPESBridgeTests(unittest.TestCase):
                 pes_julia.main()
             pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, alpha=.25)
             pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            with self.assertRaisesRegex(ValueError, "--quadrants conflicts"):
+                pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, quadrants="ur")
             with self.assertRaisesRegex(ValueError, "--alpha conflicts"):
                 pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, alpha=1)
             with self.assertRaisesRegex(ValueError, "--resolution conflicts"):
@@ -455,9 +485,10 @@ class JuliaAgentOperationsTests(unittest.TestCase):
         source.extra["counts_output"] = str(counts)
         jobs._jobs[source.id] = source
         spectrum, _ = registry.prepare(jobs, panel.OPERATION, dict(
-            source_job_id=source.id, basis=str(basis), pbasex_repo=str(repo)))
+            source_job_id=source.id, basis=str(basis), pbasex_repo=str(repo), quadrants="lr,ur"))
         self.assertIsNone(jobs.get(spectrum.id))
         self.assertTrue(spectrum.extra["agent_panel"])
+        self.assertEqual(spectrum.extra["panel_form"]["quadrants"], "ur,lr")
         request = dict(spectrum_job_id=spectrum.id, region=[4, 16])
         with self.assertRaisesRegex(ValueError, "supported job ID"):
             registry.prepare(jobs, panel.FIT_OPERATION, request)
@@ -491,6 +522,7 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertEqual(review["Basis"], str(alternate_basis))
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
+            self.assertEqual(errors.cmd[errors.cmd.index("--quadrants") + 1], "ur,lr")
         diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
                                                {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99,
                                                 "basis": str(alternate_basis)})
@@ -500,6 +532,7 @@ class JuliaAgentOperationsTests(unittest.TestCase):
         self.assertEqual(diagnostic.cmd[diagnostic.cmd.index("--confidence") + 1], "0.99")
         self.assertEqual(diagnostic.reads, errors.reads)
         self.assertIn("--block-diagnostics", diagnostic.cmd)
+        self.assertEqual(diagnostic.cmd[diagnostic.cmd.index("--quadrants") + 1], "ur,lr")
         self.assertIsNone(jobs.get(diagnostic.id))
         Path(diagnostic.extra[panel.BLOCK_RESULT]).write_text(
             "kind,peak,order,step,value,shots\nacf,1,0,1,0.01,100\n"

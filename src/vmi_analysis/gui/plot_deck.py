@@ -37,13 +37,21 @@ def plot_deck(slides):
             paragraph.font.bold = top < 0.5
             paragraph.font.color.rgb = color
 
-        if png:
-            picture = slide.shapes.add_picture(BytesIO(png), margin, plot_top)
-            ratio = min(width / picture.width, height / picture.height)
-            picture.width = round(picture.width * ratio)
-            picture.height = round(picture.height * ratio)
-            picture.left = (deck.slide_width - picture.width) // 2
-            picture.top = plot_top + (height - picture.height) // 2
+        images = png if isinstance(png, tuple) else (png,) if png else ()
+        if images:
+            pictures = [slide.shapes.add_picture(BytesIO(image), margin, plot_top) for image in images]
+            gap = Inches(0.22)
+            gaps = gap * (len(pictures) - 1)
+            ratio = min((width - gaps) / sum(picture.width for picture in pictures),
+                        height / max(picture.height for picture in pictures))
+            for picture in pictures:
+                picture.width = round(picture.width * ratio)
+                picture.height = round(picture.height * ratio)
+            left = (deck.slide_width - sum(picture.width for picture in pictures) - gaps) // 2
+            for picture in pictures:
+                picture.left = left
+                picture.top = plot_top + (height - picture.height) // 2
+                left += picture.width + gap
 
     buffer = BytesIO()
     deck.save(buffer)
@@ -58,8 +66,8 @@ async def _capture(arguments):
     return b64decode(result["image"].split(",", 1)[1], validate=True)
 
 
-async def capture_plot(chart, *, align_delay_axes=True):
-    return await _capture(f"{{id: {chart.id}, alignDelayAxes: {str(align_delay_axes).lower()}}}")
+async def capture_plot(chart, *, align_delay_axes=True, width=1200):
+    return await _capture(f"{{id: {chart.id}, alignDelayAxes: {str(align_delay_axes).lower()}, width: {width}}}")
 
 
 async def capture_figure(figure):

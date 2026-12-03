@@ -23,7 +23,7 @@ from ..shared import centroid_dir, checked_path, settings_store
 from ..jobs import Job, JobManager
 from .. import theme
 from ..centroid_plots import (COLORMAPS, PLOT_HEIGHT, RESULT_COLORMAP_DEFAULTS,
-                              linear_axis_limits, tuning_figure, summary_figure, plot_options)
+                              linear_axis_limits, log_count_limits, tuning_figure, summary_figure, plot_options)
 from ..settings import centroid_settings, storage_key, output_dir as _output_dir
 from .abel_quadrants import abel_quadrant_fields
 from .common import (JobView, REPO_ROOT, action_bar, adopt_agent_form, field_grid, file_url,
@@ -507,6 +507,7 @@ def _results(job: Job):
 
 def _interactive_plot(figure, *, tuning=False):
     controls = []
+    color_limits = []
     with ui.row().classes("gap-4 flex-wrap"):
         for index, trace in enumerate(figure.data):
             if trace.type != "heatmap":
@@ -514,9 +515,17 @@ def _interactive_plot(figure, *, tuning=False):
             name = "Tuning" if tuning else "Raw VMI" if index == 0 else "Abel VMI"
             kind = "tuning" if tuning else "raw" if index == 0 else "abel"
             key = f"centroid.{kind}_colormap"
-            colors = persist(ui.select(list(COLORMAPS), value=RESULT_COLORMAP_DEFAULTS[key],
-                                       label=f"{name} colormap").classes("w-52").props("outlined dense"),
-                             key)
+            with ui.row().classes("gap-3 flex-wrap items-start"):
+                colors = persist(ui.select(list(COLORMAPS), value=RESULT_COLORMAP_DEFAULTS[key],
+                                           label=f"{name} colormap").classes("w-52").props("outlined dense"),
+                                 key)
+                if not tuning:
+                    defaults = (trace.zmin, trace.zmax)
+                    fields = tuple(num_input(f"{name} {bound} (counts)", None, step="any")
+                                   .classes("w-44").props(f'placeholder="Auto ({10 ** default:.4g})"')
+                                   .without_auto_validation()
+                                   for bound, default in zip(("Vmin", "Vmax"), defaults, strict=True))
+                    color_limits.append((index, fields, defaults))
             trace.colorscale = get_colorscale(colors.value)
             controls.append((index, colors))
 
@@ -564,8 +573,26 @@ def _interactive_plot(figure, *, tuning=False):
         plot.figure["data"][index]["colorscale"] = scale
         plot.run_plot_method("restyle", {"colorscale": [scale]}, [index])
 
+    def rescale(index, fields, defaults):
+        minimum, maximum = fields
+        try:
+            low, high, ticks, labels = log_count_limits(minimum.value, maximum.value, defaults)
+        except ValueError as exc:
+            minimum.error = maximum.error = str(exc)
+            return
+        minimum.error = maximum.error = None
+        limits = {"zmin": low, "zmax": high}
+        data = plot.figure["data"][index]
+        data.update(limits)
+        data["colorbar"].update(tickvals=ticks, ticktext=labels)
+        plot.run_plot_method("restyle", {**limits, "colorbar.tickvals": [ticks], "colorbar.ticktext": [labels]}, [index])
+
     for index, colors in controls:
         colors.on_value_change(lambda event, index=index: recolor(index, event))
+    for index, fields, defaults in color_limits:
+        for field in fields:
+            field.on_value_change(lambda event, index=index, fields=fields, defaults=defaults:
+                                  rescale(index, fields, defaults))
     return plot
 
 

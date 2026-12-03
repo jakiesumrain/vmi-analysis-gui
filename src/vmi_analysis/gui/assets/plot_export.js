@@ -1,4 +1,4 @@
-async ({ id, figure, alignDelayAxes }) => {
+async ({ id, figure, alignDelayAxes, width = 1200 }) => {
   const { Plotly } = await import('nicegui-plotly');
   let source = figure ?? getElement(id)?.$el;
   if (!figure && !source?.classList.contains('js-plotly-plot')) {
@@ -16,6 +16,6 @@ async ({ id, figure, alignDelayAxes }) => {
     source = { data: source.data, layout };
   }
   return {
-    image: await Plotly.toImage(source, { format: 'png', width: 1200, height: 590 }),
+    image: await Plotly.toImage(source, { format: 'png', width, height: 590 }),
   };
 }

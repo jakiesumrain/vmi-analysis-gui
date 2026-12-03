@@ -1558,7 +1558,10 @@ with the threshold line, and localisation precision) and \emph{Final
 summary} (raw VMI, Abel-inverted VMI, photoelectron spectrum, and a text
 block of run settings). Each has a colormap selector (\emph{Tuning
 colormap}, \emph{Raw VMI colormap}, \emph{Abel VMI colormap}) and a
-\code{Saved PNG} expansion for the original figure. Hover for values, drag
+\code{Saved PNG} expansion for the original figure. The raw and Abel-inverted
+VMI plots each have \emph{Vmin} and \emph{Vmax} controls in counts. Enter
+positive values for the logarithmic color scale. Leave either field blank to
+use its automatic limit. Hover for values, drag
 to zoom, double-click to reset. If only the PNG exists, the panel says so and
 asks you to rerun once to create the interactive data. \emph{View saved
 results} rebuilds these views from the current output directory without
@@ -2334,6 +2337,8 @@ radial grid and Legendre orders for the inversion.
         enter the one-based center column and row before rotation. Use a
         counterclockwise rotation in multiples of 90 degrees. Enter $\alpha$
         in eV per squared detector pixel for an energy axis in eV.
+        Open \emph{Detector quadrants after rotation} to choose the detector
+        area for the inversion. The default uses all four quadrants.
   \item Click \emph{Generate pBASEX spectrum}. The native plots show the
         spectrum and $\beta$. Open \emph{Uniform-grid spectra} to change the
         display bin width. The plots reuse the calculated spectrum and angular
@@ -2356,7 +2361,9 @@ radial grid and Legendre orders for the inversion.
         regenerating the spectrum or refitting. Leave the field blank to use
         the current fit. Uncertainties and block-length diagnostics use
         \emph{Existing pBASEX basis}. The fit supplies the FWHM windows
-        and the other inversion settings. The selected basis must support
+        and the other inversion settings, including the detector quadrants.
+        Saved fits without a quadrant selection use all four quadrants.
+        The selected basis must support
         the input geometry and cover the fitted windows.
 \end{enumerate}
 
