@@ -9,7 +9,7 @@ from vmi_analysis.shot_pairing import pair_shots
 
 from .. import shared, theme
 from ..jobs import ResourceBusyError
-from .common import field_grid, num_input, path_input
+from .common import field_grid, num_input, path_input, persist
 
 
 PANEL_NAME = "Ion–Electron Shot Pairing"
@@ -115,10 +115,10 @@ def build(jobs):
 
     with theme.panel_card():
         with field_grid():
-            ion = path_input("Ion data subfolder", browse="dir")
-            electron = path_input("Electron data subfolder", browse="dir")
+            ion = persist(path_input("Ion data subfolder", browse="dir"), "shot_pairing.ion")
+            electron = persist(path_input("Electron data subfolder", browse="dir"), "shot_pairing.electron")
         with field_grid():
-            shift = num_input("GMD2 shift (frames)", DEFAULT_SHIFT, step=1)
+            shift = persist(num_input("GMD2 shift (frames)", DEFAULT_SHIFT, step=1), "shot_pairing.gmd_shift")
             shift.tooltip(SHIFT_HELP)
         button = ui.button("Pair shots", icon="link", on_click=show_pairs)
     status = ui.label().classes("vmi-caption").props('role="status"')

@@ -14,7 +14,7 @@ from vmi_analysis.gui.panels.shot_covariance import (
     NUMBERS, control_histogram_figure, covariance_figure, energy_cut_figure, energy_map_figures,
     find_saved_scan, pair_positions, yield_figure,
 )
-from vmi_analysis.gui.panels.shot_pairing import alignment_rows
+from vmi_analysis.gui.panels import shot_pairing
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
 from vmi_analysis.ion_acquisition import PREFIX
 from vmi_analysis.ion_pipeline import PositionData
@@ -22,6 +22,31 @@ from vmi_analysis.shot_pairing import CameraFrame, ShotPairs, pair_shots
 
 
 class ShotCovarianceTests(unittest.TestCase):
+    def test_pairing_panel_restores_edited_inputs(self):
+        from nicegui import Client, ui
+
+        page = ui.page("/_test_shot_pairing_inputs")
+        store = {}
+        edits = {"Ion data subfolder": "data/ions", "Electron data subfolder": "data/electrons",
+                 "GMD2 shift (frames)": 0}
+
+        def build_form():
+            client = Client(page)
+            self.addCleanup(client.delete)
+            with client:
+                shot_pairing.build(None)
+            return client, {element.label: element for element in client.elements.values()
+                            if getattr(element, "label", None) in edits}
+
+        with patch("vmi_analysis.gui.shared.settings_store", return_value=store):
+            client, fields = build_form()
+            self.assertEqual([fields[label].value for label in edits], ["", "", -1])
+            with client:
+                for label, value in edits.items():
+                    fields[label].value = value
+            _, reloaded = build_form()
+            self.assertEqual({label: field.value for label, field in reloaded.items()}, edits)
+
     def test_saved_scan_uses_latest_matching_run_or_the_exact_directory(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -269,7 +294,7 @@ class ShotCovarianceTests(unittest.TestCase):
             self.assertEqual(pairs.ion_numbers[pairs.gmd_index].tolist(), [121 + i for i in expected])
             np.testing.assert_allclose(pairs.gmd2_na, np.array(expected) + 2)
             timeline, = pairs.timelines
-            by_slot = {row["slot"]: row for row in alignment_rows(pairs, timeline)}
+            by_slot = {row["slot"]: row for row in shot_pairing.alignment_rows(pairs, timeline)}
             self.assertEqual((by_slot[2]["ion"], by_slot[2]["counter"], by_slot[2]["source"]), (122, 2, 123))
             self.assertTrue(by_slot[2]["first_match"])
             self.assertEqual(by_slot[5]["ion"], 125)
