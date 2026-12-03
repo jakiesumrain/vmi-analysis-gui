@@ -298,7 +298,8 @@ In \emph{Electron}, \emph{Acquire} groups \emph{GMD Map}, \emph{Movie},
 \emph{Dark Frame}, and \emph{Accumulate}. \emph{Analyze} groups
 \emph{Centroiding}, \emph{Binning}, \emph{Trig Calibration},
 \emph{Circularize}, and \emph{PES}.
-\emph{Ion} contains \emph{TPX3 Dump}, \emph{Ion TOF}, \emph{Ion momenta},
+\emph{Ion} contains \emph{TPX3 Dump}, \emph{Ion TOF},
+\emph{Ion--Electron Shot Pairing}, \emph{Ion momenta},
 \emph{Ion Pipeline}, and \emph{Live TPX3}. The folded \emph{Fallback} group
 contains three manual comparison tools. \emph{Agent} appears above
 \emph{Workbench} when enabled. Use its chevron in the expanded sidebar to
@@ -2553,6 +2554,35 @@ frames, including those with zero hits. Overlapping peak windows can count
 the same arrival.
 Use \emph{Capture plot for Agent} to attach an image and link a supported run
 for measurement.
+
+\subsection{Ion--Electron Shot Pairing}
+\label{sec:shot-pairing}
+
+Use \emph{Ion TOF} $\rightarrow$ \emph{GMD diagnostics} to find the GMD2
+shift for the acquisition. Open \emph{Ion--Electron Shot Pairing} next in
+the \emph{Ion} group. Select the ion and electron subfolders for the same
+delay. The ion folder needs frame-numbered TPX3 files with the 32-byte
+acquisition prefix. The electron folder needs camera HDF5 files with
+\code{raw/meta} timestamps and corresponding frames in \code{raw/data}.
+
+Enter the GMD2 shift in frames. If the latest completed Ion TOF gate used
+the same acquisition, select \emph{Use latest Ion TOF shift} to copy it.
+At shift $d$, the GMD2 reading from ion frame $j$ belongs to ion frame
+$j+d$ in the same acquisition. For example, $d=-1$ uses the reading from
+the next ion frame. Select \emph{Pair shots} to match the ion and camera
+timestamps and apply the shift.
+
+The result shows the number of timestamp pairs and complete triples. A
+complete triple has an ion frame, a camera frame, and a finite GMD2 reading.
+The table shows acquisition gaps, zero-based camera rows, GMD2 source
+frames, and clock residuals. The first matched row is highlighted in each
+timeline. The run saves the summary and tables in \code{shot-pairing.json}
+in the workbench cache.
+
+To run this panel with the Agent, name both subfolders and give the shift
+from Ion TOF. You can also point the Agent to a completed Ion TOF GMD2 gate
+for the same acquisition. Review the folders and shift before you approve
+the run. The Agent can read the counts and shift from the completed report.
 
 \subsection{Ion momenta}
 

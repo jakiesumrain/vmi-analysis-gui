@@ -122,11 +122,11 @@ TABS = [
     ("Agent", agent),
     ("TPX3 Dump", ion_luna),
     (ion_tof.JOB_NAME, ion_tof),
+    (shot_pairing.PANEL_NAME, shot_pairing),
     (ion_momenta.JOB_NAME, ion_momenta),
     (ion_pipeline.JOB_NAME, ion_pipeline),
     (ion_delay_scan.JOB_NAME, ion_delay_scan),
     (electron_delay_scan.JOB_NAME, electron_delay_scan),
-    (shot_pairing.PANEL_NAME, shot_pairing),
     (shot_covariance.JOB_NAME, shot_covariance),
     (tof_energy_covariance.JOB_NAME, tof_energy_covariance),
     (ion_live.JOB_NAME, ion_live),
@@ -164,9 +164,10 @@ SIDEBAR_GROUPS = (
         ("Acquire", ("GMD Map", "Movie", "Dark Frame", "Accumulate")),
         ("Analyze", ("Centroiding", "Binning", "Trig Calibration", "Circularize", "PES")),
     )),
-    ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
+    ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, shot_pairing.PANEL_NAME,
+                    ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
     ("Experimental", ((None, (ion_delay_scan.JOB_NAME, electron_delay_scan.JOB_NAME,
-                              shot_pairing.PANEL_NAME, shot_covariance.JOB_NAME, tof_energy_covariance.JOB_NAME)),)),
+                              shot_covariance.JOB_NAME, tof_energy_covariance.JOB_NAME)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 
