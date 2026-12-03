@@ -87,9 +87,13 @@ class ShotCovarianceTests(unittest.TestCase):
             camera = {"path": str(raw), "camera_shape": [21, 21]}
             with patch.object(scan, "julia_runtime", side_effect=AssertionError("PyAbel requested Julia")):
                 ids, yields = scan.electron_yields(camera, root, settings, [(0, 14), (15, 22)])
+                matched_ids, matched_yields = scan.electron_yields(
+                    camera, root, settings, [(0, 14), (15, 22)], selected_shots=[3, 0])
             np.testing.assert_array_equal(ids, [0, 2, 3])
             self.assertTrue(np.any(yields[:2]))
             np.testing.assert_array_equal(yields[-1], [0, 0])
+            np.testing.assert_array_equal(matched_ids, [3, 0])
+            np.testing.assert_array_equal(matched_yields, yields[[2, 0]])
 
             def julia(command, **kwargs):
                 self.assertEqual(command[8:11], ["90", "12", "0,1,0,0"])
@@ -396,6 +400,16 @@ class ShotCovarianceTests(unittest.TestCase):
             self.assertEqual(result.ion_numbers[result.ion_index[selected]].tolist(), [120 + i for i in expected])
             self.assertTrue(paired_ids[0] > paired_ids[-1])
             np.testing.assert_array_equal(yields[:, 0], paired_ids * 2)
+
+            with patch.object(scan, "electron_yields", return_value=(paired_ids, yields)) as project:
+                _, pyabel_selected, pyabel_ids, pyabel_yields = scan.matched_camera_yields(
+                    ion, root, {"gmd_shift": -1, "electron_backend": "pyabel"}, [(0, 15)]
+                )
+            self.assertLess(len(paired_ids), len(ids))
+            np.testing.assert_array_equal(project.call_args.kwargs["selected_shots"], paired_ids)
+            np.testing.assert_array_equal(pyabel_selected, selected)
+            np.testing.assert_array_equal(pyabel_ids, paired_ids)
+            np.testing.assert_array_equal(pyabel_yields, yields)
 
     def test_uniform_timestamps_cannot_disambiguate_a_frame_shift(self):
         from vmi_analysis.shot_pairing import _match_clocks

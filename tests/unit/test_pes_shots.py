@@ -86,8 +86,8 @@ class PyAbelBootstrapTests(unittest.TestCase):
 
     def test_shot_yields_keep_empty_shots_and_add_up_to_the_pooled_spectrum(self):
         windows = [(0., 2.), (1.5, 4.), (4., 8.)]
-        ids, yields = shot_window_yields(self.checkpoint, windows, rotation=90, alpha=.4,
-                                        method="three_point", quadrants=("ur", "ll"), symmetry_axis="both")
+        options = dict(rotation=90, alpha=.4, method="three_point", quadrants=("ur", "ll"), symmetry_axis="both")
+        ids, yields = shot_window_yields(self.checkpoint, windows, **options)
 
         def integrated(image):
             _, energy, signal, _, _ = _analyze_image(image, self.geometry, .4, "three_point", 0,
@@ -98,6 +98,14 @@ class PyAbelBootstrapTests(unittest.TestCase):
         np.testing.assert_array_equal(yields[1], 0)
         np.testing.assert_allclose(yields, [integrated(self.histogram([i])) for i in range(len(ids))], atol=1e-10)
         np.testing.assert_allclose(yields.sum(axis=0), integrated(self.histogram(range(len(ids)))), atol=1e-10)
+        positions = [4, 1, 0]
+        with patch("vmi_analysis.pes_shots._analyze_image", wraps=_analyze_image) as invert:
+            selected_ids, selected_yields = shot_window_yields(self.checkpoint, windows, **options,
+                                                               selected_shots=ids[positions])
+        # One analysis determines the energy grid, and only the two selected shots with hits are inverted.
+        self.assertEqual(invert.call_count, 3)
+        np.testing.assert_array_equal(selected_ids, ids[positions])
+        np.testing.assert_array_equal(selected_yields, yields[positions])
 
     def run_bootstrap(self, block_length, output):
         main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),

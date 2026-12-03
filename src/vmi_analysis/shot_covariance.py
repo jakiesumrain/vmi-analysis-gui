@@ -270,7 +270,7 @@ def restore_standard_errors(output, rows, *, replicates, block, seed):
     return restored
 
 
-def electron_yields(camera, scratch, settings, windows):
+def electron_yields(camera, scratch, settings, windows, *, selected_shots=None):
     resolution = settings["resolution"]
     shape = tuple(n * resolution for n in camera["camera_shape"])
     center = (settings["center_x"], settings["center_y"])
@@ -285,7 +285,7 @@ def electron_yields(camera, scratch, settings, windows):
         return shot_window_yields(checkpoint, windows, rotation=settings["rotation"], alpha=settings["alpha"],
                                   method=settings.get("abel_method", "hansenlaw"),
                                   quadrants=selected_quadrants(settings),
-                                  symmetry_axis=settings.get("symmetry_axis", "none"))
+                                  symmetry_axis=settings.get("symmetry_axis", "none"), selected_shots=selected_shots)
     table = scratch / "electron.csv"
     window_file = scratch / "windows.tsv"
     window_file.write_text("".join(f"{low}\t{high}\n" for low, high in windows), encoding="ascii")
@@ -335,14 +335,19 @@ def matched_camera_yields(folder, output, settings, windows):
     camera_keys = [(pairs.camera_frames[c].file, pairs.camera_frames[c].row) for c in pairs.camera_index]
     paired_ids = np.array([lookup[key][0] for key in camera_keys], dtype=np.int64)
     selected = np.flatnonzero([lookup[key][1] == PROCESSED for key in camera_keys])
+    matched_ids = paired_ids[selected]
     if not len(selected):
-        return pairs, selected, paired_ids[selected], np.empty((0, len(windows)))
+        return pairs, selected, matched_ids, np.empty((0, len(windows)))
 
+    pyabel = settings.get("electron_backend") == "pyabel"
     with TemporaryDirectory(dir=output) as scratch:
-        shot_ids, yields = electron_yields(camera, Path(scratch), settings, windows)
-    if not np.array_equal(shot_ids, processed):
-        raise ValueError("Electron shot IDs differ from the processed camera frames.")
-    return pairs, selected, paired_ids[selected], yields[np.searchsorted(shot_ids, paired_ids[selected])]
+        shot_ids, yields = electron_yields(camera, Path(scratch), settings, windows,
+                                         selected_shots=matched_ids if pyabel else None)
+    if not np.array_equal(shot_ids, matched_ids if pyabel else processed):
+        raise ValueError("Electron shot IDs differ from the requested camera frames.")
+    if not pyabel:
+        yields = yields[np.searchsorted(shot_ids, matched_ids)]
+    return pairs, selected, matched_ids, yields
 
 
 def run_position(folder, output, delay, settings):

@@ -201,8 +201,8 @@ def pooled_spectrum(path, output, rotation, settings):
     print(f"[PES] {nshots:,} shots · {image.sum():,} electrons · {len(energy)} spectrum samples", flush=True)
 
 
-def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, symmetry_axis):
-    """Integrate a fixed-geometry PyAbel spectrum for each successful shot."""
+def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, symmetry_axis, selected_shots=None):
+    """Integrate PyAbel spectra in the requested shot order, or in roster order by default."""
     options = quadrant_transform_options(",".join(quadrants), symmetry_axis)
     bounds = np.asarray(windows, dtype=float)
     if (bounds.ndim != 2 or bounds.shape[1] != 2 or not bounds.size
@@ -215,6 +215,17 @@ def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, sym
         with h5py.File(path, "r") as checkpoint:
             shot_ids = checkpoint["shots/id"][:]
         pairs = events[:]
+    shot_positions = np.arange(nshots)
+    if selected_shots is not None:
+        requested = np.asarray(selected_shots)
+        if requested.ndim != 1 or requested.dtype.kind not in "iu" or np.unique(requested).size != requested.size:
+            raise ValueError("Supply unique integer shot IDs for PyAbel.")
+        sorter = np.argsort(shot_ids)
+        indices_in_roster = np.searchsorted(shot_ids, requested, sorter=sorter)
+        if np.any(indices_in_roster == nshots) or not np.array_equal(shot_ids[sorter[indices_in_roster]], requested):
+            raise ValueError("A requested PyAbel shot is missing from the checkpoint roster.")
+        shot_positions = sorter[indices_in_roster]
+        pairs = pairs[np.isin(pairs[:, 0], shot_positions)]
     # Use a single working image and keep zero-event shots in their roster positions.
     ordered = pairs[np.argsort(pairs[:, 0], kind="stable")]
     offsets = np.r_[0, np.cumsum(np.bincount(ordered[:, 0], minlength=nshots))]
@@ -230,8 +241,8 @@ def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, sym
     if edges[0] < energy[0] or edges[-1] > energy[-1]:
         raise ValueError(f"Electron energy windows must lie within the PyAbel range of "
                          f"{energy[0]:.8g} to {energy[-1]:.8g} eV for this detector and center.")
-    yields = np.zeros((nshots, len(bounds)))
-    for shot in tqdm(range(nshots), desc="PyAbel shot yields"):
+    yields = np.zeros((len(shot_positions), len(bounds)))
+    for row, shot in enumerate(tqdm(shot_positions, desc="PyAbel shot yields")):
         pixels = ordered[offsets[shot]:offsets[shot + 1], 1]
         if not pixels.size:
             continue
@@ -240,8 +251,8 @@ def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, sym
         _, intensity = spectrum()
         areas = integrate_spectral_bins(energy, intensity, edges)
         cumulative = np.r_[0., np.cumsum(areas)]
-        yields[shot] = cumulative[indices[:, 1]] - cumulative[indices[:, 0]]
-    return shot_ids, yields
+        yields[row] = cumulative[indices[:, 1]] - cumulative[indices[:, 0]]
+    return shot_ids[shot_positions], yields
 
 
 def bootstrap(path, output, pooled, peaks, settings):
