@@ -615,12 +615,22 @@ class AgentPanelTests(unittest.TestCase):
         self.assertIn("--require-new-checkpoint", proposed.cmd)
         self.assertEqual(job_access(proposed).centroid_output_dir, output)
         self.assertEqual(self.jobs.jobs(), [])
+        inverted, review = self.registry.prepare(self.jobs, "centroiding", params | {
+            "enable_abel": True, "quadrant_ur": False, "quadrant_ll": False, "quadrant_lr": False,
+            "symmetry_axis": "both",
+        })
+        self.assertIn("--quadrants=ul", inverted.cmd)
+        self.assertIn("--symmetry-axis=both", inverted.cmd)
+        self.assertEqual(inverted.extra["panel_form"]["histogram.quadrant_ul"], True)
+        self.assertEqual(review["Abel quadrants"], "ul")
+        self.assertEqual(review["Symmetry axis"], "both")
         for invalid, message in (
             ({"checkpoint_file": "../escape.h5"}, "inside the output"),
             ({"enable_dark_subtraction": True}, "precomputed dark"),
             ({"enable_gmd_weighting": True}, "GMD map"),
             ({"frame_limit": 2.5}, "valid numeric value"),
             ({"output_dir": "/datasets/results"}, "read-only"),
+            ({"enable_abel": True, "quadrant_ur": False}, "Select a symmetry axis"),
         ):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, message):
                 self.registry.prepare(self.jobs, "centroiding", params | invalid)

@@ -100,7 +100,7 @@ def _heatmap(data, *, logarithmic=False, colorbar=None):
                       hovertemplate="X: %{x:.0f} px<br>Y: %{y:.0f} px<br>Corrected signal: %{z:.6g}<extra></extra>")
 
 
-def _image_axes(fig, data, row, col, anchor):
+def _image_axes(fig, data, row=None, col=None, anchor="x"):
     ny, nx = data.shape
     fig.add_shape(type="rect", xref=f"{anchor} domain", yref=f"{anchor.replace('x', 'y')} domain",
                   x0=0, y0=0, x1=1, y1=1, fillcolor="black", line_width=0, layer="below")

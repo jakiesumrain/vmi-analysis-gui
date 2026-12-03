@@ -11,6 +11,7 @@ from tqdm import tqdm
 
 from .centroiding.plot_data import load_plot_data, save_plot_data
 from .circularization.checkpoint import event_pixels
+from .imaging.abel_methods import quadrant_transform_options
 from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
                   _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
 
@@ -198,6 +199,49 @@ def pooled_spectrum(path, output, rotation, settings):
     save_plot_data(output, {**settings, "images": [record], "shots": nshots, "checkpoint_stamp": stamp,
                             "density_version": SPECTRUM_DENSITY_VERSION}, **arrays)
     print(f"[PES] {nshots:,} shots · {image.sum():,} electrons · {len(energy)} spectrum samples", flush=True)
+
+
+def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, symmetry_axis):
+    """Integrate a fixed-geometry PyAbel spectrum for each successful shot."""
+    options = quadrant_transform_options(",".join(quadrants), symmetry_axis)
+    bounds = np.asarray(windows, dtype=float)
+    if (bounds.ndim != 2 or bounds.shape[1] != 2 or not bounds.size
+            or not np.isfinite(bounds).all() or np.any(bounds[:, 0] >= bounds[:, 1])):
+        raise ValueError("Choose finite, increasing electron energy windows.")
+    edges = np.unique(bounds)
+    indices = np.searchsorted(edges, bounds)
+    with TemporaryFile() as scratch, h5py.File(scratch, "w") as cache:
+        geometry, nshots, image, events = index_checkpoint(path, cache, rotation)
+        with h5py.File(path, "r") as checkpoint:
+            shot_ids = checkpoint["shots/id"][:]
+        pairs = events[:]
+    # Use a single working image and keep zero-event shots in their roster positions.
+    ordered = pairs[np.argsort(pairs[:, 0], kind="stable")]
+    offsets = np.r_[0, np.cumsum(np.bincount(ordered[:, 0], minlength=nshots))]
+
+    def spectrum():
+        _, energy, intensity, _, _ = _analyze_image(image, geometry, alpha, method, 0, **options)
+        # The energy density approaches zero at the origin for a finite 3D density.
+        # PyAbel starts the returned spectrum at the first positive radius.
+        return np.r_[0., energy], np.r_[0., intensity]
+
+    image.fill(0)
+    energy, _ = spectrum()
+    if edges[0] < energy[0] or edges[-1] > energy[-1]:
+        raise ValueError(f"Electron energy windows must lie within the PyAbel range of "
+                         f"{energy[0]:.8g} to {energy[-1]:.8g} eV for this detector and center.")
+    yields = np.zeros((nshots, len(bounds)))
+    for shot in tqdm(range(nshots), desc="PyAbel shot yields"):
+        pixels = ordered[offsets[shot]:offsets[shot + 1], 1]
+        if not pixels.size:
+            continue
+        image.fill(0)
+        np.add.at(image.ravel(), pixels, 1)
+        _, intensity = spectrum()
+        areas = integrate_spectral_bins(energy, intensity, edges)
+        cumulative = np.r_[0., np.cumsum(areas)]
+        yields[shot] = cumulative[indices[:, 1]] - cumulative[indices[:, 0]]
+    return shot_ids, yields
 
 
 def bootstrap(path, output, pooled, peaks, settings):

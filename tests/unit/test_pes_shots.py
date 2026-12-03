@@ -21,8 +21,10 @@ from vmi_analysis.gui.panels.pes_shot_results import (
     SINGLE_FIT_SCHEMA, checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
     save_checkpoint_fit, show_shot_results,
 )
-from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, main as image_main
-from vmi_analysis.pes_shots import bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities
+from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, integrate_spectral_bins, main as image_main
+from vmi_analysis.pes_shots import (
+    bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities, shot_window_yields,
+)
 
 
 class PyAbelBootstrapTests(unittest.TestCase):
@@ -81,6 +83,21 @@ class PyAbelBootstrapTests(unittest.TestCase):
         _, actual = load_plot_data(self.pooled)
         for name, expected_array in arrays.items():
             np.testing.assert_array_equal(actual[name], expected_array)
+
+    def test_shot_yields_keep_empty_shots_and_add_up_to_the_pooled_spectrum(self):
+        windows = [(0., 2.), (1.5, 4.), (4., 8.)]
+        ids, yields = shot_window_yields(self.checkpoint, windows, rotation=90, alpha=.4,
+                                        method="three_point", quadrants=("ur", "ll"), symmetry_axis="both")
+
+        def integrated(image):
+            _, energy, signal, _, _ = _analyze_image(image, self.geometry, .4, "three_point", 0,
+                                                      use_quadrants=(True, False, True, False), symmetry_axis=(0, 1))
+            return [integrate_spectral_bins(np.r_[0., energy], np.r_[0., signal], window)[0] for window in windows]
+
+        np.testing.assert_array_equal(ids, self.roster)
+        np.testing.assert_array_equal(yields[1], 0)
+        np.testing.assert_allclose(yields, [integrated(self.histogram([i])) for i in range(len(ids))], atol=1e-10)
+        np.testing.assert_allclose(yields.sum(axis=0), integrated(self.histogram(range(len(ids)))), atol=1e-10)
 
     def run_bootstrap(self, block_length, output):
         main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),

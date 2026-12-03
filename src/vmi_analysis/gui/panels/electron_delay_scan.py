@@ -1,26 +1,29 @@
-"""Run the standard Centroiding spectrum analysis at each electron delay."""
+"""Build an electron histogram and fit a spectrum at each delay."""
 
 import csv
 from math import isclose, isfinite
 from pathlib import Path
 import re
+import sys
 
 from nicegui import ui
 import numpy as np
 import plotly.graph_objects as go
 from pybaselines import Baseline
 
-from vmi_analysis.centroiding.options import validate_abel_center
-from vmi_analysis.centroiding.plot_data import SPECTRUM_CSV
+from vmi_analysis.centroiding.options import ABEL_CENTER_KEYS, QUADRANT_KEYS, validate_abel_center
+from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
-from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, quadrant_transform_options
+from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, parse_quadrants, quadrant_transform_options
 from vmi_analysis.ion_pipeline import MM_PER_PS
 from vmi_analysis.pes import integrate_spectral_bins
+from vmi_analysis.pes_julia import HDF5_SUFFIXES, analysis_options, input_file, julia_executable, pbasex_repo_path
+from vmi_analysis.pes_julia_fit import load_spectrum
 
 from .. import shared, theme
 from ..agent_panels import number
 from ..centroid_plots import (SERIES_COLORS, SPECTRUM_PLOT_HEIGHT, SPECTRUM_X_DOMAIN, SUMMARY_PLOT_MARGINS,
-                              _style, linear_axis_limits, plot_options, style_delay_scan_fonts)
+                              _heatmap, _image_axes, _style, linear_axis_limits, plot_options, style_delay_scan_fonts)
 from ..jobs import Job, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
@@ -32,8 +35,11 @@ from .ion_pipeline import bind_delay_controls, delay_axis_layout, delay_range_fi
 
 
 JOB_NAME = "Electron Delay Scan"
+INVERSION_BACKENDS = {"pyabel": "PyAbel", "pbasex": "Julia pBASEX"}
+PBASEX_SPECTRUM = "pbasex-spectrum.csv"
 DELAY_FOLDER = re.compile(r"^(?:Tr)?(\d+(?:[p.]\d+)?)(?:_\d+)?(?:_?(?:e|ele|electron))?$", re.IGNORECASE)
 GMD2_MATCH_TOLERANCE_MM = 0.0001
+HISTOGRAM_PREVIEW_BINS = 200
 ENERGY_EDGES = (0, 15, 22, 28)
 YIELD_SCENARIOS = {
     "raw": "Raw spectrum",
@@ -52,14 +58,28 @@ def electron_positions(root):
 
 def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None,
                       delay_limit=0, abel_method="hansenlaw", daun_nonnegative=False,
-                      quadrants=QUADRANT_ORDER, symmetry_axis="none"):
+                      quadrants=QUADRANT_ORDER, symmetry_axis="none", backend="pyabel",
+                      basis=None, repo=None, regularization=0):
     validate_abel_center(center)
     quadrant_list = ",".join(quadrants)
-    quadrant_transform_options(quadrant_list, symmetry_axis)
-    if abel_method not in ABEL_METHODS:
-        raise ValueError("Choose a supported Abel method.")
-    if daun_nonnegative and abel_method != "daun":
-        raise ValueError("Nonnegative regularization is available only for Daun.")
+    if backend not in INVERSION_BACKENDS:
+        raise ValueError("Choose a supported electron inversion backend.")
+    pyabel = backend == "pyabel"
+    if pyabel:
+        abel_options = quadrant_transform_options(quadrant_list, symmetry_axis)
+        if abel_method not in ABEL_METHODS:
+            raise ValueError("Choose a supported Abel method.")
+        if daun_nonnegative and abel_method != "daun":
+            raise ValueError("Nonnegative regularization is available only for Daun.")
+    else:
+        if shared.SERVER:
+            raise ValueError("Julia pBASEX requires a local server.")
+        parse_quadrants(quadrant_list)
+        if not basis or not repo:
+            raise ValueError("Choose a pBASEX basis and the PBASEX-Julia checkout.")
+        basis = input_file(shared.checked_path(basis), HDF5_SUFFIXES, "pBASEX basis")
+        repo = pbasex_repo_path(shared.checked_path(repo))
+        julia_executable()
     delay_limit = number(0 if delay_limit is None else delay_limit)
     if delay_limit < 0 or delay_limit != int(delay_limit):
         raise ValueError("Enter a nonnegative whole number for the delay subfolder limit.")
@@ -86,11 +106,24 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     pattern = vmi["h5_pattern"]
     validate_h5_pattern(pattern)
     vmi["processing"]["tuning_only"] = False
-    vmi["histogram"]["enable_abel"] = True
+    vmi["histogram"]["enable_abel"] = pyabel
+    if pyabel:
+        histogram = vmi["histogram"]
+        histogram.update(symmetry_axis=symmetry_axis, abel_brightest=center is None)
+        histogram.update(zip(ABEL_CENTER_KEYS, center if center is not None else (None, None), strict=True))
+        histogram.update(zip(QUADRANT_KEYS, abel_options["use_quadrants"], strict=True))
     if rotation is not None:
         vmi["histogram"]["abel_rotation_deg"] = rotation
     vmi["energy_calibration"]["alpha"] = alpha
     vmi.update(box_size=box_size, min_net_gradient=gradient)
+    angle = vmi["histogram"]["abel_rotation_deg"]
+    if not pyabel:
+        # This panel calibrates per histogram pixel squared, so use unit resolution in the fit.
+        julia_options = analysis_options(
+            "counts", alpha=alpha, rotation=angle % 360, regularization=regularization,
+            center_x=None if center is None else center[0] + 1,
+            center_y=None if center is None else center[1] + 1,
+        )
 
     axis_options = {
         axis: linear_axis_limits(*(None if value == -1 else value for value in
@@ -101,6 +134,9 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     output_parent = shared.checked_path(output_parent, write=True)
     output = output_parent / f"electron-delay-scan-{job.id}"
     cache = output_parent / "electron-delay-checkpoints" / source.name
+    if not pyabel:
+        job.reads.extend(map(str, (basis, repo)))
+        job.writes.append(str(output))
     checkpoint_stem = Path(vmi["checkpoint_file"]).stem
     # Standard RAW files and the delay-prefixed RAW names both belong to the neutral default.
     if pattern == "RAW-*.h5" and not any(any(path.glob(pattern)) for _, _, path in points):
@@ -110,33 +146,68 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     results = []
     for delay, name, path in points[:int(delay_limit) or None]:
         destination = output / name
+        spectrum = destination / (SPECTRUM_CSV if pyabel else PBASEX_SPECTRUM)
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
             vmi.update(h5_dir=str(path), output_dir=str(destination),
                        checkpoint_file=f"{checkpoint_stem}-{name}.h5")
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
-            child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir), "--abel-method", abel_method])
-            child.cmd.extend(["--quadrants", quadrant_list, "--symmetry-axis", symmetry_axis])
-            if daun_nonnegative:
-                child.cmd.append("--daun-nonnegative")
-            if center is not None:
-                child.cmd.extend(["--abel-center", *map(str, center)])
+            child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir)])
+            if pyabel:
+                child.cmd.extend(["--abel-method", abel_method])
+                if daun_nonnegative:
+                    child.cmd.append("--daun-nonnegative")
             job.stages.append(Stage(f"{delay:g} mm · {name}", child.cmd, child.cwd, continue_on_error=True))
-        results.append((delay, name, str(destination / SPECTRUM_CSV), has_input))
+            if not pyabel:
+                cmd = [sys.executable, "-m", "vmi_analysis.pes_julia", "counts", str(destination / RAW_IMAGE),
+                       str(basis), "--pbasex-repo", str(repo), "--spectrum-only", "--output", str(spectrum),
+                       "--quadrants", quadrant_list]
+                for key, value in julia_options.items():
+                    if key != "windows" and value is not None:
+                        cmd.extend(("--" + key.replace("_", "-"), str(value)))
+                if center is None:
+                    cmd.append("--brightest-center")
+                job.stages.append(Stage(f"{delay:g} mm · Julia pBASEX", cmd, child.cwd, continue_on_error=True))
+        results.append((delay, name, str(spectrum), has_input))
     if not job.stages:
         raise ValueError(f"No electron files match the Centroiding HDF5 pattern {pattern!r} in {source}.")
     job.extra.update(source=str(source), results=results, alpha=alpha, axis_options=axis_options,
-                     center=center, rotation=vmi["histogram"]["abel_rotation_deg"], checkpoint_dir=str(cache),
-                     abel_method=abel_method, daun_nonnegative=daun_nonnegative,
-                     quadrants=list(quadrants), symmetry_axis=symmetry_axis)
+                     center=center, rotation=angle, checkpoint_dir=str(cache), backend=backend,
+                     quadrants=list(quadrants))
+    if pyabel:
+        job.extra.update(abel_method=abel_method, daun_nonnegative=daun_nonnegative, symmetry_axis=symmetry_axis)
+    else:
+        job.extra.update(basis=str(basis), repo=str(repo), regularization=julia_options["regularization"])
     return job
 
 
 def read_spectrum(path):
+    if path.name == PBASEX_SPECTRUM:
+        energy, intensity, _ = load_spectrum(path)
+        return energy.tolist(), intensity.tolist()
     with path.open(encoding="utf-8", newline="") as file:
         rows = list(csv.DictReader(file))
     return [float(row["energy"]) for row in rows], [float(row["intensity"]) for row in rows]
+
+
+def histogram_figure(data):
+    if not isinstance(data, np.ndarray) or data.ndim != 2 or not data.size or data.dtype.kind not in "iuf":
+        raise ValueError("Expected a nonempty numeric 2D histogram.")
+    ny, nx = data.shape
+    # Sum detector bins so a long scan can show all previews without sending each full matrix.
+    step = (max(data.shape) + HISTOGRAM_PREVIEW_BINS - 1) // HISTOGRAM_PREVIEW_BINS
+    x, y = np.arange(0, nx, step), np.arange(0, ny, step)
+    counts = np.add.reduceat(np.add.reduceat(data, y, axis=0), x, axis=1) if step > 1 else data
+    trace = _heatmap(counts, logarithmic=True, colorbar={"thickness": 12, "len": .78})
+    trace.x, trace.y = np.r_[x, nx] - .5, np.r_[y, ny] - .5
+    title = "Raw electron histogram (log)"
+    if step > 1:
+        title += f"<br><sup>Up to {step} × {step} detector bins per display bin</sup>"
+    fig = _style(go.Figure(trace), title)
+    _image_axes(fig, data)
+    fig.update_layout(height=SPECTRUM_PLOT_HEIGHT + 80, margin=dict(l=65, r=75, t=60, b=60))
+    return style_delay_scan_fonts(fig)
 
 
 def spectrum_figure(samples, calibrated, axis_options, *, asls=None):
@@ -213,7 +284,7 @@ def relayout_axis(chart, axis_key, low, high):
     })
 
 
-def spectrum_plot(samples, calibrated, axis_options, shared_fields, *, asls=None, overlays=None):
+def spectrum_plot(samples, calibrated, axis_options, shared_fields, *, histogram=None, asls=None, overlays=None):
     with field_grid():
         y_fields = [num_input(f"Y {bound}", None, step="any").props('placeholder="Shared limit"')
                     for bound in ("min", "max")]
@@ -221,7 +292,12 @@ def spectrum_plot(samples, calibrated, axis_options, shared_fields, *, asls=None
                        ).classes("vmi-caption text-negative").props("role=status")
     warning.set_visibility(False)
     figure = spectrum_figure(samples, calibrated, axis_options, asls=asls)
-    chart = ui.plotly(plot_options(figure)).classes("w-full")
+    with ui.element("div").classes("vmi-electron-delay-row" if histogram is not None else "w-full"):
+        if histogram is not None:
+            ui.plotly(plot_options(histogram)).classes("w-full")
+            figure.update_xaxes(domain=(0, 1))
+            figure.update_layout(margin_r=25)
+        chart = ui.plotly(plot_options(figure)).classes("w-full")
     if overlays is not None:
         def toggle_overlays(event):
             visible = event.value
@@ -454,11 +530,13 @@ def show_results(job):
         if job.extra["daun_nonnegative"]:
             method += " (nonnegative)"
         ui.label(f"Abel method · {method}").classes("vmi-caption")
+    elif job.extra.get("backend") == "pbasex":
+        ui.label(f"Julia pBASEX · Regularization {job.extra['regularization']:g}").classes("vmi-caption")
     if "quadrants" in job.extra:
         selected = ", ".join(f"Q{index}" for index, name in enumerate(QUADRANT_ORDER)
                              if name in job.extra["quadrants"])
-        ui.label(f"Abel quadrants · {selected} · Symmetry · {job.extra['symmetry_axis']}"
-                 ).classes("vmi-caption")
+        symmetry = f" · Symmetry · {job.extra['symmetry_axis']}" if "symmetry_axis" in job.extra else ""
+        ui.label(f"Abel quadrants · {selected}{symmetry}").classes("vmi-caption")
     if "checkpoint_dir" in job.extra:
         ui.label(f"Reusable checkpoints: {job.extra['checkpoint_dir']}").classes("vmi-caption")
     calibrated = job.extra["alpha"] is not None
@@ -478,22 +556,34 @@ def show_results(job):
         with ui.column().classes("w-full gap-3"):
             theme.form_section(title)
             path = shared.checked_path(filename)
-            if path.is_file():
+            has_spectrum = path.is_file()
+            histogram_path = shared.checked_path(path.with_name(RAW_IMAGE))
+            histogram = None
+            if histogram_path.is_file():
+                try:
+                    histogram = histogram_figure(np.load(histogram_path, mmap_mode="r", allow_pickle=False))
+                except (OSError, ValueError, EOFError):
+                    ui.label("Could not read the saved raw histogram.").classes("vmi-caption")
+            elif has_spectrum:
+                ui.label("No raw histogram was saved for this delay.").classes("vmi-caption")
+            if has_spectrum:
                 url = file_url(path)
                 ui.button("Spectrum CSV", icon="download",
-                          on_click=lambda url=url: ui.download.from_url(url, filename=SPECTRUM_CSV)).props("flat")
+                          on_click=lambda url=url, name=path.name: ui.download.from_url(url, filename=name)).props("flat")
                 samples = read_spectrum(path)
                 has_spectra = True
                 baseline = fit_asls_baseline(samples[1]) if calibrated else None
-                chart = spectrum_plot(samples, calibrated, axis_options, shared_fields, asls=baseline, overlays=overlays)
+                chart = spectrum_plot(samples, calibrated, axis_options, shared_fields, histogram=histogram,
+                                      asls=baseline, overlays=overlays)
                 if calibrated:
                     windows = electron_window_yields(*samples, asls=baseline)
                 slides.append((title, f"{dataset_name} · Photoelectron spectrum", chart))
-            elif not has_input:
-                ui.label("No matching electron HDF5 files at this delay.").classes("vmi-caption")
             else:
-                ui.label("No spectrum was produced at this delay. See the console for the stage output."
-                         ).classes("vmi-caption")
+                if histogram is not None:
+                    ui.plotly(plot_options(histogram)).classes("w-full vmi-electron-delay-histogram")
+                message = ("No spectrum was produced at this delay. See the console for the stage output."
+                           if has_input else "No matching electron HDF5 files at this delay.")
+                ui.label(message).classes("vmi-caption")
         for key, points in scenarios.items():
             points.append((delay, name, *windows.get(key, (None, None, None))))
     controls.set_visibility(bool(slides))
@@ -510,7 +600,8 @@ def build(jobs):
         return persist(field, f"electron_delay_scan.{key}")
 
     view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results)
-    theme.panel_header(JOB_NAME, "Plot one electron spectrum per delay using the current Centroiding settings.", view=view)
+    theme.panel_header(JOB_NAME, "Show the electron histogram and energy spectrum at each delay.", view=view)
+    store = shared.settings_store()
 
     def submit():
         try:
@@ -523,7 +614,9 @@ def build(jobs):
                                     abel_method=method.value,
                                     daun_nonnegative=method.value == "daun" and nonnegative.value,
                                     quadrants=[name for name, field in quadrant_fields.items() if field.value],
-                                    symmetry_axis=symmetry_axis.value)
+                                    symmetry_axis=symmetry_axis.value, backend=backend.value,
+                                    basis=basis.value.strip(), repo=repo.value.strip(),
+                                    regularization=regularization.value)
             view.attach(jobs.submit(job))
         except (OSError, ValueError, OverflowError) as exc:
             ui.notify(str(exc), type="warning")
@@ -539,11 +632,22 @@ def build(jobs):
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
             alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
         theme.form_section("Abel inversion")
-        with field_grid():
+        choices = {"pyabel": "PyAbel"} if shared.SERVER else INVERSION_BACKENDS
+        backend = save(ui.select(choices, value="pyabel", label="Inversion backend")
+                       .classes("w-full").props("outlined dense"), "backend")
+        with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pyabel"):
             method = save(ui.select(ABEL_METHODS, value="hansenlaw", label="Abel method")
                           .props("outlined dense"), "abel_method")
             nonnegative = save(ui.checkbox("Nonnegative reconstruction"), "daun_nonnegative")
             nonnegative.bind_visibility_from(method, "value", lambda value: value == "daun")
+        sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
+        with field_grid(3).bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
+            basis = save(path_input("pBASEX basis (.h5)", store.get("pes_julia.basis", ""),
+                                    browse="file", filters=list(HDF5_SUFFIXES)), "pbasex_basis")
+            repo = save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
+                                   str(sibling) if sibling.is_dir() else ""), browse="dir"), "pbasex_repo")
+            regularization = save(num_input("pBASEX regularization", store.get("pes_julia.regularization", 0),
+                                           min=0, step="any"), "pbasex_regularization")
         with field_grid(3):
             center_x = save(num_input("Abel center X (histogram px)", None, min=0, step="any"), "abel_center_x")
             center_y = save(num_input("Abel center Y (histogram px)", None, min=0, step="any"), "abel_center_y")
@@ -552,7 +656,9 @@ def build(jobs):
                  "X is the zero-based column and Y is the zero-based row. "
                  "Leave rotation blank to use the Centroiding angle."
                  ).classes("vmi-caption")
-        quadrant_fields, symmetry_axis = abel_quadrant_fields(save)
+        ui.label("Julia pBASEX uses whole-pixel centers and rotations in multiples of 90°.").classes("vmi-caption") \
+            .bind_visibility_from(backend, "value", lambda value: value == "pbasex")
+        quadrant_fields, symmetry_axis = abel_quadrant_fields(save, backend=backend)
         with action_bar(view, "Run electron delay scan", on_click=submit):
             pass
         ui.label("Use the same output directory to reuse matching centroid checkpoints."

@@ -1,13 +1,147 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
+import numpy as np
+
+from vmi_analysis.centroiding.options import load_settings, parse_centroid_args
+from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV
 from vmi_analysis.gui.panels.electron_delay_scan import (
-    electron_window_yields, electron_yield_figure, fit_asls_baseline, match_ion_gmd2, spectrum_figure,
+    PBASEX_SPECTRUM, electron_scan_job, electron_window_yields, electron_yield_figure, fit_asls_baseline,
+    histogram_figure, match_ion_gmd2, read_spectrum, show_results, spectrum_figure,
 )
+from vmi_analysis.gui.jobs import Job
 
 
 class ElectronDelayScanTests(unittest.TestCase):
+    def test_backend_switch_preserves_pyabel_form_values(self):
+        from nicegui import Client, ui
+        from vmi_analysis.gui.panels import electron_delay_scan as panel
+
+        client = Client(ui.page("/_test_electron_delay_inversion_backend"))
+        self.addCleanup(client.delete)
+        jobs = Mock()
+        jobs.jobs.return_value = []
+        store = {"electron_delay_scan.abel_method": "daun", "electron_delay_scan.daun_nonnegative": True,
+                 "electron_delay_scan.abel_center_x": 476, "electron_delay_scan.abel_rotation_deg": 90}
+        with client, patch("vmi_analysis.gui.shared.settings_store", return_value=store):
+            panel.build(jobs)
+            fields = {getattr(element, "label", None) or getattr(element, "text", None): element
+                      for element in client.elements.values()}
+            backend = fields["Inversion backend"]
+            method = fields["Abel method"]
+            basis_grid = fields["pBASEX basis (.h5)"].parent_slot.parent
+            self.assertEqual(backend.value, "pyabel")
+            self.assertFalse(basis_grid.visible)
+            backend.value = "pbasex"
+            self.assertTrue(basis_grid.visible)
+            self.assertFalse(method.parent_slot.parent.visible)
+            self.assertFalse(fields["Symmetry axis"].parent_slot.parent.visible)
+            backend.value = "pyabel"
+            self.assertEqual(method.value, "daun")
+            self.assertTrue(fields["Nonnegative reconstruction"].value)
+            self.assertEqual(fields["Abel center X (histogram px)"].value, 476)
+            self.assertEqual(fields["Abel rotation (° CCW)"].value, 90)
+
+    def test_julia_backend_keeps_the_centroid_cache_and_fits_each_delay_histogram(self):
+        from vmi_analysis.gui.panels import electron_delay_scan as panel
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "scan"
+            delay = source / "185p5_ele"
+            delay.mkdir(parents=True)
+            (delay / "RAW-fixture.h5").touch()
+            basis = root / "basis.h5"
+            basis.touch()
+            repo = root / "PBASEX-Julia"
+            settings = load_settings()
+            settings["vmi_picasso"]["histogram"]["resolution_factor"] = 2
+            settings["vmi_picasso"]["histogram"]["abel_rotation_deg"] = -90
+            with patch.object(panel, "centroid_settings", return_value=settings), \
+                    patch.object(panel, "julia_executable"), patch.object(panel, "pbasex_repo_path", return_value=repo):
+                job = electron_scan_job(source, root / "output", 5, 300, .001, backend="pbasex",
+                                        basis=basis, repo=repo, center=(18, 24), quadrants=("ul",),
+                                        regularization=100)
+            centroid, pbasex = job.stages
+            args = parse_centroid_args(centroid.cmd[3:])
+            self.assertFalse(args.settings["vmi_picasso"]["histogram"]["enable_abel"])
+            self.assertEqual(args.checkpoint_cache, root / "output" / "electron-delay-checkpoints" / source.name / delay.name)
+            spectrum = Path(job.extra["results"][0][2])
+            self.assertEqual(Path(pbasex.cmd[4]), spectrum.with_name(RAW_IMAGE))
+            self.assertEqual(spectrum.name, PBASEX_SPECTRUM)
+            options = dict(zip(pbasex.cmd[9::2], pbasex.cmd[10::2], strict=True))
+            for key, expected in {"alpha": ".001", "regularization": "100", "rotation": "270",
+                                  "center-x": "19", "center-y": "25", "resolution": "1"}.items():
+                self.assertEqual(float(options["--" + key]), float(expected))
+            self.assertEqual(options["--quadrants"], "ul")
+
+    def test_native_pbasex_csv_supplies_the_isotropic_spectrum(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / PBASEX_SPECTRUM
+            path.write_text("kind,order,coordinate,value\nnative,0,0,1\nnative,2,0,0.2\n"
+                            "native,0,2,4\nnative,2,2,0.3\n", encoding="utf-8")
+            self.assertEqual(read_spectrum(path), ([0., 2.], [1., 4.]))
+
+    def test_histogram_preview_groups_bins_and_preserves_detector_extent(self):
+        counts = np.ones((3, 201))
+        figure = histogram_figure(counts)
+        heatmap, = figure.data
+        preview = np.asarray(heatmap.customdata)
+        self.assertEqual(preview.shape, (2, 101))
+        self.assertEqual(preview[0, 0], 4)
+        self.assertEqual(preview[-1, -1], 1)
+        self.assertEqual(preview.sum(), counts.sum())
+        self.assertEqual(tuple(heatmap.x[-2:]), (199.5, 200.5))
+        self.assertEqual(tuple(figure.layout.yaxis.range), (-.5, 2.5))
+        self.assertEqual(figure.layout.yaxis.scaleanchor, "x")
+
+    def test_saved_histogram_appears_before_its_spectrum_in_the_same_row(self):
+        from nicegui import Client, ui
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "185p5_ele", root / "186p0_ele"
+            for delay in (first, second):
+                delay.mkdir()
+                (delay / SPECTRUM_CSV).write_text("energy,intensity\n0,1\n2,4\n", encoding="utf-8")
+            np.save(first / RAW_IMAGE, np.ones((3, 3)))
+            job = Job("Electron Delay Scan", extra=dict(
+                source=str(root), alpha=None, axis_options={"x": {}, "y": {}},
+                results=[(185.5, first.name, str(first / SPECTRUM_CSV), True),
+                         (186.0, second.name, str(second / SPECTRUM_CSV), True)]))
+            client = Client(ui.page("/_test_electron_delay_histograms"))
+            self.addCleanup(client.delete)
+            with client, patch("vmi_analysis.gui.panels.electron_delay_scan.file_url", return_value="/test.csv"):
+                show_results(job)
+            charts = [element for element in client.elements.values() if isinstance(element, ui.plotly)]
+            histogram, spectrum, legacy_spectrum = charts
+            self.assertEqual(histogram.figure["data"][0]["type"], "heatmap")
+            self.assertEqual(spectrum.figure["data"][0]["type"], "scatter")
+            self.assertIs(histogram.parent_slot, spectrum.parent_slot)
+            self.assertIsNot(histogram.parent_slot, legacy_spectrum.parent_slot)
+
+    def test_scan_uses_its_own_abel_center_and_quadrants(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "scan"
+            delay = source / "185p5_ele"
+            delay.mkdir(parents=True)
+            (delay / "RAW-fixture.h5").touch()
+            settings = load_settings()
+            settings["vmi_picasso"]["histogram"].update(
+                quadrant_ul=False, abel_brightest=False, abel_center_x=476, abel_center_y=473)
+            with patch("vmi_analysis.gui.panels.electron_delay_scan.centroid_settings", return_value=settings):
+                job = electron_scan_job(source, root / "output", 5, 300, None,
+                                        quadrants=("ul",), symmetry_axis="both")
+                fixed = electron_scan_job(source, root / "output", 5, 300, None, center=(470, 480))
+            args = parse_centroid_args(job.stages[0].cmd[3:])
+            self.assertIsNone(args.abel_center)
+            self.assertEqual(parse_centroid_args(fixed.stages[0].cmd[3:]).abel_center, [470, 480])
+            self.assertEqual(args.quadrant_options, {"use_quadrants": (False, True, False, False),
+                                                    "symmetry_axis": (0, 1)})
+
     def test_integrates_nonuniform_samples_and_subtracts_endpoint_line(self):
         energy = [0.1, 5, 16, 21, 22, 24, 28, 31]
         intensity = [2, 2, 2, 2, 2, 8, 5, 5]

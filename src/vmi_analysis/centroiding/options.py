@@ -3,10 +3,17 @@
 import argparse
 from copy import deepcopy
 import math
+from numbers import Real
 from pathlib import Path
 import tomllib
 
-from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, SYMMETRY_AXES, quadrant_transform_options
+from vmi_analysis.imaging.abel_methods import (
+    ABEL_METHODS, QUADRANT_ORDER, SYMMETRY_AXES, parse_quadrants, quadrant_transform_options,
+)
+
+
+QUADRANT_KEYS = tuple(f"quadrant_{name}" for name in QUADRANT_ORDER)
+ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
 
 
 DEFAULT_CONFIG = {"vmi_picasso": {
@@ -25,7 +32,9 @@ DEFAULT_CONFIG = {"vmi_picasso": {
                    "flat_field_file": "", "enable_circular_mask": False,
                    "mask_center_x": None, "mask_center_y": None, "mask_radius": None,
                    "tuning_only": False},
-    "histogram": {"resolution_factor": 1, "enable_abel": True, "abel_rotation_deg": 0.0},
+    "histogram": {"resolution_factor": 1, "enable_abel": True, "abel_rotation_deg": 0.0,
+                  "abel_brightest": True, **dict.fromkeys(ABEL_CENTER_KEYS),
+                  **dict.fromkeys(QUADRANT_KEYS, True), "symmetry_axis": "none"},
     "energy_calibration": {"alpha": None, "fit_xe_4d": False,
                            "fit_min_px2": None, "fit_max_px2": None},
     "spectrum_plot": {"x_min": -1.0, "x_max": -1.0, "y_min": -1.0, "y_max": -1.0},
@@ -66,6 +75,14 @@ def flag_name(group, key):
     return name.replace("_", "-")
 
 
+def selected_quadrants(histogram):
+    return ",".join(name for name, key in zip(QUADRANT_ORDER, QUADRANT_KEYS, strict=True) if histogram[key])
+
+
+def _inverts(vmi):
+    return vmi["histogram"]["enable_abel"] and not vmi["processing"]["tuning_only"]
+
+
 def validate_settings(config, require_input=False):
     vmi = config["vmi_picasso"]
     if require_input and not str(vmi["h5_dir"]).strip():
@@ -91,6 +108,17 @@ def validate_settings(config, require_input=False):
         raise ValueError("Frame limit must be zero or a positive integer")
     if not isinstance(vmi["histogram"]["abel_rotation_deg"], (int, float)):
         raise ValueError("Abel rotation must be a number in degrees")
+    histogram = vmi["histogram"]
+    if type(histogram["abel_brightest"]) is not bool:
+        raise ValueError("Use brightest pixel as center must be true or false.")
+    if any(type(histogram[key]) is not bool for key in QUADRANT_KEYS):
+        raise ValueError("Detector quadrant selections must be true or false.")
+    if not isinstance(histogram["symmetry_axis"], str) or histogram["symmetry_axis"] not in SYMMETRY_AXES:
+        raise ValueError("Choose a supported symmetry axis.")
+    if _inverts(vmi):
+        if not histogram["abel_brightest"]:
+            validate_abel_center(tuple(histogram[key] for key in ABEL_CENTER_KEYS))
+        quadrant_transform_options(selected_quadrants(histogram), histogram["symmetry_axis"])
     # Import lazily so basic argument parsing does not import numerical libraries.
     if __package__:
         from .spectrum_calibration import CalibrationSettings
@@ -100,7 +128,9 @@ def validate_settings(config, require_input=False):
 
 
 def validate_abel_center(center):
-    if center is not None and any(value is None or not math.isfinite(value) or value < 0 for value in center):
+    if center is not None and (len(center) != 2 or any(
+        not isinstance(value, Real) or not math.isfinite(value) or value < 0 for value in center
+    )):
         raise ValueError("Enter both Abel center coordinates as finite, nonnegative pixel positions.")
 
 
@@ -112,10 +142,8 @@ def parse_centroid_args(argv=None):
                         help="Use Daun's nonnegative solver for inverse Abel reconstruction")
     parser.add_argument("--abel-center", nargs=2, type=float, metavar=("X", "Y"),
                         help="Fixed zero-based histogram pixel center for Abel inversion")
-    parser.add_argument("--quadrants", default=",".join(QUADRANT_ORDER),
+    parser.add_argument("--quadrants",
                         help="Comma-separated detector quadrants after rotation: ur, ul, ll, lr")
-    parser.add_argument("--symmetry-axis", choices=SYMMETRY_AXES, default="none",
-                        help="Symmetry averaging for Abel inversion")
     parser.add_argument("--checkpoint-cache", type=Path,
                         help="Directory for reusable checkpoints keyed by raw inputs and detection settings.")
     parser.add_argument("--checkpoint-only", action="store_true",
@@ -124,6 +152,8 @@ def parse_centroid_args(argv=None):
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}
     for group, key, default in options():
+        if key in QUADRANT_KEYS:
+            continue
         kwargs = {"dest": f"{group}__{key}", "default": argparse.SUPPRESS}
         if isinstance(default, bool):
             kwargs["action"] = argparse.BooleanOptionalAction
@@ -133,6 +163,13 @@ def parse_centroid_args(argv=None):
             kwargs["choices"] = choices[key]
         if key == "abel_rotation_deg":
             kwargs["help"] = "Counterclockwise rotation after centering and before Abel inversion (default: 0 degrees)"
+        elif key == "abel_brightest":
+            kwargs["help"] = "Center on the brightest histogram pixel (default: on)"
+        elif key in ABEL_CENTER_KEYS:
+            coordinate = "column" if key == "abel_center_x" else "row"
+            kwargs["help"] = f"Fixed zero-based histogram {coordinate} before rotation; requires --no-abel-brightest"
+        elif key == "symmetry_axis":
+            kwargs.update(choices=SYMMETRY_AXES, help="Symmetry averaging for Abel inversion")
         elif key == "tuning_frame_index":
             kwargs.update(type=int, help="Global tuning frame index (default: random frame)")
         elif key == "frame_limit":
@@ -151,9 +188,22 @@ def parse_centroid_args(argv=None):
             attr = f"{group}__{key}"
             if hasattr(args, attr):
                 section(args.settings, group)[key] = getattr(args, attr)
-        validate_settings(args.settings, require_input=True)
+        vmi = args.settings["vmi_picasso"]
+        histogram = vmi["histogram"]
+        if args.quadrants is not None:
+            selected = parse_quadrants(args.quadrants) if args.quadrants else (False,) * len(QUADRANT_KEYS)
+            histogram.update(zip(QUADRANT_KEYS, selected, strict=True))
         validate_abel_center(args.abel_center)
-        args.quadrant_options = quadrant_transform_options(args.quadrants, args.symmetry_axis)
+        if args.abel_center is not None:
+            histogram["abel_brightest"] = False
+            histogram.update(zip(ABEL_CENTER_KEYS, args.abel_center, strict=True))
+        validate_settings(args.settings, require_input=True)
+        if args.abel_center is None and _inverts(vmi) and not histogram["abel_brightest"]:
+            args.abel_center = [histogram[key] for key in ABEL_CENTER_KEYS]
+        args.quadrants = selected_quadrants(histogram)
+        args.symmetry_axis = histogram["symmetry_axis"]
+        args.quadrant_options = (quadrant_transform_options(args.quadrants, args.symmetry_axis)
+                                 if _inverts(vmi) else {})
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     return args
@@ -164,6 +214,8 @@ def centroid_cli_args(config):
     validate_settings(config, require_input=True)
     result = []
     for group, key, default in options():
+        if key in QUADRANT_KEYS:
+            continue
         value = section(config, group)[key]
         if value is None:
             continue
@@ -174,4 +226,5 @@ def centroid_cli_args(config):
             if key == "tuning_frame_index" or isinstance(default, int):
                 value = int(value)
             result.append("--" + flag + "=" + str(value))
+    result.append("--quadrants=" + selected_quadrants(section(config, "histogram")))
     return result

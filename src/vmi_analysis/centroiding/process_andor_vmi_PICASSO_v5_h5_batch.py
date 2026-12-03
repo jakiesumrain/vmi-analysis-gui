@@ -753,6 +753,7 @@ def perform_abel_transform(vmi_2d):
 
         regularization = " (nonnegative)" if CLI_ARGS.daun_nonnegative else ""
         print(f"[Abel] Method: {ABEL_METHODS[CLI_ARGS.abel_method]}{regularization} inverse Abel transform")
+        print(f"[Abel] Quadrants: {CLI_ARGS.quadrants}, symmetry: {CLI_ARGS.symmetry_axis}")
         tr = abel.Transform(
             vmi_2d,
             method=CLI_ARGS.abel_method,

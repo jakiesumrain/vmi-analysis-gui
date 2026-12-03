@@ -99,7 +99,8 @@ def render_results(output, entries):
         band = f"{meta['band_min']:g}–{meta['band_max']:g} eV"
         continuum = "above the local continuum" if meta["subtract_background"] else "including continuum"
         ion_unit = "clustered arrivals" if meta["source"] == "clusters" else "pixel hits"
-        context.set_text(f"{meta['matched']:,}/{meta['total']:,} matched shots · {ion_unit}"
+        context.set_text(f"{shot_covariance.inversion_label(meta)} · "
+                         f"{meta['matched']:,}/{meta['total']:,} matched shots · {ion_unit}"
                          + (f" · 4d control {band}, {continuum}" if mode.value == "gmd_4d" else ""))
         return map_figure(path, mode.value, color_limit, highlight=highlight.value)
 

@@ -62,6 +62,29 @@ class CentroidOptionsTests(unittest.TestCase):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_centroid_args(args)
 
+    def test_abel_quadrants_are_validated_only_when_inverting(self):
+        defaults = parse_centroid_args(["--h5-dir=data"])
+        self.assertEqual(defaults.quadrant_options, {"use_quadrants": (True,) * 4, "symmetry_axis": None})
+        invalid = ["--h5-dir=data", "--quadrants=ul"]
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_centroid_args(invalid)
+        self.assertEqual(parse_centroid_args([*invalid, "--no-abel"]).quadrant_options, {})
+        self.assertEqual(parse_centroid_args([*invalid, "--tuning-only"]).quadrant_options, {})
+
+    def test_abel_center_modes(self):
+        base = ["--h5-dir=data"]
+        coordinates = ["--abel-center-x=476.5", "--abel-center-y=473"]
+        self.assertIsNone(parse_centroid_args([*base, *coordinates]).abel_center)
+        fixed = parse_centroid_args([*base, *coordinates, "--no-abel-brightest"])
+        self.assertEqual(fixed.abel_center, [476.5, 473.0])
+        explicit = parse_centroid_args([*base, "--abel-center", "476.5", "473"])
+        self.assertEqual(explicit.settings, fixed.settings)
+        incomplete = [*base, "--no-abel-brightest", coordinates[0]]
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_centroid_args(incomplete)
+        for flag in ("--no-abel", "--tuning-only"):
+            self.assertIsNone(parse_centroid_args([*incomplete, flag]).abel_center)
+
 
 class SavedSettingsTests(unittest.TestCase):
     def test_custom_binning_config_migrates_once_without_overwriting_saved_paths(self):
@@ -272,11 +295,24 @@ class GuiSubmissionTests(unittest.TestCase):
         store = {MIGRATED_KEY: True, storage_key("vmi_picasso", "h5_dir"): "chosen data",
                  storage_key("energy_calibration", "alpha"): .0007,
                  storage_key("histogram", "abel_rotation_deg"): 17.5,
+                 storage_key("histogram", "abel_brightest"): False,
+                 storage_key("histogram", "abel_center_x"): 476,
+                 storage_key("histogram", "abel_center_y"): 473,
+                 storage_key("histogram", "quadrant_ur"): False,
+                 storage_key("histogram", "quadrant_ll"): False,
+                 storage_key("histogram", "quadrant_lr"): False,
+                 storage_key("histogram", "symmetry_axis"): "both",
                  storage_key("vmi_picasso", "tuning_frame_index"): None,
                  storage_key("spectrum_plot", "x_max"): None}
         job = self.submit_form(centroid, store)
         self.assertNotIn("--config", job.cmd)
-        cfg = parse_centroid_args(job.cmd[3:]).settings
+        args = parse_centroid_args(job.cmd[3:])
+        self.assertEqual(args.abel_center, [476.0, 473.0])
+        self.assertEqual(job.extra["panel_form"]["histogram.abel_center_y"], 473.0)
+        self.assertEqual(args.quadrant_options, {"use_quadrants": (False, True, False, False),
+                                                "symmetry_axis": (0, 1)})
+        self.assertEqual(job.extra["panel_form"]["histogram.symmetry_axis"], "both")
+        cfg = args.settings
         self.assertEqual(cfg["vmi_picasso"]["h5_dir"], "chosen data")
         self.assertEqual(cfg["vmi_picasso"]["energy_calibration"]["alpha"], .0007)
         self.assertEqual(cfg["vmi_picasso"]["histogram"]["abel_rotation_deg"], 17.5)
@@ -308,24 +344,25 @@ class GuiSubmissionTests(unittest.TestCase):
             self.assertIn(canonical_path(source), access.reads)
             self.assertIn(canonical_path(job.extra["histogram"]), access.writes)
 
-    def test_pes_abel_options_are_folded_by_default(self):
+    def test_abel_options_are_folded_by_default(self):
         from nicegui import Client, app, ui
-        from vmi_analysis.gui.panels import pes
+        from vmi_analysis.gui.panels import centroid, pes
 
         manager = Mock()
         manager.jobs.return_value = []
-        client = Client(ui.page("/_test_pes_abel_options"))
-        try:
-            with client, patch.object(app.storage, "_general", {MIGRATED_KEY: True}):
-                pes.build(manager)
-            expansion = next(
-                element for element in client.elements.values()
-                if element.__class__.__name__ == "Expansion"
-                and "Abel inversion options" in getattr(element, "text", "")
-            )
-            self.assertFalse(expansion.value)
-        finally:
-            client.delete()
+        for panel in (centroid, pes):
+            with self.subTest(panel=panel.__name__):
+                client = Client(ui.page("/_test_abel_options"))
+                try:
+                    with client, patch.object(app.storage, "_general", {MIGRATED_KEY: True}):
+                        panel.build(manager)
+                    expansion = next(
+                        element for element in client.elements.values()
+                        if isinstance(element, ui.expansion) and "Abel inversion options" in element.text
+                    )
+                    self.assertFalse(expansion.value)
+                finally:
+                    client.delete()
 
     def test_pes_submits_selected_method_order_and_image_override(self):
         from vmi_analysis.gui.panels import pes

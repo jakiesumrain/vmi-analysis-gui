@@ -1444,10 +1444,34 @@ photoelectron spectrum, the CSV, and the Xe 4d fit. When off there is no
 \code{vmi\_\allowbreak{}3d\_\allowbreak{}abel.npy} and no spectrum. \\
 \addlinespace
 \emph{Image rotation before Abel inversion ($^\circ$)} & number, 0 & \code{histogram.\allowbreak{}abel\_\allowbreak{}rotation\_\allowbreak{}deg} &
-\code{-\allowbreak{}-\allowbreak{}abel-\allowbreak{}rotation-\allowbreak{}deg} & Rotate after centering on the brightest pixel
+\code{-\allowbreak{}-\allowbreak{}abel-\allowbreak{}rotation-\allowbreak{}deg} & Rotate after centering
 to align the polarization vertically. Use 0 if it is already vertical.
 Positive angles turn counterclockwise. Other than right angles, rotations
 interpolate on the centered grid. \\
+\addlinespace
+\emph{Use brightest pixel as center} & checkbox, on &
+\code{histogram.}\allowbreak\code{abel\_brightest} &
+\code{-\allowbreak{}-\allowbreak{}abel-\allowbreak{}brightest} & Use the brightest histogram pixel as the Abel center.
+Clear the checkbox to enter a fixed center. \\
+\addlinespace
+\emph{Center X}, \emph{Center Y} & numbers, blank &
+\code{histogram.}\allowbreak\code{abel\_center\_x}, \code{abel\_center\_y} &
+\code{-\allowbreak{}-\allowbreak{}abel-\allowbreak{}center X Y} & Enter both coordinates for a fixed center. X is the zero-based
+column and Y is the zero-based row of the histogram before rotation. \\
+\addlinespace
+\emph{Abel inversion options} & four checkboxes, all on &
+\code{histogram.}\allowbreak\code{quadrant\_ur}, \code{quadrant\_ul},
+\code{quadrant\_ll}, \code{quadrant\_lr} &
+\code{-\allowbreak{}-\allowbreak{}quadrants} & Selects the detector quadrants after centering and
+rotation. Q0 is upper right, Q1 upper left, Q2 lower left, and Q3 lower right.
+Pass comma-separated names such as \code{ul,ll} on the command line. \\
+\addlinespace
+\emph{Symmetry axis} & select, none &
+\code{histogram.}\allowbreak\code{symmetry\_axis} &
+\code{-\allowbreak{}-\allowbreak{}symmetry-\allowbreak{}axis} & Choose \code{none}, \code{vertical},
+\code{horizontal}, or \code{both}. With \code{none}, use all four quadrants.
+Vertical symmetry needs an upper and a lower quadrant. Horizontal symmetry
+needs a left and a right quadrant. Both axes can use a single quadrant. \\
 \addlinespace
 \emph{Histogram resolution factor} & number, 1 & \code{histogram.\allowbreak{}resolution\_\allowbreak{}factor} &
 \emph{-\allowbreak{}-\allowbreak{}resolution-\allowbreak{}factor} & Upscales the 2D histogram and the event

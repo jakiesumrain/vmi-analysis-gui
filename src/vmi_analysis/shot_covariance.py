@@ -14,6 +14,7 @@ from .circularization.checkpoint import correct_checkpoint
 from .centroiding.frame_roster import PROCESSED, successful_shots
 from .ion_pipeline import MM_PER_PS
 from .ion_pipeline_backend import decode
+from .imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, quadrant_transform_options
 from .pes_julia import julia_runtime, _julia_environment, uniform_windows
 from .shot_pairing import pair_shots
 
@@ -25,6 +26,11 @@ YIELD_REFERENCE_4D = 140.0
 YIELD_REFERENCE_GMD2 = 7.0
 ENERGY_CSV = "covariance-by-energy-and-delay.csv"
 ENERGY_FIELDS = ("map_energy_min", "map_energy_max", "map_bin_width")
+ELECTRON_BACKENDS = {"pbasex": "Julia pBASEX", "pyabel": "PyAbel"}
+
+
+def selected_quadrants(settings):
+    return [name for name, enabled in zip(QUADRANT_ORDER, settings["quadrants"], strict=True) if enabled]
 
 
 def energy_windows(settings):
@@ -34,6 +40,15 @@ def energy_windows(settings):
 
 
 def validate_energy_coverage(settings, windows):
+    backend = settings.get("electron_backend", "pbasex")
+    if backend not in ELECTRON_BACKENDS:
+        raise ValueError("Choose a supported electron inversion backend.")
+    if backend == "pyabel":
+        if settings.get("abel_method", "hansenlaw") not in ABEL_METHODS:
+            raise ValueError("Choose a supported PyAbel method.")
+        quadrant_transform_options(",".join(selected_quadrants(settings)), settings.get("symmetry_axis", "none"))
+        # The radial coverage depends on the camera shape in each delay's checkpoint.
+        return
     with h5py.File(settings["basis"], "r") as basis:
         if "x" not in basis or basis["x"].size < 2:
             raise ValueError("Choose a pBASEX basis with a radial grid.")
@@ -264,6 +279,13 @@ def electron_yields(camera, scratch, settings, windows):
     checkpoint = scratch / "events.h5"
     correct_checkpoint(Path(camera["path"]), checkpoint, scratch / "counts.npy",
                        shape=shape, resolution=resolution, center=center, warp=None, metadata={})
+    if settings.get("electron_backend", "pbasex") == "pyabel":
+        from .pes_shots import shot_window_yields
+
+        return shot_window_yields(checkpoint, windows, rotation=settings["rotation"], alpha=settings["alpha"],
+                                  method=settings.get("abel_method", "hansenlaw"),
+                                  quadrants=selected_quadrants(settings),
+                                  symmetry_axis=settings.get("symmetry_axis", "none"))
     table = scratch / "electron.csv"
     window_file = scratch / "windows.tsv"
     window_file.write_text("".join(f"{low}\t{high}\n" for low, high in windows), encoding="ascii")
