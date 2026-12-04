@@ -17,12 +17,13 @@ from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPL
 from vmi_analysis.tof_energy_covariance import FORMAT
 
 from .. import shared, theme
-from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
+from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, style_delay_scan_fonts
 from ..jobs import Job, ResourceBusyError
-from .common import JobView, action_bar, field_grid, num_input, path_input, persist
+from .common import JobView, action_bar, field_grid, num_input, path_input, persist, plot_range_fields, relayout_axis
+from .ion_pipeline import resizable_delay_plot
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
-from .shot_covariance import covariance_plot, replace_plot_traces, uncertainty_fields
+from .shot_covariance import replace_plot_traces, uncertainty_fields
 from .tof_energy_covariance import MODES
 
 
@@ -128,7 +129,8 @@ def spectra_figure(result, mode, intervals, *, show_sigma=False):
                                error_y=dict(type="data", array=sigma[valid_sigma], color=color, thickness=1, width=2))
     _style(figure, "")
     figure.update_layout(xaxis_title="Electron kinetic energy (eV)", yaxis_title="Partial covariance",
-                         showlegend=True, legend=dict(groupclick="togglegroup", orientation="h", y=1.02))
+                         showlegend=True, legend=dict(groupclick="togglegroup", orientation="h",
+                                                      x=0, y=1.02, yanchor="bottom"))
     figure.update_yaxes(zeroline=True)
     return style_delay_scan_fonts(figure)
 
@@ -175,6 +177,31 @@ def show_results(job):
         controls = ui.select(MODES, value="gmd", label="Covariance controls").props("outlined dense")
         sigma, intervals = uncertainty_fields(job.extra["replicates"], show_sigma=False, show_interval=True)
         intervals.text = "Show pointwise 95% bootstrap intervals"
+
+    theme.form_section("Axis limits for all electron spectra")
+    axis_limits = {}
+
+    def bind_axis(axis, fields):
+        minimum, maximum, warning = fields
+
+        def update_axis():
+            bounds = minimum.value, maximum.value
+            try:
+                limits = linear_axis_limits(*bounds)
+            except ValueError:
+                warning.set_visibility(True)
+                return
+            warning.set_visibility(False)
+            axis_limits[axis] = limits
+            for _, _, chart in charts:
+                relayout_axis(chart, axis, *bounds)
+
+        minimum.on_value_change(update_axis)
+        maximum.on_value_change(update_axis)
+
+    bind_axis("xaxis", plot_range_fields("X", "eV"))
+    bind_axis("yaxis", plot_range_fields("Y"))
+
     def active_mode():
         return tuple(MODES).index(controls.value)
 
@@ -204,8 +231,10 @@ def show_results(job):
             ui.plotly(tof_figure(result)).classes("w-full min-w-0")
         status = ui.label().classes("vmi-caption").props("role=status")
         figure = plot(result, active_mode(), status)
+        for axis, limits in axis_limits.items():
+            figure.layout[axis].update(limits)
         if single:
-            chart = covariance_plot(figure, x_unit="eV")
+            chart = resizable_delay_plot(figure)
         else:
             figure.update_layout(height=340, margin=dict(l=68, r=16, t=54, b=56))
             chart = ui.plotly(figure.to_plotly_json()).classes("w-full min-w-0")
