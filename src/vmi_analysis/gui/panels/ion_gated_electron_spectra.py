@@ -12,8 +12,9 @@ import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED,
-                                                    RESULT_NAME, gate_bins, parse_gates, read_axis, validate_bootstrap)
-from vmi_analysis.tof_energy_covariance import ARCHIVE, FORMAT
+                                                    RESULT_NAME, archive_sources, gate_bins, parse_gates,
+                                                    read_axis, validate_bootstrap)
+from vmi_analysis.tof_energy_covariance import FORMAT
 
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
@@ -22,24 +23,11 @@ from .common import JobView, action_bar, field_grid, num_input, path_input, pers
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
 from .shot_covariance import covariance_plot, replace_plot_traces, uncertainty_fields
-from .tof_energy_covariance import MODES, archives
+from .tof_energy_covariance import MODES
 
 
 JOB_NAME = "Ion-gated electron spectra"
 SETTINGS_KEY = "ion_gated_electron_spectra"
-
-
-def archive_sources(path):
-    if path.is_file():
-        return (path,)
-    if not path.is_dir():
-        raise ValueError("The selected archive or run folder does not exist.")
-    if (direct := path / ARCHIVE).is_file():
-        return (direct,)
-    entries = sorted(archives(path), key=lambda entry: (entry[1]["delay_mm"], entry[0].parent.name))
-    if not entries:
-        raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
-    return tuple(source for source, _ in entries)
 
 
 def archive_tof_edges(path):

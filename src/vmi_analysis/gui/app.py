@@ -20,7 +20,7 @@ from .jobs import MANAGER, ResourceBusyError
 from .panel_operations import build_registry
 from .startup import startup_port
 from .panels import (accumulate, agent, binning, calibration, centroid, circularize,
-                     dark, electron_delay_scan, gmd_map, ion_delay_scan, ion_gated_electron_spectra,
+                     dark, delay_feature_covariance, electron_delay_scan, gmd_map, ion_delay_scan, ion_gated_electron_spectra,
                      ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
                      ion_tof_fallback, ion_unpack, movie, pes, pes_julia, shot_covariance, shot_pairing,
                      tof_energy_covariance)
@@ -131,6 +131,7 @@ TABS = [
     (shot_covariance.JOB_NAME, shot_covariance),
     (tof_energy_covariance.JOB_NAME, tof_energy_covariance),
     (ion_gated_electron_spectra.JOB_NAME, ion_gated_electron_spectra),
+    (delay_feature_covariance.JOB_NAME, delay_feature_covariance),
     (ion_live.JOB_NAME, ion_live),
     (ion_unpack.JOB_NAME, ion_unpack),
     (ion_tof_fallback.JOB_NAME, ion_tof_fallback),
@@ -156,6 +157,7 @@ TAB_ICONS = {
     shot_covariance.JOB_NAME: "scatter_plot",
     tof_energy_covariance.JOB_NAME: "grid_on",
     ion_gated_electron_spectra.JOB_NAME: "multiline_chart",
+    delay_feature_covariance.JOB_NAME: "show_chart",
     ion_live.JOB_NAME: "sensors",
     ion_unpack.JOB_NAME: "memory",
     ion_tof_fallback.JOB_NAME: "timer",
@@ -171,7 +173,7 @@ SIDEBAR_GROUPS = (
                     ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
     ("Experimental", ((None, (ion_delay_scan.JOB_NAME, electron_delay_scan.JOB_NAME,
                               shot_covariance.JOB_NAME, tof_energy_covariance.JOB_NAME,
-                              ion_gated_electron_spectra.JOB_NAME)),)),
+                              ion_gated_electron_spectra.JOB_NAME, delay_feature_covariance.JOB_NAME)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
 

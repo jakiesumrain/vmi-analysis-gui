@@ -126,10 +126,14 @@ def summarize(rows, ids, segments, replicates, block, seed):
     return summarize_windows(rows, ids, segments, replicates, block, seed)[0]
 
 
-def bootstrap_shots(ids, segments, replicates, block, seed):
-    # Resample intact shot rows within runs. Never bridge a missing shot or acquisition boundary.
+def contiguous_shot_runs(ids, segments):
+    """Index contiguous acquired shots without crossing a gap or segment boundary."""
     breaks = np.flatnonzero((np.diff(ids) != 1) | (np.diff(segments) != 0)) + 1
-    runs = np.split(np.arange(len(ids)), breaks)
+    return np.split(np.arange(len(ids)), breaks)
+
+
+def bootstrap_shots(ids, segments, replicates, block, seed):
+    runs = contiguous_shot_runs(ids, segments)
     if not replicates or any(len(run) < block for run in runs) or all(len(run) == block for run in runs):
         return
     rng = np.random.default_rng(seed)

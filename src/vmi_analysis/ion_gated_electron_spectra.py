@@ -9,13 +9,26 @@ from tempfile import TemporaryDirectory
 import h5py
 import numpy as np
 
-from .tof_energy_covariance import FORMAT, MAX_MAP_CELLS, summarize_maps
+from .tof_energy_covariance import ARCHIVE, FORMAT, MAX_MAP_CELLS, archives, summarize_maps
 
 
 RESULT_NAME = "ion-gated-electron-spectra.npz"
 DEFAULT_REPLICATES = 1000
 DEFAULT_BLOCK = 10
 DEFAULT_SEED = 0
+
+
+def archive_sources(path):
+    if path.is_file():
+        return (path,)
+    if not path.is_dir():
+        raise ValueError("The selected archive or run folder does not exist.")
+    if (direct := path / ARCHIVE).is_file():
+        return (direct,)
+    entries = archives(path)
+    if not entries:
+        raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
+    return tuple(source for source, _ in entries)
 
 
 def parse_gates(text):
@@ -44,21 +57,21 @@ def validate_bootstrap(replicates, block, seed):
         raise ValueError("Use zero or at least two bootstrap draws, a positive block length, and a nonnegative seed.")
 
 
-def gate_bins(tof_edges, gates):
+def gate_bins(edges, gates, *, axis="TOF", unit="ns"):
     starts, stops = [], []
     for name, lo, hi in gates:
         bounds = np.array([lo, hi])
-        indices = np.abs(bounds[:, None] - tof_edges).argmin(axis=1)
-        nearest = tof_edges[indices]
+        indices = np.abs(bounds[:, None] - edges).argmin(axis=1)
+        nearest = edges[indices]
         for bound in bounds[~np.isclose(nearest, bounds, rtol=1e-12, atol=1e-9)]:
-            right = np.searchsorted(tof_edges, bound)
-            if 0 < right < len(tof_edges):
-                detail = f"{bound:.10g} ns is between {tof_edges[right - 1]:.10g} and {tof_edges[right]:.10g} ns."
+            right = np.searchsorted(edges, bound)
+            if 0 < right < len(edges):
+                detail = f"{bound:.10g} {unit} is between {edges[right - 1]:.10g} and {edges[right]:.10g} {unit}."
             else:
-                detail = f"{bound:.10g} ns is outside {tof_edges[0]:.10g}–{tof_edges[-1]:.10g} ns."
-            raise ValueError(f"Gate {name!r} must span whole saved TOF bins. {detail}")
+                detail = f"{bound:.10g} {unit} is outside {edges[0]:.10g}–{edges[-1]:.10g} {unit}."
+            raise ValueError(f"Gate {name!r} must span whole saved {axis} bins. {detail}")
         if indices[0] == indices[1]:
-            raise ValueError(f"Gate {name!r} must span at least one whole saved TOF bin.")
+            raise ValueError(f"Gate {name!r} must span at least one whole saved {axis} bin.")
         starts.append(indices[0])
         stops.append(indices[1])
     return np.array(starts), np.array(stops)

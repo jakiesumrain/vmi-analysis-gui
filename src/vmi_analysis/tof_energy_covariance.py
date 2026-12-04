@@ -22,6 +22,15 @@ TOF_FIELDS = ("map_tof_min", "map_tof_max", "map_tof_bin_width")
 MAX_MAP_CELLS = 50_000
 
 
+def archives(output):
+    entries = []
+    for path in output.glob(f"*/{ARCHIVE}"):
+        with h5py.File(path, "r") as file:
+            if file.attrs.get("format") == FORMAT:
+                entries.append((path, dict(file.attrs)))
+    return sorted(entries, key=lambda entry: (entry[1]["delay_mm"], entry[0].parent.name))
+
+
 def map_grids(settings):
     try:
         tof = uniform_windows(*(settings[key] for key in TOF_FIELDS))

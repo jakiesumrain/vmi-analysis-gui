@@ -120,7 +120,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
                                       "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback", "electron_delay_scan",
                                       "shot_pairing", "shot_covariance", "tof_energy_covariance",
-                                      "ion_gated_electron_spectra"})
+                                      "ion_gated_electron_spectra", "delay_feature_covariance"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")

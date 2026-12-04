@@ -214,6 +214,10 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         for archive in values("--archive"):
             read(archive)
         write(value("--output-dir"))
+    elif module == "vmi_analysis.delay_feature_covariance":
+        for run in values("--run"):
+            read(run)
+        write(value("--output-dir"))
     elif module == "vmi_analysis.shot_pairing":
         read(value("--ion-dir"))
         read(value("--electron-dir"))
