@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+from functools import partial
 import io
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from vmi_analysis.tof_energy_covariance import FORMAT
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, style_delay_scan_fonts
 from ..jobs import Job, ResourceBusyError
+from ..plot_deck import capture_figure, powerpoint_button
 from ..settings import ION_GATED_SPECTRA_KEY as SETTINGS_KEY, ION_GATED_SPECTRA_VIEW_DEFAULTS
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist, plot_range_fields, relayout_axis
 from .ion_pipeline import resizable_delay_plot
@@ -166,6 +168,11 @@ def load_results(job):
     return results
 
 
+def delay_title(path, result):
+    position = float(result["delay_mm"])
+    return f"{position:g} mm" if np.isfinite(position) else path.parent.name
+
+
 def show_results(job):
     if job.status != "done":
         return
@@ -241,9 +248,7 @@ def show_results(job):
         sigma.set_enabled(any(np.isfinite(result["se"][mode]).any() for _, result in results))
 
     def add_delay(path, result):
-        position = float(result["delay_mm"])
-        title = f"{position:g} mm" if np.isfinite(position) else path.parent.name
-        ui.label(title).classes("vmi-subtitle vmi-ion-delay")
+        ui.label(delay_title(path, result)).classes("vmi-subtitle vmi-ion-delay")
         ui.label(f"{int(result['matched']):,} paired shots · "
                  f"{path.name if single else path.parent.name}").classes("vmi-caption")
         if single:
@@ -267,9 +272,31 @@ def show_results(job):
             tof.on_value_change(show_tof)
         charts.append((result, status, chart))
 
+    def deck_slides():
+        mode = active_mode()
+        controls_label = MODES[controls.value]
+        show_sigma, show_intervals = sigma.value, intervals.value
+        limits = axis_limits.copy()
+
+        async def capture_spectrum(result):
+            figure = spectra_figure(result, mode, show_intervals, show_sigma=show_sigma)
+            figure.update_layout(limits)
+            return await capture_figure(figure)
+
+        slides = []
+        for path, result in results:
+            title = f"{JOB_NAME} · {delay_title(path, result)}"
+            caption = f"{controls_label} · {int(result['matched']):,} paired shots · {path.parent.name}"
+            if not np.isfinite(result["covariance"][mode]).any():
+                caption += " · Covariance undefined"
+            slides.append((title, caption, partial(capture_spectrum, result)))
+        return slides
+
     update_controls(active_mode())
-    ui.button("Download spectra (CSV)", icon="download",
-              on_click=lambda: download_csv(results, active_mode())).props("flat")
+    with ui.row().classes("items-center gap-2"):
+        ui.button("Download spectra (CSV)", icon="download",
+                  on_click=lambda: download_csv(results, active_mode())).props("flat")
+        powerpoint_button("ion-gated-electron-spectra", deck_slides)
     if single:
         add_delay(*results[0])
     else:
