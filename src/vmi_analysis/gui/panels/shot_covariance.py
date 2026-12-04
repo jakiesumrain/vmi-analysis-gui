@@ -18,16 +18,16 @@ from vmi_analysis.shot_covariance import (
     YIELD_SERIES, energy_windows, four_d_windows, restore_standard_errors, saved_yields, validate_energy_coverage, windows_for,
     yields_at_reference,
 )
-from vmi_analysis.tof_energy_covariance import TOF_FIELDS, map_grids
+from vmi_analysis.tof_energy_covariance import ARCHIVE, TOF_FIELDS, map_grids
 from .. import shared, theme
-from ..agent_panels import number
+from ..agent_panels import boolean, number
 from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
 from ..jobs import TERMINAL, Job, ResourceBusyError, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
 from .centroid import centroid_job
-from .common import (JobView, action_bar, bind_plot_range, check_grid, field_grid, file_url, num_input, path_input,
-                     persist, plot_range_fields)
+from .common import (JobView, action_bar, adopt_agent_form, bind_plot_range, check_grid, field_grid, file_url,
+                     num_input, path_input, persist, plot_range_fields)
 from .electron_delay_scan import electron_positions
 from .ion_pipeline import bind_delay_controls, delay_axis_layout, delay_range_fields, resizable_delay_plot
 from .ion_pipeline_options import integer, luna_settings, options_form
@@ -35,6 +35,7 @@ from .ion_pipeline_options import integer, luna_settings, options_form
 
 JOB_NAME = "Electron–Ion Covariance"
 TOF_JOB_NAME = "TOF–Electron Covariance"
+TOF_SETTINGS_KEY = "tof_energy_covariance"
 COVARIANCE_CSV = "covariance.csv"
 RUN_PREFIX = "covariance-"
 TOF_RUN_PREFIX = "tof-energy-covariance-"
@@ -64,6 +65,9 @@ TOF_NUMBERS = {
     "map_tof_min": ("Ion TOF min (ns)", 8000), "map_tof_max": ("Ion TOF max (ns)", 11000),
     "map_tof_bin_width": ("Ion TOF bin width (ns)", 100),
 }
+SCAN_DEFAULTS = dict(pattern="*.h5", dataset="raw/data", electron_backend="pbasex", rotation=90,
+                     abel_method="hansenlaw", symmetry_axis="none", subtract_background=False,
+                     q0=True, q1=True, q2=True, q3=True)
 
 
 def inversion_label(cfg):
@@ -116,8 +120,8 @@ def scan_job(values, *, tof_map=False):
     if paths["output"].exists() and not paths["output"].is_dir():
         raise ValueError("Choose a directory for the covariance results.")
     cfg = luna_settings(values)
-    cfg.update(electron_backend=backend, subtract_background=values["subtract_background"],
-               rotation=values["rotation"])
+    cfg.update(electron_backend=backend, subtract_background=boolean(values["subtract_background"]),
+               rotation=integer(values["rotation"], "rotation"))
     if backend == "pbasex":
         julia_executable()
         cfg.update(repo=str(pbasex_repo_path(paths["repo"])),
@@ -125,7 +129,7 @@ def scan_job(values, *, tof_map=False):
     else:
         cfg.update(abel_method=values.get("abel_method", "hansenlaw"),
                    symmetry_axis=values.get("symmetry_axis", "none"))
-    cfg["quadrants"] = [int(values.get(f"q{i}", True)) for i in range(4)]
+    cfg["quadrants"] = [int(boolean(values.get(f"q{i}", True))) for i in range(4)]
     if not any(cfg["quadrants"]):
         raise ValueError("Select at least one detector quadrant.")
     for key, (label, _) in (TOF_NUMBERS if tof_map else NUMBERS).items():
@@ -167,6 +171,10 @@ def scan_job(values, *, tof_map=False):
     snapshot = centroid_settings()
     vmi = snapshot["vmi_picasso"]
     cfg["camera_meta"] = vmi["h5_meta"]
+    if tof_map:
+        job.extra["panel_form"] = {**values, **{key: cfg[key] for key in values.keys() & cfg.keys()},
+                                   **{key: str(path) for key, path in paths.items()},
+                                   "pattern": cfg["camera_pattern"], "dataset": cfg["camera_dataset"]}
     stem = Path(vmi["checkpoint_file"]).stem
     vmi.update(box_size=cfg["box"], min_net_gradient=cfg["gradient"], h5_pattern=pattern,
                h5_dataset=values["dataset"].strip())
@@ -174,10 +182,12 @@ def scan_job(values, *, tof_map=False):
     vmi["histogram"]["enable_abel"] = False
     vmi["gmd"]["enable_gmd_weighting"] = False
     command = [sys.executable, "-m", "vmi_analysis.tof_energy_covariance"] if tof_map else MODULE
-    for delay, ion, electron in pairs:
+    for index, (delay, ion, electron) in enumerate(pairs, 1):
         if not any(f.is_file() for f in electron.glob(pattern)):
             raise ValueError(f"No camera files match {pattern} in {electron}.")
         destination = output / electron.name
+        if tof_map:
+            job.extra[f"covariance_map_{index}"] = str(destination / ARCHIVE)
         vmi.update(h5_dir=str(electron), output_dir=str(destination),
                    checkpoint_file=f"{stem}-{electron.name}.h5")
         centroid = centroid_job(snapshot)
@@ -681,16 +691,23 @@ def render_results(output, rows, cfg):
 
 def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=show_saved):
     job_name = TOF_JOB_NAME if tof_map else JOB_NAME
-    view = JobView(jobs, job_name=job_name, results_builder=results_builder)
+    fields = {}
+
+    def restore_form(job):
+        for key, value in adopt_agent_form(job, TOF_SETTINGS_KEY).items():
+            if key in fields:
+                fields[key].value = value
+
+    view = JobView(jobs, job_name=job_name, results_builder=results_builder,
+                   attach_builder=restore_form if tof_map else None)
     summary = ("Map shot-to-shot covariance between ion TOF and electron energy at each delay." if tof_map else
                "Measure covariance between gated ion counts and electron yield at each delay.")
     theme.panel_header(job_name, summary, view=view)
     if shared.SERVER:
         ui.label("This covariance panel runs on a local server.").classes("vmi-caption")
         return
-    fields = {}
     store = shared.settings_store()
-    settings_key = "tof_energy_covariance" if tof_map else "shot_covariance"
+    settings_key = TOF_SETTINGS_KEY if tof_map else "shot_covariance"
     number_fields = TOF_NUMBERS if tof_map else NUMBERS
 
     def save(control, key):
@@ -738,13 +755,13 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
         options_form(save, default_source="clusters")
         theme.form_section("Electron centroiding")
         with field_grid():
-            save(ui.input("Camera HDF5 pattern", value="*.h5").props("outlined dense"), "pattern")
-            save(ui.input("Frame dataset", value="raw/data").props("outlined dense"), "dataset")
+            save(ui.input("Camera HDF5 pattern", value=SCAN_DEFAULTS["pattern"]).props("outlined dense"), "pattern")
+            save(ui.input("Frame dataset", value=SCAN_DEFAULTS["dataset"]).props("outlined dense"), "dataset")
         numbers("box", "gradient")
         ui.label("Other detection settings come from Centroiding. Matching checkpoints in the output "
                  "directory are reused.").classes("vmi-caption")
         theme.form_section("Electron inversion")
-        backend = save(ui.select(ELECTRON_BACKENDS, value="pbasex", label="Inversion backend")
+        backend = save(ui.select(ELECTRON_BACKENDS, value=SCAN_DEFAULTS["electron_backend"], label="Inversion backend")
                        .classes("w-full").props("outlined dense"), "electron_backend")
         sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
         with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
@@ -762,23 +779,26 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
                 field = save(num_input(label, value, step="any"), key)
                 if key == "reg":
                     field.bind_visibility_from(backend, "value", lambda value: value == "pbasex")
-            save(ui.select([0, 90, 180, 270], value=90, label="Rotation (° CCW)").props("outlined dense"), "rotation")
+            save(ui.select([0, 90, 180, 270], value=SCAN_DEFAULTS["rotation"], label="Rotation (° CCW)")
+                 .props("outlined dense"), "rotation")
         with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pyabel"):
-            save(ui.select(ABEL_METHODS, value="hansenlaw", label="PyAbel method")
+            save(ui.select(ABEL_METHODS, value=SCAN_DEFAULTS["abel_method"], label="PyAbel method")
                  .props("outlined dense"), "abel_method")
             save(ui.select({"none": "None (independent quadrants)", "vertical": "Vertical axis",
                             "horizontal": "Horizontal axis", "both": "Both axes"},
-                           value="none", label="PyAbel symmetry axis").props("outlined dense"), "symmetry_axis")
+                           value=SCAN_DEFAULTS["symmetry_axis"], label="PyAbel symmetry axis")
+                 .props("outlined dense"), "symmetry_axis")
         ui.label("PyAbel inverts each shot separately and keeps signed energy-window yields.") \
             .classes("vmi-caption").bind_visibility_from(backend, "value", lambda value: value == "pyabel")
         with ui.expansion("Detector quadrants after rotation", icon="tune").classes("w-full"), field_grid(4):
             for i, name in enumerate(("Upper right", "Upper left", "Lower left", "Lower right")):
-                save(ui.checkbox(f"{name} (Q{i})", value=True), f"q{i}")
+                save(ui.checkbox(f"{name} (Q{i})", value=SCAN_DEFAULTS[f"q{i}"]), f"q{i}")
         if tof_map:
             numbers("band_min", "band_max")
         else:
             numbers("low_min", "low_max", "band_min", "band_max")
-        background = save(ui.checkbox("Subtract local continuum from the 4d control"), "subtract_background")
+        background = save(ui.checkbox("Subtract local continuum from the 4d control",
+                                      value=SCAN_DEFAULTS["subtract_background"]), "subtract_background")
         with ui.column().classes("w-full").bind_visibility_from(background, "value"):
             numbers("left_min", "left_max", "right_min", "right_max")
         theme.form_section("Electron energy grid" if tof_map else "Energy–delay maps")

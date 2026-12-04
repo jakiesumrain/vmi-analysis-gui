@@ -1,4 +1,4 @@
-"""Experimental TOF–electron covariance map viewer."""
+"""Ion workbench panel and Agent operation for TOF–electron covariance."""
 
 from functools import partial
 from pathlib import Path
@@ -8,18 +8,143 @@ from nicegui import run, ui
 import numpy as np
 import plotly.graph_objects as go
 
+from vmi_analysis.ion_pipeline_backend import LUNA_DEFAULTS
 from vmi_analysis.tof_energy_covariance import archives
 
 from .. import shared, theme
+from ..agent_panels import PanelOperation, number, resolve_path
 from ..centroid_plots import _style, style_delay_scan_fonts
 from ..jobs import TERMINAL
 from ..plot_deck import capture_figure, powerpoint_button
 from . import shot_covariance
 from .common import field_grid, file_url
+from .ion_pipeline_options import ALGORITHMS, COUNT_SOURCES, WSL_FIELDS
 
 
 JOB_NAME = shot_covariance.TOF_JOB_NAME
 MODES = {"gmd": "GMD2 only", "gmd_4d": "GMD2 + 4d yield"}
+
+
+def _map_artifacts(job):
+    return tuple(key for key in job.extra if key.startswith("covariance_map_"))
+
+
+def _prepare_agent(_jobs, params):
+    if shared.SERVER:
+        raise ValueError("The covariance workflow requires a local server.")
+    defaults = {**LUNA_DEFAULTS, **shot_covariance.SCAN_DEFAULTS, "source": "clusters",
+                **{key: default for key, (_, default) in shot_covariance.TOF_NUMBERS.items()}}
+    store = shared.settings_store()
+    values = {**defaults, **{key: store.get(f"{shot_covariance.TOF_SETTINGS_KEY}.{key}", "") for key in WSL_FIELDS},
+              **params}
+    for key in ("pattern", "dataset", "electron_backend", "abel_method", "symmetry_axis"):
+        if not isinstance(values[key], str) or not values[key].strip():
+            raise ValueError(f"Enter a valid {key.replace('_', ' ')}.")
+    paths = ["ion", "electron", "output"]
+    if values["electron_backend"] == "pbasex":
+        paths += ["basis", "repo"]
+    for key in paths:
+        if not values.get(key):
+            raise ValueError(f"Choose the {key} path.")
+        values[key] = str(resolve_path(values[key], write=key == "output"))
+    job = shot_covariance.scan_job(values, tof_map=True)
+    cfg = job.extra["settings"]
+    summary = {
+        "Ion scan root": cfg["ion_root"], "Electron scan root": cfg["electron_root"],
+        "Run folder": job.extra["output"], "Delay maps": len(_map_artifacts(job)),
+        "Count source": COUNT_SOURCES[cfg["source"]], "Electron inversion": shot_covariance.inversion_label(cfg),
+        "TOF grid (min, max, width in ns)": [cfg[key] for key in ("map_tof_min", "map_tof_max", "map_tof_bin_width")],
+        "Energy grid (min, max, width in eV)": [cfg[key] for key in ("map_energy_min", "map_energy_max", "map_bin_width")],
+        "Resolved settings": {key: value for key, value in cfg.items() if key not in ("ion_root", "electron_root")},
+    }
+    return job, summary
+
+
+def _map_measurement(_jobs, job, params):
+    entries = archives(shared.checked_path(job.extra["output"], cwd=job.cwd))
+    if not params:
+        return {"delays": [
+            {"delay_mm": float(meta["delay_mm"]), "delay_ps": float(meta["delay_ps"]),
+             "matched_shots": int(meta["matched"]), "ion_frames": int(meta["total"]), "archive": str(path)}
+            for path, meta in entries
+        ]}
+    if params.keys() != {"delay_mm", "controls", "tof_ns", "energy_ev"}:
+        raise ValueError("Specify delay_mm, controls, tof_ns, and energy_ev to read a map cell.")
+    delay = number(params["delay_mm"])
+    controls = params["controls"]
+    if not isinstance(controls, str) or controls not in MODES:
+        raise ValueError("Choose gmd or gmd_4d for covariance controls.")
+    entry = next(((path, meta) for path, meta in entries if meta["delay_mm"] == delay), None)
+    if entry is None:
+        raise ValueError("Choose a recorded stage position in mm from the completed run.")
+    path, meta = entry
+    with h5py.File(path, "r") as file:
+        bins, bounds = [], []
+        for axis, key in (("tof_edges_ns", "tof_ns"), ("electron_edges_ev", "energy_ev")):
+            edges = file[f"axes/{axis}"][:]
+            coordinate = number(params[key])
+            if not edges[0] <= coordinate <= edges[-1]:
+                raise ValueError(f"Choose {key} within the saved map grid.")
+            index = min(int(np.searchsorted(edges, coordinate, side="right")) - 1, len(edges) - 2)
+            bins.append(index)
+            bounds.append(edges[index:index + 2].tolist())
+        cell = {key: float(file[f"maps/{controls}/{key}"][tuple(bins)]) for key in ("covariance", "se", "lo", "hi")}
+    cell = {key: value if np.isfinite(value) else None for key, value in cell.items()}
+    return {"archive": str(path), "delay_mm": delay, "delay_ps": float(meta["delay_ps"]),
+            "controls": controls, "matched_shots": int(meta["matched"]), "tof_bin_ns": bounds[0],
+            "energy_bin_ev": bounds[1], "partial_covariance": cell["covariance"],
+            "bootstrap_se": cell["se"], "lo95": cell["lo"], "hi95": cell["hi"]}
+
+
+def agent_operations():
+    parameters = {
+        "ion": {"type": "path", "description": "Ion scan root with frame-numbered TPX3 delay subfolders"},
+        "electron": {"type": "path", "description": "Camera HDF5 scan root with matching delay subfolders"},
+        "output": {"type": "path", "description": "Parent directory for the new run folder and checkpoint cache"},
+        "basis": {"type": "path", "description": "HDF5 pBASEX basis. Required for pbasex."},
+        "repo": {"type": "path", "description": "PBASEX-Julia checkout. Required for pbasex."},
+        "pattern": {"type": "string", "description": "Camera filename pattern"},
+        "dataset": {"type": "string", "description": "Camera frame dataset within each HDF5 file"},
+        "electron_backend": {"type": "string", "choices": list(shot_covariance.ELECTRON_BACKENDS)},
+        "rotation": {"type": "integer", "unit": "degrees CCW", "choices": [0, 90, 180, 270]},
+        "abel_method": {"type": "string", "choices": list(shot_covariance.ABEL_METHODS), "description": "PyAbel only"},
+        "symmetry_axis": {"type": "string", "choices": ["none", "vertical", "horizontal", "both"],
+                          "description": "PyAbel only"},
+        "subtract_background": {"type": "boolean", "description": "Subtract the local continuum from the 4d control"},
+        **{f"q{i}": {"type": "boolean", "description": f"Include the {name} quadrant after rotation"}
+           for i, name in enumerate(("upper right", "upper left", "lower left", "lower right"))},
+        "source": {"type": "string", "choices": list(COUNT_SOURCES), "description": "Ion count source"},
+        "timewalk": {"type": "boolean", "description": "Apply LUNA timewalk correction"},
+        "clustering_algorithm": {"type": "string", "choices": list(ALGORITHMS)},
+        "eps_t": {"type": "string", "description": "Clustering time gap with units"},
+        "eps_s": {"type": "integer", "unit": "pixels", "description": "Clustering space gap"},
+        "kuttruff_buffer_size": {"type": "integer", "description": "Buffer size for Kuttruff2024 clustering"},
+        "ctot_cut": {"type": "integer", "unit": "ns", "description": "Timewalk cluster ToT cut"},
+        "disable_clustering": {"type": "boolean", "description": "Available for raw pixel counts with timewalk off"},
+        "wsl_distribution": {"type": "string", "description": "Optional Windows WSL distribution. Uses the saved setting if omitted."},
+        "wsl_executable": {"type": "string", "description": "Optional LUNA executable in WSL. Uses the saved setting if omitted."},
+    }
+    for key, (label, default) in shot_covariance.TOF_NUMBERS.items():
+        parameters[key] = {"type": "integer" if key in shot_covariance.INTEGERS else "number",
+                           "default": default, "description": label}
+    for key, value in (LUNA_DEFAULTS | shot_covariance.SCAN_DEFAULTS | {"source": "clusters"}).items():
+        parameters[key]["default"] = value
+    description = {
+        "panel": JOB_NAME,
+        "summary": "Use a local server to pair ion and electron shots across a scan and calculate TOF versus "
+                   "electron energy partial covariance maps for GMD2 and GMD2 plus 4d yield.",
+        "parameters": parameters,
+        "measurements": {
+            "delay_mm": {"type": "number", "description": "Use empty parameters to list delays. For one cell, "
+                                                          "specify an exact recorded position and all other fields."},
+            "controls": {"type": "string", "choices": list(MODES)},
+            "tof_ns": {"type": "number", "description": "Ion TOF coordinate in ns"},
+            "energy_ev": {"type": "number", "description": "Electron kinetic energy coordinate in eV"},
+        },
+        "manual": JOB_NAME,
+    }
+    return (PanelOperation("tof_energy_covariance", description, _prepare_agent, (JOB_NAME,),
+                           artifacts=_map_artifacts, measure_result=_map_measurement),)
 
 
 def find_saved_maps(directory, sources):

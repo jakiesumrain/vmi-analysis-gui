@@ -10,7 +10,11 @@ import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
 from vmi_analysis.centroiding.frame_roster import write_frame_roster
+from vmi_analysis.gui import shared
+from vmi_analysis.gui.jobs import JobManager
+from vmi_analysis.gui.panel_operations import build_registry
 from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_sources, load_results, spectra_figure, spectra_job
+from vmi_analysis.gui.panels.shot_covariance import scan_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
@@ -20,6 +24,64 @@ from vmi_analysis.shot_pairing import CameraFrame, ShotPairs
 
 
 class TofEnergyCovarianceTests(unittest.TestCase):
+    def test_agent_scan_uses_the_manual_job_and_exposes_completed_map_cells(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            ion, electron = root / "ion" / "185_ion", root / "camera" / "185_ele"
+            ion.mkdir(parents=True)
+            electron.mkdir(parents=True)
+            (electron / "frames.h5").touch()
+            params = dict(ion=str(ion.parent), electron=str(electron.parent), output=str(root / "output"),
+                          electron_backend="pyabel", replicates=0, limit=1, map_tof_min=8100)
+            registry = build_registry()
+            jobs = JobManager()
+            specs = registry.describe("tof_energy_covariance")["parameters"]
+            values = {key: spec["default"] for key, spec in specs.items() if "default" in spec} | params
+            with patch.object(shared, "settings_store", return_value={}), \
+                    patch("vmi_analysis.gui.settings.settings_store", return_value={}):
+                job, summary = registry.prepare(jobs, "tof_energy_covariance", params)
+                manual = scan_job(values, tof_map=True)
+            self.assertIsNone(jobs.get(job.id))
+            self.assertEqual(job.extra["settings"], manual.extra["settings"])
+            for proposed, direct in zip(job.stages, manual.stages, strict=True):
+                self.assertEqual([arg.replace(job.id, manual.id) for arg in proposed.cmd], direct.cmd)
+            self.assertEqual(summary["Delay maps"], 1)
+            self.assertEqual(summary["TOF grid (min, max, width in ns)"], [8100, 11000, 100])
+            self.assertEqual(job.extra["panel_form"]["output"], params["output"])
+            access = job_access(job)
+            self.assertTrue({ion.parent, electron.parent} <= access.reads)
+            self.assertIn(Path(job.extra["output"]), access.writes)
+            self.assertIn(root / "output/electron-delay-checkpoints/camera/185_ele", access.writes)
+
+            jobs._jobs[job.id] = job
+            with self.assertRaisesRegex(ValueError, "completed run"):
+                registry.measure(jobs, job.id, {})
+            ids = np.arange(5)
+            rng = np.random.default_rng(40)
+            counts, yields = rng.poisson(3, (2, 5, 2))
+            gmd, band = rng.normal(size=(2, 5))
+            axes = dict(tof_edges_ns=np.array([8100., 8200., 8300.]), electron_edges_ev=np.array([0., 1., 2.]))
+            shots = dict(electron_shot=ids, ion_frame=ids, segment=np.zeros(5), tof_counts=counts,
+                         electron_yields=yields, gmd2_na=gmd, **{"4d_yield": band})
+            path = Path(job.extra["covariance_map_1"])
+            path.parent.mkdir(parents=True)
+            scan.write_archive(path, dict(delay_mm=185., delay_ps=185. / .15, total=7, replicates=0, block=1, seed=42),
+                               axes, shots)
+            job.status = "done"
+            self.assertEqual(registry.status(jobs, job.id)["files"], {"covariance_map_1": str(path)})
+            delays = registry.measure(jobs, job.id, {})["delays"]
+            self.assertEqual([(row["delay_mm"], row["matched_shots"], row["ion_frames"]) for row in delays], [(185, 5, 7)])
+            cell = {"delay_mm": 185, "controls": "gmd_4d", "tof_ns": 8200, "energy_ev": 2}
+            value = registry.measure(jobs, job.id, cell)
+            self.assertEqual(value["tof_bin_ns"], [8200., 8300.])
+            self.assertEqual(value["energy_bin_ev"], [1., 2.])
+            self.assertAlmostEqual(value["partial_covariance"], scan.partial_maps(counts, yields, gmd, band)[1, 1, 1])
+            self.assertIsNone(value["bootstrap_se"])
+            with self.assertRaisesRegex(ValueError, "within the saved map grid"):
+                registry.measure(jobs, job.id, {**cell, "energy_ev": 3})
+            with patch.object(shared, "SERVER", object()), self.assertRaisesRegex(ValueError, "local server"):
+                registry.prepare(jobs, "tof_energy_covariance", params)
+
     def test_gated_spectra_accept_a_file_delay_folder_or_run_folder(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
