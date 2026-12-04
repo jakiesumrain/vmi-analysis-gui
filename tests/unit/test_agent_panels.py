@@ -54,15 +54,16 @@ class AgentPanelTests(unittest.TestCase):
         ion, electron = self.datasets / "ion", self.datasets / "electron"
         ion.mkdir()
         electron.mkdir()
-        gate = Job(ion_tof.FILTER_JOB_NAME, status="done", owner=self.account.name, extra={"gmd_shift": 0})
+        gate = Job(ion_tof.FILTER_JOB_NAME, status="done", owner=self.account.name, extra={"gmd_shift": -1})
         self.jobs._jobs[gate.id] = gate
         params = {"ion": "/datasets/ion", "electron": "/datasets/electron", "tof_gate_job_id": gate.id}
 
         job, review = self.registry.prepare(self.jobs, "shot_pairing", params)
-        manual = shot_pairing.pairing_job(ion, electron, 0)
+        manual = shot_pairing.pairing_job(ion, electron, -1, "saved_row")
         self.assertEqual(job.cmd[:-1], manual.cmd[:-1])
         self.assertEqual(job.extra["panel_form"], manual.extra["panel_form"])
-        self.assertEqual(review["GMD2 shift (frames)"], 0)
+        self.assertEqual(review["GMD2 shift"], -1)
+        self.assertEqual(review["Count GMD2 shift by"], "Saved ion row (Ion TOF)")
         self.assertEqual(review["Ion TOF gate job ID"], gate.id)
         self.assertIsNone(self.jobs.get(job.id))
         self.assertTrue(job.extra["agent_panel"])
@@ -72,6 +73,10 @@ class AgentPanelTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.registry.prepare(self.jobs, "shot_pairing", {**params, "gmd_shift": -1})
+        with self.assertRaises(ValueError):
+            self.registry.prepare(self.jobs, "shot_pairing", {**params, "gmd_shift_by": "frame_number"})
+        direct, _ = self.registry.prepare(self.jobs, "shot_pairing", {"ion": str(ion), "electron": str(electron)})
+        self.assertEqual(direct.extra["panel_form"]["gmd_shift_by"], "frame_number")
         gate.owner = "other-account"
         with self.assertRaises(ValueError):
             self.registry.prepare(self.jobs, "shot_pairing", params)
@@ -80,7 +85,7 @@ class AgentPanelTests(unittest.TestCase):
         self.jobs._jobs[job.id] = job
         with self.assertRaises(ValueError):
             self.registry.measure(self.jobs, job.id, {})
-        data = {"gmd_shift": 0, "complete_triples": 8, "timestamp_pairs": 10}
+        data = {"gmd_shift": -1, "gmd_shift_by": "saved_row", "complete_triples": 8, "timestamp_pairs": 10}
         report.parent.mkdir(parents=True)
         report.write_text(json.dumps({"summary": data, "timelines": []}), encoding="utf-8")
         job.status = "done"

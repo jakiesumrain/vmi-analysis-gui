@@ -70,6 +70,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "shot_pairing.ion": "data/ions",
             "shot_pairing.electron": "data/electrons",
             "shot_pairing.gmd_shift": 0,
+            "shot_pairing.gmd_shift_by": "saved_row",
             "pes.beta_6_y_max": 2,
             "pes.uniform_ev_bin_width": 0.1,
             "pes.uniform_ev_x_min": 21,

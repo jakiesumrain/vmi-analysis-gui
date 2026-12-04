@@ -6,8 +6,8 @@ import sys
 
 from nicegui import ui
 
-from vmi_analysis.ion_pipeline_backend import DEFAULT_SHIFT, SHIFT_HELP
-from vmi_analysis.shot_pairing import REPORT_NAME
+from vmi_analysis.ion_pipeline_backend import DEFAULT_SHIFT
+from vmi_analysis.shot_pairing import FRAME_NUMBER, REPORT_NAME, SAVED_ROW, SHIFT_METHODS
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, require_completed_job, resolve_path
@@ -20,6 +20,8 @@ from .ion_tof import FILTER_JOB_NAME
 PANEL_NAME = "Ion–Electron Shot Pairing"
 SETTINGS_KEY = "shot_pairing"
 ROWS_PER_PAGE = 40
+SHIFT_LABELS = {FRAME_NUMBER: "Ion frame number", SAVED_ROW: "Saved ion row (Ion TOF)"}
+SHIFT_HELP = "GMD2 at position j belongs to ion position j + shift within the same acquisition."
 COLUMNS = (
     ("ion", "Ion frame"), ("ion_gap", "Ion gap (ms)"), ("slot", "Ion slot"),
     ("counter", "Camera counter"), ("row", "Camera row"), ("camera_gap", "Camera gap (ms)"),
@@ -28,7 +30,7 @@ COLUMNS = (
 )
 
 
-def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT):
+def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT, gmd_shift_by=FRAME_NUMBER):
     cwd = shared.workspace_root()
     if not all(isinstance(value, (str, Path)) and str(value).strip() for value in (ion, electron)):
         raise ValueError("Choose an ion data subfolder and an electron data subfolder.")
@@ -36,27 +38,32 @@ def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT):
     if not ion.is_dir() or not electron.is_dir():
         raise ValueError("Choose two existing data subfolders.")
     shift = integer(gmd_shift, "the GMD2 shift")
+    if gmd_shift_by not in SHIFT_METHODS:
+        raise ValueError("Count the GMD2 shift by ion frame number or saved ion row.")
     job = Job(PANEL_NAME, cwd=str(cwd))
     output_dir = shared.checked_path(shared.generated_dir() / f"shot-pairing-{job.id}", write=True)
     report = shared.checked_path(output_dir / REPORT_NAME, write=True)
     job.cmd = [sys.executable, "-m", "vmi_analysis.shot_pairing", "--ion-dir", str(ion),
-               "--electron-dir", str(electron), "--gmd-shift", str(shift), "--output-dir", str(output_dir)]
-    job.extra.update(pairing_report=str(report), panel_form=dict(ion=str(ion), electron=str(electron), gmd_shift=shift))
+               "--electron-dir", str(electron), "--gmd-shift", str(shift), "--gmd-shift-by", gmd_shift_by,
+               "--output-dir", str(output_dir)]
+    job.extra.update(pairing_report=str(report), panel_form=dict(ion=str(ion), electron=str(electron),
+                     gmd_shift=shift, gmd_shift_by=gmd_shift_by))
     return job
 
 
 def _prepare_agent(jobs, params):
     gate = None
     shift = params.get("gmd_shift", DEFAULT_SHIFT)
+    shift_by = params.get("gmd_shift_by", FRAME_NUMBER)
     if "tof_gate_job_id" in params:
-        if "gmd_shift" in params:
-            raise ValueError("Specify the GMD2 shift or an Ion TOF gate, one at a time.")
+        if "gmd_shift" in params or "gmd_shift_by" in params:
+            raise ValueError("Specify the GMD2 shift settings or an Ion TOF gate, one at a time.")
         gate = require_completed_job(jobs, params["tof_gate_job_id"], name=FILTER_JOB_NAME)
-        shift = gate.extra.get("gmd_shift")
-    job = pairing_job(resolve_path(params.get("ion")), resolve_path(params.get("electron")), shift)
+        shift, shift_by = gate.extra.get("gmd_shift"), SAVED_ROW
+    job = pairing_job(resolve_path(params.get("ion")), resolve_path(params.get("electron")), shift, shift_by)
     form = job.extra["panel_form"]
     summary = {"Ion data subfolder": form["ion"], "Electron data subfolder": form["electron"],
-               "GMD2 shift (frames)": form["gmd_shift"]}
+               "GMD2 shift": form["gmd_shift"], "Count GMD2 shift by": SHIFT_LABELS[form["gmd_shift_by"]]}
     if gate is not None:
         summary["Ion TOF gate job ID"] = gate.id
     return job, summary
@@ -82,8 +89,10 @@ def agent_operations():
             "ion": {"type": "path", "description": "Subfolder with prefixed, frame-numbered TPX3 files"},
             "electron": {"type": "path", "description": "Matching subfolder with timestamped electron HDF5 files"},
             "gmd_shift": {"type": "integer", "default": DEFAULT_SHIFT, "description": SHIFT_HELP},
+            "gmd_shift_by": {"type": "string", "choices": list(SHIFT_METHODS), "default": FRAME_NUMBER,
+                             "description": "Frame numbers count gaps. Saved rows skip missing files, as Ion TOF does."},
             "tof_gate_job_id": {"type": "string", "description": "Optional completed Ion TOF GMD2 gate for the same "
-                                                                "acquisition. Omit gmd_shift to reuse its shift."},
+                                                                "acquisition. Omit the shift and counting settings."},
         },
         "measurements": {},
         "manual": PANEL_NAME,
@@ -101,9 +110,10 @@ def _results(job):
         ui.label(f"Could not read the shot pairing report. {exc}").classes("vmi-caption")
         return
     summary = report["summary"]
+    shift_by = SHIFT_LABELS[summary.get("gmd_shift_by", FRAME_NUMBER)]
     ui.label(f'{summary["complete_triples"]:,} complete triples from {summary["timestamp_pairs"]:,} timestamp pairs · '
              f'{summary["ion_frames"]:,} ion frames · {summary["electron_frames"]:,} electron frames · '
-             f'GMD2 shift {summary["gmd_shift"]:+d} frames').classes("vmi-caption").props('role="status"')
+             f'GMD2 shift {summary["gmd_shift"]:+d} · {shift_by}').classes("vmi-caption").props('role="status"')
     ui.label("Gaps are measured from the preceding saved frame. Camera rows are zero-based within each file. "
              "GMD2 values are shown for complete triples.").classes("vmi-caption")
     unaligned_ion = summary["unaligned_ion_frames"]
@@ -149,17 +159,20 @@ def build(jobs):
         for job in reversed(jobs.jobs()):
             if job.name == FILTER_JOB_NAME and job.status == "done" and type(job.extra.get("gmd_shift")) is int:
                 fields["gmd_shift"].value = job.extra["gmd_shift"]
+                fields["gmd_shift_by"].value = SAVED_ROW
                 return
-        ui.notify("Apply a GMD2 range in Ion TOF first, or enter the shift from its diagnostics.", type="warning")
+        ui.notify("Apply a GMD2 range in Ion TOF first, or enter its shift and select Saved ion row.", type="warning")
 
     with theme.panel_card():
         with field_grid():
             ion = persist(path_input("Ion data subfolder", browse="dir"), f"{SETTINGS_KEY}.ion")
             electron = persist(path_input("Electron data subfolder", browse="dir"), f"{SETTINGS_KEY}.electron")
         with field_grid():
-            shift = persist(num_input("GMD2 shift (frames)", DEFAULT_SHIFT, step=1), f"{SETTINGS_KEY}.gmd_shift")
+            shift = persist(num_input("GMD2 shift", DEFAULT_SHIFT, step=1), f"{SETTINGS_KEY}.gmd_shift")
             shift.tooltip(SHIFT_HELP)
-        fields = dict(ion=ion, electron=electron, gmd_shift=shift)
+            shift_by = persist(ui.select(SHIFT_LABELS, value=FRAME_NUMBER, label="Count GMD2 shift by")
+                               .props("outlined dense").classes("w-full"), f"{SETTINGS_KEY}.gmd_shift_by")
+        fields = dict(ion=ion, electron=electron, gmd_shift=shift, gmd_shift_by=shift_by)
         with action_bar(view, label="Pair shots", on_click=run):
             ui.button("Use latest Ion TOF shift", on_click=use_latest_shift).props("flat").tooltip(
                 "Use this shift if the latest completed Ion TOF gate used the same acquisition.")

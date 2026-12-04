@@ -2565,24 +2565,27 @@ delay. The ion folder needs frame-numbered TPX3 files with the 32-byte
 acquisition prefix. The electron folder needs camera HDF5 files with
 \code{raw/meta} timestamps and corresponding frames in \code{raw/data}.
 
-Enter the GMD2 shift in frames. If the latest completed Ion TOF gate used
-the same acquisition, select \emph{Use latest Ion TOF shift} to copy it.
-At shift $d$, the GMD2 reading from ion frame $j$ belongs to ion frame
-$j+d$ in the same acquisition. For example, $d=-1$ uses the reading from
-the next ion frame. Select \emph{Pair shots} to match the ion and camera
-timestamps and apply the shift.
+Enter the GMD2 shift and choose how to count it. \emph{Ion frame number}
+uses the frame numbers in the file names. A missing frame leaves a gap.
+\emph{Saved ion row (Ion TOF)} counts only the files in the acquisition.
+If the latest completed Ion TOF gate used the same acquisition, select
+\emph{Use latest Ion TOF shift} to copy its shift and select saved ion rows.
+For a shift of $-1$, saved ion rows use the reading from the next saved
+file. Both counting methods keep the reading within the same acquisition.
+Select \emph{Pair shots} to match the timestamps and apply the shift.
 
 The result shows the number of timestamp pairs and complete triples. A
 complete triple has an ion frame, a camera frame, and a finite GMD2 reading.
 The table shows acquisition gaps, zero-based camera rows, GMD2 source
 frames, and clock residuals. The first matched row is highlighted in each
-timeline. The run saves the summary and tables in \code{shot-pairing.json}
-in the workbench cache.
+timeline. The run saves the shift, counting method, summary, and tables in
+\code{shot-pairing.json} in the workbench cache.
 
-To run this panel with the Agent, name both subfolders and give the shift
-from Ion TOF. You can also point the Agent to a completed Ion TOF GMD2 gate
-for the same acquisition. Review the folders and shift before you approve
-the run. The Agent can read the counts and shift from the completed report.
+To run this panel with the Agent, name both subfolders and specify a shift
+and counting method. You can also point the Agent to a completed Ion TOF
+GMD2 gate for the same acquisition. The Agent uses saved ion rows for that
+gate. Review the folders, shift, and counting method before you approve the
+run. The Agent can read these shift settings and the counts from the report.
 
 \subsection{Ion momenta}
 
