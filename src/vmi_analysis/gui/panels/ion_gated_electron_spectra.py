@@ -18,7 +18,6 @@ from vmi_analysis.tof_energy_covariance import ARCHIVE, FORMAT
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
 from ..jobs import Job, ResourceBusyError
-from ..workflow import register_value
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
@@ -30,17 +29,17 @@ JOB_NAME = "Ion-gated electron spectra"
 SETTINGS_KEY = "ion_gated_electron_spectra"
 
 
-def archive_options(path):
+def archive_sources(path):
     if path.is_file():
-        return {str(path): path.name}
+        return (path,)
     if not path.is_dir():
         raise ValueError("The selected archive or run folder does not exist.")
     if (direct := path / ARCHIVE).is_file():
-        return {str(direct): path.name}
-    options = {str(source): f"{meta['delay_mm']:g} mm · {source.parent.name}" for source, meta in archives(path)}
-    if not options:
+        return (direct,)
+    entries = sorted(archives(path), key=lambda entry: (entry[1]["delay_mm"], entry[0].parent.name))
+    if not entries:
         raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
-    return options
+    return tuple(source for source, _ in entries)
 
 
 def archive_tof_edges(path):
@@ -50,22 +49,45 @@ def archive_tof_edges(path):
         return read_axis(file, "tof_edges_ns")
 
 
-def spectra_job(archive, gates, replicates, block):
+def source_details(path):
+    sources = archive_sources(path)
+    grids = [archive_tof_edges(source) for source in sources]
+    edges = grids[0]
+    count = f"{len(sources)} saved delays · " if len(sources) > 1 else ""
+    if any(not np.array_equal(edges, grid) for grid in grids[1:]):
+        return sources, f"{count}TOF grids vary. Use gate bounds that match the bin edges at every delay."
+    widths = np.diff(edges)
+    spacing = f" · {widths[0]:g} ns bins" if np.allclose(widths, widths[0]) else ""
+    return sources, f"{count}Saved TOF grid {edges[0]:g}–{edges[-1]:g} ns{spacing}"
+
+
+def validate_gates(sources, gates):
+    for source in sources:
+        try:
+            gate_bins(archive_tof_edges(source), gates)
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(f"{source.parent.name}: {exc}") from exc
+
+
+def spectra_job(sources, gates, replicates, block):
     cwd = shared.workspace_root()
-    if not archive or not archive.strip():
-        raise ValueError("Choose a saved TOF–electron covariance archive.")
-    source = shared.checked_path(archive.strip(), cwd=cwd)
-    if not source.is_file():
-        raise ValueError("The selected archive does not exist.")
+    if not sources:
+        raise ValueError("Choose a saved TOF–electron covariance archive or run folder.")
+    sources = [shared.checked_path(source, cwd=cwd) for source in sources]
+    for source in sources:
+        if not source.is_file():
+            raise ValueError(f"The archive does not exist: {source}")
     parse_gates(gates or "")
     replicates = integer(replicates, "bootstrap draws")
     block = integer(block, "bootstrap block length")
     validate_bootstrap(replicates, block, DEFAULT_SEED)
     job = Job(JOB_NAME, cwd=str(cwd))
     directory = shared.generated_dir() / f"ion-gated-spectra-{job.id}"
-    job.cmd = [sys.executable, "-m", "vmi_analysis.ion_gated_electron_spectra", "--archive", str(source),
+    archive_args = [f"--archive={source}" for source in sources]
+    job.cmd = [sys.executable, "-m", "vmi_analysis.ion_gated_electron_spectra", *archive_args,
                f"--gates={gates}", "--replicates", str(replicates), "--block", str(block), "--output-dir", str(directory)]
-    job.extra.update(archive=str(source), result=str(directory / RESULT_NAME), replicates=replicates)
+    job.extra.update(archives=[str(source) for source in sources], result=str(directory / RESULT_NAME),
+                     replicates=replicates)
     return job
 
 
@@ -123,65 +145,116 @@ def spectra_figure(result, mode, intervals, *, show_sigma=False):
     return style_delay_scan_fonts(figure)
 
 
-def download_csv(result, mode):
+def download_csv(results, mode):
     data = io.StringIO(newline="")
     writer = csv.writer(data)
     writer.writerow(("gate", "tof_lo_ns", "tof_hi_ns", "energy_lo_ev", "energy_hi_ev",
-                     "partial_covariance", "bootstrap_se", "pointwise_95_lo", "pointwise_95_hi", "controls"))
-    edges = result["electron_edges_ev"]
-    for index, name in enumerate(result["gate_names"]):
-        statistics = (result[key][mode, index] for key in ("covariance", "se", "lo", "hi"))
-        for lo, hi, *values in zip(edges[:-1], edges[1:], *statistics, strict=True):
-            writer.writerow((name, result["gate_lo_ns"][index], result["gate_hi_ns"][index], lo, hi,
-                             *(float(value) if np.isfinite(value) else "" for value in values), tuple(MODES)[mode]))
+                     "partial_covariance", "bootstrap_se", "pointwise_95_lo", "pointwise_95_hi", "controls",
+                     "stage_position_mm", "archive", "paired_shots"))
+    for path, result in results:
+        edges = result["electron_edges_ev"]
+        position = float(result["delay_mm"])
+        metadata = (position if np.isfinite(position) else "", f"{path.parent.name}/{path.name}", int(result["matched"]))
+        for index, name in enumerate(result["gate_names"]):
+            statistics = (result[key][mode, index] for key in ("covariance", "se", "lo", "hi"))
+            for lo, hi, *values in zip(edges[:-1], edges[1:], *statistics, strict=True):
+                writer.writerow((name, result["gate_lo_ns"][index], result["gate_hi_ns"][index], lo, hi,
+                                 *(float(value) if np.isfinite(value) else "" for value in values),
+                                 tuple(MODES)[mode], *metadata))
     ui.download.content(data.getvalue(), "ion-gated-electron-spectra.csv", "text/csv")
+
+
+def load_results(job):
+    sources = [Path(path) for path in job.extra["archives"]]
+    with np.load(job.extra["result"], allow_pickle=False) as archive:
+        if len(sources) == 1:
+            return [(sources[0], dict(archive))]
+        results = [(source, {}) for source in sources]
+        for key in archive.files:
+            index, field = key.split("/", 1)
+            results[int(index)][1][field] = archive[key]
+    return results
 
 
 def show_results(job):
     if job.status != "done":
         return
-    with np.load(job.extra["result"], allow_pickle=False) as archive:
-        result = dict(archive)
-    position = float(result["delay_mm"])
-    metadata = f"{int(result['matched']):,} paired shots · {Path(job.extra['archive']).name}"
-    if np.isfinite(position):
-        metadata += f" · Stage position {position:g} mm"
-    ui.label(metadata).classes("vmi-caption")
-    theme.form_section("Ion TOF gates")
-    ui.plotly(tof_figure(result)).classes("w-full min-w-0")
+    results = load_results(job)
+    single = len(results) == 1
+    charts = []
     theme.form_section("Electron covariance spectra")
     with field_grid():
         controls = ui.select(MODES, value="gmd", label="Covariance controls").props("outlined dense")
         sigma, intervals = uncertainty_fields(job.extra["replicates"], show_sigma=False, show_interval=True)
         intervals.text = "Show pointwise 95% bootstrap intervals"
-    status = ui.label().classes("vmi-caption").props("role=status")
-    chart = covariance_plot(spectra_figure(result, 0, True), x_unit="eV")
-
     def active_mode():
         return tuple(MODES).index(controls.value)
 
-    def redraw():
-        mode = active_mode()
-        available = np.isfinite(result["lo"][mode]).any()
-        sigma_available = np.isfinite(result["se"][mode]).any()
-        intervals.set_enabled(available)
-        sigma.set_enabled(sigma_available)
+    def plot(result, mode, status):
+        intervals_available = np.isfinite(result["lo"][mode]).any()
         if not np.isfinite(result["covariance"][mode]).any():
-            message = "Covariance is undefined for these controls. Choose GMD2 only."
-        elif job.extra["replicates"] and not available:
+            message = "Covariance is undefined for these controls."
+        elif job.extra["replicates"] and not intervals_available:
             message = "No bootstrap intervals are available. Try a shorter block length."
         else:
             message = ""
         status.set_text(message)
         status.set_visibility(bool(message))
-        replace_plot_traces(chart, spectra_figure(result, mode, available and intervals.value,
-                                                  show_sigma=sigma_available and sigma.value))
+        return spectra_figure(result, mode, intervals_available and intervals.value, show_sigma=sigma.value)
+
+    def update_controls(mode):
+        intervals.set_enabled(any(np.isfinite(result["lo"][mode]).any() for _, result in results))
+        sigma.set_enabled(any(np.isfinite(result["se"][mode]).any() for _, result in results))
+
+    def add_delay(path, result):
+        position = float(result["delay_mm"])
+        title = f"{position:g} mm" if np.isfinite(position) else path.parent.name
+        ui.label(title).classes("vmi-subtitle vmi-ion-delay")
+        ui.label(f"{int(result['matched']):,} paired shots · "
+                 f"{path.name if single else path.parent.name}").classes("vmi-caption")
+        if single:
+            ui.plotly(tof_figure(result)).classes("w-full min-w-0")
+        status = ui.label().classes("vmi-caption").props("role=status")
+        figure = plot(result, active_mode(), status)
+        if single:
+            chart = covariance_plot(figure, x_unit="eV")
+        else:
+            figure.update_layout(height=340, margin=dict(l=68, r=16, t=54, b=56))
+            chart = ui.plotly(figure.to_plotly_json()).classes("w-full min-w-0")
+            tof = ui.expansion("Ion TOF gates").classes("w-full")
+
+            def show_tof():
+                if tof.value and not tof.default_slot.children:
+                    with tof:
+                        ui.plotly(tof_figure(result)).classes("w-full min-w-0")
+
+            tof.on_value_change(show_tof)
+        charts.append((result, status, chart))
+
+    update_controls(0)
+    ui.button("Download spectra (CSV)", icon="download",
+              on_click=lambda: download_csv(results, active_mode())).props("flat")
+    if single:
+        add_delay(*results[0])
+    else:
+        with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
+            def render_delays():
+                for path, result in results:
+                    with theme.panel_card().classes("min-w-0"):
+                        add_delay(path, result)
+
+            # Connect the tab before mounting all the plots on a reload.
+            ui.timer(0, render_delays, once=True)
+
+    def redraw():
+        mode = active_mode()
+        update_controls(mode)
+        for result, status, chart in charts:
+            replace_plot_traces(chart, plot(result, mode, status))
 
     controls.on_value_change(redraw)
     sigma.on_value_change(redraw)
     intervals.on_value_change(redraw)
-    redraw()
-    ui.button("Download spectra (CSV)", icon="download", on_click=lambda: download_csv(result, active_mode())).props("flat")
 
 
 def build(jobs):
@@ -191,56 +264,34 @@ def build(jobs):
         ui.label("This panel runs on a local server.").classes("vmi-caption")
         return
 
-    store = shared.settings_store()
-    selection_key = f"{SETTINGS_KEY}.selected_archive"
-    register_value(selection_key, lambda: store.get(selection_key),
-                   lambda value: value is None or isinstance(value, str))
     source_lock = asyncio.Lock()
     loaded_source = None
+    sources = ()
     submitting = False
 
     def source_text():
         return (archive.value or "").strip().strip('"')
 
-    def show_grid():
-        if not delay.value:
-            grid.set_text("")
-            grid.set_visibility(False)
-            return
-        store[selection_key] = delay.value
-        try:
-            with jobs.preview_read_access([delay.value]):
-                edges = archive_tof_edges(delay.value)
-            widths = np.diff(edges)
-            spacing = f" · {widths[0]:g} ns bins" if np.allclose(widths, widths[0]) else ""
-            message = f"Saved TOF grid {edges[0]:g}–{edges[-1]:g} ns{spacing}"
-        except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
-            message = str(exc)
-        grid.set_text(message)
-        grid.set_visibility(True)
-
     async def refresh_source():
-        nonlocal loaded_source
+        nonlocal loaded_source, sources
         async with source_lock:
             value = source_text()
             if value == loaded_source:
                 return
-            options, message = {}, ""
+            found, details, message = (), "", ""
             if value:
                 try:
                     path = shared.checked_path(value, cwd=shared.workspace_root())
                     with jobs.preview_read_access([path]):
-                        options = await run.io_bound(archive_options, path)
+                        found, details = await run.io_bound(source_details, path)
                 except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
                     message = str(exc)
             if value != source_text() or archive.is_deleted:
                 return
             loaded_source = value if not message else None
-            selected = store.get(selection_key)
-            if selected not in options:
-                selected = next(iter(options)) if len(options) == 1 else None
-            delay.set_options(options, value=selected)
-            delay.set_visibility(len(options) > 1)
+            sources = found
+            grid.set_text(details)
+            grid.set_visibility(bool(details))
             error.set_text(message)
             error.set_visibility(bool(message))
 
@@ -257,12 +308,17 @@ def build(jobs):
             await refresh_source()
             if archive.is_deleted:
                 return
-            if not delay.value or source_text() != loaded_source:
-                raise ValueError(error.text or "Choose an archive or run folder and select a recorded delay.")
-            with jobs.preview_read_access([delay.value]):
-                gate_bins(archive_tof_edges(delay.value), parse_gates(gates.value or ""))
+            if not sources or source_text() != loaded_source:
+                raise ValueError(error.text or "Choose a saved covariance archive or run folder.")
+            selected = sources
+            gate_text, draws, length = gates.value or "", replicates.value, block.value
+            parsed = parse_gates(gate_text)
+            with jobs.preview_read_access(selected):
+                await run.io_bound(validate_gates, selected, parsed)
+            if form.is_deleted:
+                return
             with form:
-                view.attach(jobs.submit(spectra_job(delay.value, gates.value, replicates.value, block.value)))
+                view.attach(jobs.submit(spectra_job(selected, gate_text, draws, length)))
         except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
             if not form.is_deleted:
                 with form:
@@ -288,9 +344,6 @@ def build(jobs):
                 ui.button(icon=icon, on_click=pick).classes("vmi-browse-icon").props(
                     f'flat dense round aria-label="{label}"').tooltip(label)
         archive.on_value_change(refresh_source)
-        delay = ui.select({}, label="Recorded delay").props('outlined dense aria-label="Recorded delay"').classes("w-full")
-        delay.set_visibility(False)
-        delay.on_value_change(show_grid)
         error = ui.label().classes("vmi-caption text-negative").props("role=status")
         error.set_visibility(False)
         grid = ui.label().classes("vmi-caption")

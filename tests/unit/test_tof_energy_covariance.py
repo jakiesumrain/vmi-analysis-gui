@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
-from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_options, spectra_figure, spectra_job
+from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_sources, load_results, spectra_figure, spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
@@ -23,14 +23,24 @@ class TofEnergyCovarianceTests(unittest.TestCase):
             root = Path(directory).resolve()
             earlier = root / "z-earlier" / scan.ARCHIVE
             later = root / "a-later" / scan.ARCHIVE
+            shots = dict(electron_shot=np.arange(5), ion_frame=np.arange(5), segment=np.zeros(5),
+                         tof_counts=np.array([[2], [0], [1], [4], [3]]), electron_yields=np.arange(5.)[:, None],
+                         gmd2_na=np.array([1., 3., 2., 2., 4.]), **{"4d_yield": np.arange(5.)})
+            axes = dict(tof_edges_ns=np.array([8000., 8100.]), electron_edges_ev=np.array([0., 1.]))
             for path, delay in ((later, 186.05), (earlier, 185.95)):
                 path.parent.mkdir()
-                with h5py.File(path, "w") as archive:
-                    archive.attrs.update(format=scan.FORMAT, delay_mm=delay)
-            self.assertEqual(archive_options(earlier), {str(earlier): scan.ARCHIVE})
-            self.assertEqual(archive_options(earlier.parent), {str(earlier): "z-earlier"})
-            self.assertEqual(list(archive_options(root).items()), [
-                (str(earlier), "185.95 mm · z-earlier"), (str(later), "186.05 mm · a-later")])
+                scan.write_archive(path, dict(replicates=0, block=1, seed=0, delay_mm=delay), axes, shots)
+            self.assertEqual(archive_sources(earlier), (earlier,))
+            self.assertEqual(archive_sources(earlier.parent), (earlier,))
+            self.assertEqual(archive_sources(root), (earlier, later))
+            with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
+                job = spectra_job(archive_sources(root), "Ion peak, 8000, 8100", 0, 1)
+            self.assertEqual(job_access(job).reads, {earlier, later})
+            completed = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            results = load_results(job)
+            self.assertEqual([path for path, _ in results], [earlier, later])
+            self.assertEqual([float(result["delay_mm"]) for _, result in results], [185.95, 186.05])
 
     def test_gated_spectra_match_map_sums_and_bootstrap_integrated_counts(self):
         rng = np.random.default_rng(12)
@@ -49,7 +59,7 @@ class TofEnergyCovarianceTests(unittest.TestCase):
             source = root / scan.ARCHIVE
             scan.write_archive(source, dict(replicates=0, block=1, seed=0, delay_mm=185.95), axes, shots)
             with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
-                job = spectra_job(str(source), "Ion peak, 8000, 8200\nOff-peak, 8200, 8300", 40, 10)
+                job = spectra_job((source,), "Ion peak, 8000, 8200\nOff-peak, 8200, 8300", 40, 10)
             result = Path(job.extra["result"])
             self.assertEqual(job_access(job).reads, {source})
             self.assertEqual(job_access(job).writes, {result.parent})

@@ -1,4 +1,4 @@
-"""Extract electron partial covariance spectra from a saved TOF covariance archive."""
+"""Extract electron partial covariance spectra from saved TOF covariance archives."""
 
 import argparse
 import csv
@@ -108,7 +108,8 @@ def extract(archive, gates, *, replicates, block, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--archive", type=Path, action="append", required=True,
+                        help="Archive to extract. Repeat in the order to report the results.")
     parser.add_argument("--gates", required=True, help="One name, lower ns, upper ns row per line.")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
@@ -117,19 +118,27 @@ def main():
     args = parser.parse_args()
     try:
         gates = parse_gates(args.gates)
-        result = extract(args.archive, gates, replicates=args.replicates, block=args.block, seed=args.seed)
+        results = {}
+        total = len(args.archive)
+        for index, archive in enumerate(args.archive):
+            try:
+                result = extract(archive, gates, replicates=args.replicates, block=args.block, seed=args.seed)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                raise ValueError(f"{archive.parent.name}/{archive.name}: {exc}") from exc
+            prefix = f"{index}/" if total > 1 else ""
+            results.update((prefix + key, value) for key, value in result.items())
+            print(f"{(index + 1) * 100 // total}% | {archive.parent.name}: {len(gates):,} spectra "
+                  f"from {result['matched']:,} paired shots.", flush=True)
+            if args.replicates and not np.isfinite(result["lo"][0]).any():
+                print("  Bootstrap intervals unavailable. Check the block length against the contiguous shot runs.",
+                      flush=True)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output_dir, prefix=".spectra-") as temporary:
             staged = Path(temporary) / RESULT_NAME
-            np.savez_compressed(staged, **result)
+            np.savez_compressed(staged, **results)
             staged.replace(args.output_dir / RESULT_NAME)
-    except KeyError as exc:
-        parser.exit(1, f"The archive is missing a required dataset. {exc}\n")
     except (OSError, TypeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    print(f"Extracted {len(gates):,} spectra from {result['matched']:,} paired shots.")
-    if args.replicates and not np.isfinite(result["lo"][0]).any():
-        print("Bootstrap intervals are unavailable. Check the block length against the contiguous shot runs.")
 
 
 if __name__ == "__main__":
