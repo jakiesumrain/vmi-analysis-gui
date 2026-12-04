@@ -1,4 +1,4 @@
-"""Per-delay partial covariance of coincident Xe+ and electron band yields."""
+"""Per-delay partial covariance of gated ion counts and electron band yields."""
 
 import argparse
 import csv
@@ -20,6 +20,7 @@ from .shot_pairing import pair_shots
 
 
 COVARIANCE_KEYS = ("gmd", "gmd_4d")
+# Legacy CSV column names refer to whichever ion TOF range the run selected.
 SHOT_VALUES = ("xe_gate_count", "low_yield", "4d_control", "gmd2_na")
 YIELD_SERIES = ("xe", "electron")
 YIELD_REFERENCE_4D = 140.0

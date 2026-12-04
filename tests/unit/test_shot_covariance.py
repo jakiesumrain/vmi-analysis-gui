@@ -229,6 +229,8 @@ class ShotCovarianceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scan.yields_at_reference(data, gmd2=np.inf)
             figure = yield_figure(data, {"zero_mm": 0}, "adjusted", (0, 15), "clustered arrivals")
+            self.assertEqual(figure.data[0].name, "Gated ions")
+            self.assertEqual(figure.layout.yaxis.title.text, "Gated ions (clustered arrivals/shot)")
             self.assertAlmostEqual(figure.data[0].y[0], 20.)
             self.assertIsNone(figure.data[0].y[1])
             self.assertEqual(figure.data[1].yaxis, "y2")
@@ -288,7 +290,7 @@ class ShotCovarianceTests(unittest.TestCase):
             out.mkdir()
             (root/"185p5_gmd").mkdir()
             self.assertEqual(pair_positions(root, root), [(185.5, ion, out)])
-            position = PositionData(185.5, np.array([9399., 9400., 10500., 10501.]),
+            position = PositionData(185.5, np.array([8399., 8400., 9100., 9101.]),
                                     np.array([0, 0, 0, 1]), np.arange(10.), [5, 5])
             ids = np.array([0, 1, 3, 5, 6, 7, 8])
             frames = tuple(CameraFrame(root / "camera.h5", i, i) for i in range(10))
@@ -296,7 +298,8 @@ class ShotCovarianceTests(unittest.TestCase):
                               ids, ids, ids + 1, position.gmd2_na[ids + 1], np.zeros(len(ids)), 10)
             bands = np.column_stack((ids**2, ids**3, ids+1, ids+1, ids**2/4, 3*ids**2/4))
             cfg = {k: v for k, (_, v) in NUMBERS.items()}
-            cfg.update(subtract_background=True, source="clusters", replicates=50, map_energy_max=2)
+            cfg.update(tof_min=8400, tof_max=9100, subtract_background=True, source="clusters",
+                       replicates=50, map_energy_max=2)
             with patch.object(scan, "matched_camera_yields",
                               return_value=(pairs, np.arange(len(ids)), ids, bands)) as projection, patch.object(
                     scan, "decode", return_value=position):
