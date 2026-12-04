@@ -266,7 +266,10 @@ def bind_delay_controls(chart, zero_mm, fields):
 
     minimum.on_value_change(update_range)
     maximum.on_value_change(update_range)
+    bind_delay_ticks(chart, zero_mm)
 
+
+def bind_delay_ticks(chart, zero_mm):
     def update_ticks(event):
         bounds = event.args
         ticks, labels = delay_ticks(*bounds, zero_mm=zero_mm)

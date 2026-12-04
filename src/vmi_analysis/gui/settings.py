@@ -9,6 +9,16 @@ from . import shared
 from .shared import centroid_dir, checked_path, settings_store
 LEGACY_CONFIG = CENTROID_DIR / "config.toml"
 MIGRATED_KEY = "centroid.settings_migrated"
+ION_GATED_SPECTRA_KEY = "ion_gated_electron_spectra"
+ION_GATED_SPECTRA_VIEW_DEFAULTS = {
+    "controls": "gmd",
+    "show_sigma": False,
+    "show_intervals": False,
+    "x_min": 0,
+    "x_max": 30,
+    "y_min": -500,
+    "y_max": 1500,
+}
 
 
 def storage_key(group, key):

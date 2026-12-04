@@ -22,6 +22,15 @@ TOF_FIELDS = ("map_tof_min", "map_tof_max", "map_tof_bin_width")
 MAX_MAP_CELLS = 50_000
 
 
+def archives(output):
+    entries = []
+    for path in output.glob(f"*/{ARCHIVE}"):
+        with h5py.File(path, "r") as file:
+            if file.attrs.get("format") == FORMAT:
+                entries.append((path, dict(file.attrs)))
+    return sorted(entries, key=lambda entry: (entry[1]["delay_mm"], entry[0].parent.name))
+
+
 def map_grids(settings):
     try:
         tof = uniform_windows(*(settings[key] for key in TOF_FIELDS))
@@ -69,7 +78,7 @@ def partial_maps(ion_counts, electron_yields, gmd2, band):
     return maps
 
 
-def summarize_maps(shots, *, replicates, block, seed):
+def summarize_maps(shots, *, replicates, block, seed, shot_ids=None):
     counts = shots["tof_counts"]
     electrons = shots["electron_yields"]
     gmd, band = shots["gmd2_na"], shots["4d_yield"]
@@ -80,7 +89,8 @@ def summarize_maps(shots, *, replicates, block, seed):
 
     # Bound memory while reusing the same seeded shot resamples for every TOF slice and both maps.
     rows_per_chunk = max(1, (48 << 20) // (replicates * 16 * electrons.shape[1]))
-    shot_ids = shots["ion_frame"] if "gmd2_frame" in shots else shots["electron_shot"]
+    if shot_ids is None:
+        shot_ids = shots["ion_frame"] if "gmd2_frame" in shots else shots["electron_shot"]
     for start in range(0, counts.shape[1], rows_per_chunk):
         rows = slice(start, start + rows_per_chunk)
         draw_indices = bootstrap_shots(shot_ids, shots["segment"], replicates, block, seed)

@@ -1,4 +1,6 @@
+import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -7,13 +9,126 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
+from vmi_analysis.centroiding.frame_roster import write_frame_roster
+from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_sources, load_results, spectra_figure, spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
+from vmi_analysis.gui.resources import job_access
+from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
 from vmi_analysis.ion_pipeline import PositionData
-from vmi_analysis.shot_covariance import partial_covariance
+from vmi_analysis.shot_covariance import bootstrap_shots, partial_covariance
 from vmi_analysis.shot_pairing import CameraFrame, ShotPairs
 
 
 class TofEnergyCovarianceTests(unittest.TestCase):
+    def test_gated_spectra_accept_a_file_delay_folder_or_run_folder(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            earlier = root / "z-earlier" / scan.ARCHIVE
+            later = root / "a-later" / scan.ARCHIVE
+            shots = dict(electron_shot=np.arange(5), ion_frame=np.arange(5), segment=np.zeros(5),
+                         tof_counts=np.array([[2], [0], [1], [4], [3]]), electron_yields=np.arange(5.)[:, None],
+                         gmd2_na=np.array([1., 3., 2., 2., 4.]), **{"4d_yield": np.arange(5.)})
+            axes = dict(tof_edges_ns=np.array([8000., 8100.]), electron_edges_ev=np.array([0., 1.]))
+            for path, delay in ((later, 186.05), (earlier, 185.95)):
+                path.parent.mkdir()
+                scan.write_archive(path, dict(replicates=0, block=1, seed=0, delay_mm=delay), axes, shots)
+            self.assertEqual(archive_sources(earlier), (earlier,))
+            self.assertEqual(archive_sources(earlier.parent), (earlier,))
+            self.assertEqual(archive_sources(root), (earlier, later))
+            with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
+                job = spectra_job(archive_sources(root), "Ion peak, 8000, 8100", 0, 1)
+            self.assertEqual(job_access(job).reads, {earlier, later})
+            completed = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            results = load_results(job)
+            self.assertEqual([path for path, _ in results], [earlier, later])
+            self.assertEqual([float(result["delay_mm"]) for _, result in results], [185.95, 186.05])
+
+    def test_gated_spectra_match_map_sums_and_bootstrap_integrated_counts(self):
+        rng = np.random.default_rng(12)
+        ids = np.r_[np.arange(30), np.arange(40, 70)]
+        n = len(ids)
+        ions = rng.poisson(4, size=(n, 3))
+        gmd = rng.normal(size=n)
+        electrons = np.column_stack((ions[:, :2].sum(axis=1) + gmd, rng.normal(size=n)))
+        band = electrons[:, 1] + rng.normal(size=n)
+        segments = np.repeat([0, 1], 30)
+        shots = dict(ion_frame=ids, electron_shot=ids[::-1], segment=segments, tof_counts=ions,
+                     electron_yields=electrons, gmd2_na=gmd, **{"4d_yield": band})
+        axes = dict(tof_edges_ns=np.array([8000, 8100, 8200, 8300]), electron_edges_ev=np.array([0, 1, 2]))
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / scan.ARCHIVE
+            scan.write_archive(source, dict(replicates=0, block=1, seed=0, delay_mm=185.95), axes, shots)
+            with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
+                job = spectra_job((source,), "Ion peak, 8000, 8200\nOff-peak, 8200, 8300", 40, 10)
+            result = Path(job.extra["result"])
+            self.assertEqual(job_access(job).reads, {source})
+            self.assertEqual(job_access(job).writes, {result.parent})
+            run = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            with np.load(result, allow_pickle=False) as output, h5py.File(source, "r") as archive:
+                self.assertEqual(output["gate_names"].tolist(), ["Ion peak", "Off-peak"])
+                self.assertEqual(int(output["matched"]), n)
+                np.testing.assert_array_equal(output["tof_counts"], ions.sum(axis=0))
+                for mode, key in enumerate(("gmd", "gmd_4d")):
+                    matrix = archive[f"maps/{key}/covariance"][:]
+                    np.testing.assert_allclose(output["covariance"][mode], [matrix[:2].sum(axis=0), matrix[2]])
+                draws = np.array([partial_covariance(ions[draw, :2].sum(axis=1), electrons[draw], gmd[draw, None])
+                                  for draw in bootstrap_shots(ids, segments, 40, 10, 0)])
+                np.testing.assert_allclose(output["se"][0, 0], draws.std(axis=0, ddof=1))
+                np.testing.assert_allclose(output["hi"][0, 0], np.percentile(draws, 97.5, axis=0))
+                figure = spectra_figure(output, 0, False, show_sigma=True)
+                line, bars, *_ = figure.data
+                self.assertEqual(line.legendgroup, bars.legendgroup)
+                np.testing.assert_allclose(bars.x, [0.5, 1.5])
+                np.testing.assert_allclose(bars.y, output["covariance"][0, 0])
+                np.testing.assert_allclose(bars.error_y.array, output["se"][0, 0])
+            with self.assertRaisesRegex(ValueError, "8010 ns is between 8000 and 8100 ns"):
+                extract(source, parse_gates("Partial, 8010, 8200"), replicates=0, block=1, seed=0)
+            gates = parse_gates("Ion peak, 8000, 8200")
+            wider = extract(source, gates, replicates=40, block=10, seed=0, energy_bin_width=2)
+            np.testing.assert_array_equal(wider["electron_edges_ev"], [0, 2])
+            np.testing.assert_allclose(wider["se"][0, 0, 0], draws.sum(axis=1).std(ddof=1))
+            with self.assertRaisesRegex(ValueError, "original inversion settings"):
+                extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+
+    def test_finer_energy_bins_keep_exact_archive_pairs(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / scan.ARCHIVE
+            checkpoint = root / "centroided.h5"
+            manifest = root / "checkpoint.json"
+            manifest.write_text(json.dumps(dict(path=str(checkpoint), camera_shape=[32, 32])), encoding="utf-8")
+            with h5py.File(checkpoint, "w") as file:
+                write_frame_roster(file, [(root / "raw.h5", i) for i in range(6)], np.ones(6, dtype=int))
+            ids = np.array([5, 1, 4, 0])
+            counts = np.array([[2], [5], [1], [4]])
+            gmd = np.array([1., 3., 4., 2.])
+            band = np.array([1., 4., 3., 2.])
+            new_yields = np.array([[2., -1.], [0., 10.], [1., 4.], [3., 0.]])
+            shots = dict(electron_shot=ids, ion_frame=np.arange(4), segment=np.zeros(4), tof_counts=counts,
+                         electron_yields=new_yields.sum(axis=1, keepdims=True), gmd2_na=gmd,
+                         camera_row=ids, camera_file=np.array(["raw.h5"] * len(ids), dtype=h5py.string_dtype()),
+                         **{"4d_yield": band})
+            axes = dict(tof_edges_ns=np.array([8000., 8100.]), electron_edges_ev=np.array([0., 1.]))
+            cfg = json.dumps(dict(electron_backend="pyabel", quadrants=[1, 1, 1, 1]))
+            scan.write_archive(source, dict(replicates=0, block=1, seed=0, settings_json=cfg), axes, shots)
+            job = spectra_job((source,), "Ion peak, 8000, 8100", 0, 1, 0.5)
+            self.assertEqual(job_access(job).reads, {source, checkpoint, manifest})
+            gates = parse_gates("Ion peak, 8000, 8100")
+            with patch("vmi_analysis.ion_gated_electron_spectra.electron_yields", return_value=(ids, new_yields)) as rebuild:
+                finer = extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+                self.assertEqual(rebuild.call_args.args[3], [(0, .5), (.5, 1.)])
+                np.testing.assert_array_equal(rebuild.call_args.kwargs["selected_shots"], ids)
+                np.testing.assert_allclose(finer["covariance"], scan.partial_maps(counts, new_yields, gmd, band))
+                np.testing.assert_array_equal(finer["electron_edges_ev"], [0, .5, 1.])
+                with h5py.File(source, "r+") as archive:
+                    archive["shots/camera_row"][0] = 2
+                with self.assertRaisesRegex(ValueError, "does not match the camera frames"):
+                    extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+                rebuild.assert_called_once()
+
     def test_maps_match_independent_residual_fits_and_preserve_the_integrated_trace(self):
         rng = np.random.default_rng(42)
         gmd = rng.normal(size=500)

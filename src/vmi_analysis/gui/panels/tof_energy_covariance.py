@@ -8,7 +8,7 @@ from nicegui import run, ui
 import numpy as np
 import plotly.graph_objects as go
 
-from vmi_analysis.tof_energy_covariance import ARCHIVE, FORMAT
+from vmi_analysis.tof_energy_covariance import archives
 
 from .. import shared, theme
 from ..centroid_plots import _style, style_delay_scan_fonts
@@ -20,15 +20,6 @@ from .common import field_grid, file_url
 
 JOB_NAME = shot_covariance.TOF_JOB_NAME
 MODES = {"gmd": "GMD2 only", "gmd_4d": "GMD2 + 4d yield"}
-
-
-def archives(output):
-    entries = []
-    for path in output.glob(f"*/{ARCHIVE}"):
-        with h5py.File(path, "r") as file:
-            if file.attrs.get("format") == FORMAT:
-                entries.append((path, dict(file.attrs)))
-    return sorted(entries, key=lambda entry: entry[1]["delay_mm"])
 
 
 def find_saved_maps(directory, sources):

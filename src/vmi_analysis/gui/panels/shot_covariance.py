@@ -42,7 +42,7 @@ MODULE = [sys.executable, "-m", "vmi_analysis.shot_covariance"]
 CONTROL_LABELS = ("GMD2 only", "GMD2 + 4d yield")
 INTERVAL_FILLS = ("rgba(45,87,179,0.13)", "rgba(219,118,20,0.13)")
 NUMBERS = {
-    "tof_min": ("Xe⁺ TOF min (ns)", 9400), "tof_max": ("Xe⁺ TOF max (ns)", 10500),
+    "tof_min": ("Ion TOF min (ns)", 9400), "tof_max": ("Ion TOF max (ns)", 10500),
     "gmd_shift": ("GMD2 shift (frames)", -1), "zero_mm": ("Position at zero delay (mm)", 0),
     "limit": ("Delay limit (0 = all)", 0), "box": ("Centroid box size (odd px)", 5),
     "gradient": ("Min net gradient", 300), "center_x": ("Center X (zero-based histogram px)", 476),
@@ -72,6 +72,13 @@ def inversion_label(cfg):
     if backend == "pyabel":
         label += f" · {ABEL_METHODS[cfg.get('abel_method', 'hansenlaw')]}"
     return label
+
+
+def ion_gate_label(cfg):
+    low, high = cfg.get("tof_min"), cfg.get("tof_max")
+    if low is None or high is None:
+        return "Selected ion TOF gate"
+    return f"Ion TOF {float(low):g}–{float(high):g} ns"
 
 
 def pair_positions(ions, electrons):
@@ -133,7 +140,7 @@ def scan_job(values, *, tof_map=False):
     else:
         windows = windows_for(cfg) + energy_windows(cfg)
         if not 0 <= cfg["tof_min"] < cfg["tof_max"]:
-            raise ValueError("Enter increasing Xe⁺ TOF bounds in ns.")
+            raise ValueError("Enter increasing ion TOF bounds in ns.")
     if min(cfg["center_x"], cfg["center_y"], cfg.get("reg", 0), cfg["gradient"], cfg["limit"], cfg["seed"]) < 0:
         raise ValueError("Center, regularization, gradient, delay limit and seed must be nonnegative.")
     if cfg["rotation"] not in (0, 90, 180, 270) or cfg["alpha"] <= 0 or cfg["resolution"] < 1:
@@ -303,7 +310,7 @@ def energy_cut_figure(rows, *, show_sigma=True, show_interval=False):
 
 def yield_figure(rows, cfg, mode, low_band, ion_unit, *, show_sigma=True, show_interval=False):
     positions = [float(row["delay_mm"]) for row in rows]
-    names = ("Xe⁺", f"{low_band[0]:g}–{low_band[1]:g} eV electrons")
+    names = ("Gated ions", f"{low_band[0]:g}–{low_band[1]:g} eV electrons")
     electron_unit = "integrated yield" if cfg.get("electron_backend") == "pyabel" else "fitted yield"
     units = (f"{ion_unit}/shot", f"{electron_unit}/shot")
     context = [[float(row["delay_ps"]), int(row["matched"])] for row in rows]
@@ -352,7 +359,7 @@ def control_histogram_figure(histogram, x_label, reference, color):
 def covariance_plot(figure, *, x_unit="ps", y_unit="", zero_mm=None, default_height=460, min_height=260,
                     yield_axes=False):
     x_fields = delay_range_fields() if zero_mm is not None else plot_range_fields("X", x_unit)
-    y_fields = plot_range_fields("Xe⁺ Y" if yield_axes else "Y", y_unit)
+    y_fields = plot_range_fields("Ion Y" if yield_axes else "Y", y_unit)
     electron_fields = plot_range_fields("Electron Y") if yield_axes else None
     chart = resizable_delay_plot(figure, min_height=min_height, default_height=default_height)
     if zero_mm is not None:
@@ -398,6 +405,7 @@ def uncertainty_plot(make_figure, replicates, *, show_interval=False, **plot_set
 
 
 def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
+    gate = ion_gate_label(cfg)
     with ui.column().classes("w-full gap-2") as target:
         status = ui.label("Loading yields from matched shots…").classes("vmi-caption").props("role=status")
 
@@ -422,7 +430,7 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
                 lambda **flags: yield_figure(data, cfg, "measured", low_band, ion_unit, **flags),
                 cfg["replicates"], zero_mm=cfg["zero_mm"], yield_axes=True,
             )
-            slides.append(("Measured mean yields", note, measured_chart))
+            slides.append(("Measured mean yields", f"{gate} · {note}", measured_chart))
 
             theme.form_section("Adjusted mean yields")
             ui.label("Each delay's linear fit is evaluated at the same reference values.").classes("vmi-caption")
@@ -445,7 +453,7 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
             )
 
             def reference_caption():
-                return f"GMD2 {reference[0]:g} nA · 4d yield {reference[1]:g} {band_unit}"
+                return f"{gate} · GMD2 {reference[0]:g} nA · 4d yield {reference[1]:g} {band_unit}"
 
             slides.append(("Adjusted mean yields", reference_caption, adjusted_chart))
 
@@ -502,10 +510,11 @@ def show_energy_results(path, cfg, slides):
         return
     ui.label("Each column shows one recorded delay. Dots mark pointwise 95% bootstrap intervals excluding zero."
              if cfg["replicates"] else "Each column shows one recorded delay.").classes("vmi-caption")
+    gate = ion_gate_label(cfg)
     for label, figure in zip(CONTROL_LABELS, energy_map_figures(delay_rows), strict=True):
         theme.form_section(label)
         chart = covariance_plot(figure, y_unit="eV", default_height=390)
-        slides.append(("Partial covariance by electron energy and delay", label, chart))
+        slides.append(("Partial covariance by electron energy and delay", f"{gate} · {label}", chart))
 
     windows = {i: f"{float(row['energy_min_ev']):.8g}–{float(row['energy_max_ev']):.8g} eV"
                for i, row in enumerate(delay_rows[0])}
@@ -522,14 +531,14 @@ def show_energy_results(path, cfg, slides):
         cfg["replicates"], show_interval=True, zero_mm=cfg["zero_mm"], default_height=415, min_height=340,
     )
     window.on_value_change(update_delay_trace)
-    slides.append(("Delay trace at one energy bin", lambda: windows[window.value], delay_chart))
+    slides.append(("Delay trace at one energy bin", lambda: f"{gate} · {windows[window.value]}", delay_chart))
 
     theme.form_section("Energy cut at one delay")
     delay = ui.select(delay_options, value=default_delay, label="Recorded delay").props("outlined dense").classes("w-full")
     energy_chart, update_energy_cut = uncertainty_plot(lambda **flags: energy_cut_figure(delay_rows[delay.value], **flags),
                                                        cfg["replicates"], x_unit="eV", default_height=375)
     delay.on_value_change(update_energy_cut)
-    slides.append(("Energy cut at one delay", lambda: delay_options[delay.value], energy_chart))
+    slides.append(("Energy cut at one delay", lambda: f"{gate} · {delay_options[delay.value]}", energy_chart))
     ui.button("Energy covariance CSV", icon="download", on_click=lambda: ui.download(file_url(path))).props("flat")
 
 
@@ -617,7 +626,7 @@ def render_results(output, rows, cfg):
     theme.form_section("Partial covariance by delay")
     low, band, *_ = windows_for(cfg)
     ion_unit = "pixel hits" if cfg["source"] == "pixels" else "clustered arrivals"
-    caption = (f"{inversion_label(cfg)} · Low electrons {low[0]:g}–{low[1]:g} eV · "
+    caption = (f"{ion_gate_label(cfg)} · {inversion_label(cfg)} · Low electrons {low[0]:g}–{low[1]:g} eV · "
                f"4d control {band[0]:g}–{band[1]:g} eV"
                + (" above local continuum" if cfg["subtract_background"] else " including continuum"))
     electron_unit = "integrated" if cfg.get("electron_backend") == "pyabel" else "fitted"
@@ -674,7 +683,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
     job_name = TOF_JOB_NAME if tof_map else JOB_NAME
     view = JobView(jobs, job_name=job_name, results_builder=results_builder)
     summary = ("Map shot-to-shot covariance between ion TOF and electron energy at each delay." if tof_map else
-               "Measure shot-to-shot Xe⁺ and electron yield covariance at each delay.")
+               "Measure covariance between gated ion counts and electron yield at each delay.")
     theme.panel_header(job_name, summary, view=view)
     if shared.SERVER:
         ui.label("This covariance panel runs on a local server.").classes("vmi-caption")
@@ -719,7 +728,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
         save(path_input("Output directory", output,
                         browse="dir"), "output")
         numbers("zero_mm", "limit")
-        theme.form_section("Ion TOF and shot GMD2" if tof_map else "Xe⁺ and shot GMD2")
+        theme.form_section("Ion TOF and shot GMD2" if tof_map else "Ion TOF gate and shot GMD2")
         if tof_map:
             numbers(*TOF_FIELDS, "gmd_shift")
         else:

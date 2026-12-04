@@ -78,13 +78,15 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
     module = cmd[2]
     args = [str(arg) for arg in cmd[3:]]
 
-    def value(flag, default=""):
+    def values(flag):
         for index, arg in enumerate(args):
             if arg == flag:
-                return args[index + 1]
-            if arg.startswith(flag + "="):
-                return arg.split("=", 1)[1]
-        return default
+                yield args[index + 1]
+            elif arg.startswith(flag + "="):
+                yield arg.split("=", 1)[1]
+
+    def value(flag, default=""):
+        return next(values(flag), default)
 
     reads, writes = set(), set()
     gmd_map_output = centroid_output_dir = None
@@ -208,6 +210,14 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         if len(args) >= 3 and args[0] in ("position", "recalculate"):
             read(args[1])
             write(args[2])
+    elif module == "vmi_analysis.ion_gated_electron_spectra":
+        for archive in values("--archive"):
+            read(archive)
+        write(value("--output-dir"))
+    elif module == "vmi_analysis.delay_feature_covariance":
+        for run in values("--run"):
+            read(run)
+        write(value("--output-dir"))
     elif module == "vmi_analysis.shot_pairing":
         read(value("--ion-dir"))
         read(value("--electron-dir"))

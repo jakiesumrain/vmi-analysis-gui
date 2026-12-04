@@ -1,4 +1,4 @@
-"""Per-delay partial covariance of coincident Xe+ and electron band yields."""
+"""Per-delay partial covariance of gated ion counts and electron band yields."""
 
 import argparse
 import csv
@@ -20,6 +20,7 @@ from .shot_pairing import pair_shots
 
 
 COVARIANCE_KEYS = ("gmd", "gmd_4d")
+# Legacy CSV column names refer to whichever ion TOF range the run selected.
 SHOT_VALUES = ("xe_gate_count", "low_yield", "4d_control", "gmd2_na")
 YIELD_SERIES = ("xe", "electron")
 YIELD_REFERENCE_4D = 140.0
@@ -126,10 +127,14 @@ def summarize(rows, ids, segments, replicates, block, seed):
     return summarize_windows(rows, ids, segments, replicates, block, seed)[0]
 
 
-def bootstrap_shots(ids, segments, replicates, block, seed):
-    # Resample intact shot rows within runs. Never bridge a missing shot or acquisition boundary.
+def contiguous_shot_runs(ids, segments):
+    """Index contiguous acquired shots without crossing a gap or segment boundary."""
     breaks = np.flatnonzero((np.diff(ids) != 1) | (np.diff(segments) != 0)) + 1
-    runs = np.split(np.arange(len(ids)), breaks)
+    return np.split(np.arange(len(ids)), breaks)
+
+
+def bootstrap_shots(ids, segments, replicates, block, seed):
+    runs = contiguous_shot_runs(ids, segments)
     if not replicates or any(len(run) < block for run in runs) or all(len(run) == block for run in runs):
         return
     rng = np.random.default_rng(seed)
