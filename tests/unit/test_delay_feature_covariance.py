@@ -10,6 +10,7 @@ import numpy as np
 from vmi_analysis import delay_feature_covariance as analysis
 from vmi_analysis.gui.panels.delay_feature_covariance import delay_feature_job, feature_figures
 from vmi_analysis.gui.resources import job_access
+from vmi_analysis.ion_pipeline import MM_PER_PS
 from vmi_analysis.tof_energy_covariance import ARCHIVE, write_archive
 
 
@@ -71,6 +72,17 @@ class DelayFeatureTests(unittest.TestCase):
                 self.assertIsNotNone(feature["lo95"])
             self.assertEqual(report["differences"][1]["repeats"], 2)
             matched, shifted, difference = feature_figures(report)
-            self.assertAlmostEqual(matched.data[-1].x[-1], 0)
-            self.assertEqual(len(shifted.data), 6)
-            self.assertEqual(list(difference.data[-1].y)[0], 0)
+            self.assertEqual(list(matched.data[-2].x), [185.95, 186.05])
+            self.assertEqual(len([trace for trace in shifted.data if trace.xaxis != "x2"]), 6)
+            self.assertEqual(difference.data[-2].y[0], 0)
+            self.assertEqual(difference.layout.shapes[0].x0, 185.95)
+            for figure in (matched, shifted, difference):
+                self.assertEqual(figure.layout.xaxis.side, "top")
+                self.assertEqual(figure.layout.xaxis.title.text, "Delay position (mm)")
+                self.assertEqual(figure.layout.xaxis2.side, "bottom")
+                self.assertEqual(figure.layout.xaxis2.title.text, "Delay time (ps)")
+                self.assertEqual(figure.layout.xaxis2.matches, "x")
+                ticks = figure.layout.xaxis2
+                self.assertIn("0", ticks.ticktext)
+                for position, delay in zip(ticks.tickvals, ticks.ticktext, strict=True):
+                    self.assertAlmostEqual(position, 186.05 + float(delay) * MM_PER_PS)
