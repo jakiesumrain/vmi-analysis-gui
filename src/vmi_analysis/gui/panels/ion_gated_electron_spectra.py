@@ -22,7 +22,7 @@ from ..workflow import register_value
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
-from .shot_covariance import covariance_plot, replace_plot_traces
+from .shot_covariance import covariance_plot, replace_plot_traces, uncertainty_fields
 from .tof_energy_covariance import MODES, archives
 
 
@@ -84,9 +84,10 @@ def tof_figure(result):
     return style_delay_scan_fonts(figure)
 
 
-def spectra_figure(result, mode, intervals):
+def spectra_figure(result, mode, intervals, *, show_sigma=False):
     edges = result["electron_edges_ev"]
     x = np.repeat(edges, 2)[1:-1]
+    centers = (edges[:-1] + edges[1:]) / 2
     figure = go.Figure()
     for index, name in enumerate(result["gate_names"]):
         color = SERIES_COLORS[index % len(SERIES_COLORS)]
@@ -101,12 +102,20 @@ def spectra_figure(result, mode, intervals):
                                    showlegend=False, hoverinfo="skip")
         lo, hi = result["gate_lo_ns"][index], result["gate_hi_ns"][index]
         values = result["covariance"][mode, index]
-        custom = np.repeat(np.column_stack((edges[:-1], edges[1:], low, high)), 2, axis=0)
+        sigma = result["se"][mode, index]
+        valid_sigma = np.isfinite(values) & np.isfinite(sigma)
+        custom = np.repeat(np.column_stack((edges[:-1], edges[1:], low, high, sigma)), 2, axis=0)
         figure.add_scatter(x=x, y=np.repeat(values, 2), customdata=custom, mode="lines",
                            name=f"{name} ({lo:g}–{hi:g} ns)", legendgroup=group, line=dict(color=color),
                            hovertemplate="%{customdata[0]:g}–%{customdata[1]:g} eV<br>Partial covariance %{y:.5g}"
+                                         + ("<br>Bootstrap σ %{customdata[4]:.5g}" if show_sigma and valid_sigma.any() else "")
                                          + ("<br>95% interval [%{customdata[2]:.5g}, %{customdata[3]:.5g}]"
                                             if intervals and np.isfinite(low).any() else ""))
+        if show_sigma and valid_sigma.any():
+            figure.add_scatter(x=centers[valid_sigma], y=values[valid_sigma], mode="markers",
+                               marker=dict(size=0, opacity=0, color=color), showlegend=False,
+                               legendgroup=group, hoverinfo="skip",
+                               error_y=dict(type="data", array=sigma[valid_sigma], color=color, thickness=1, width=2))
     _style(figure, "")
     figure.update_layout(xaxis_title="Electron kinetic energy (eV)", yaxis_title="Partial covariance",
                          showlegend=True, legend=dict(groupclick="togglegroup", orientation="h", y=1.02))
@@ -143,7 +152,8 @@ def show_results(job):
     theme.form_section("Electron covariance spectra")
     with field_grid():
         controls = ui.select(MODES, value="gmd", label="Covariance controls").props("outlined dense")
-        intervals = ui.checkbox("Show pointwise 95% bootstrap intervals", value=True)
+        sigma, intervals = uncertainty_fields(job.extra["replicates"], show_sigma=False, show_interval=True)
+        intervals.text = "Show pointwise 95% bootstrap intervals"
     status = ui.label().classes("vmi-caption").props("role=status")
     chart = covariance_plot(spectra_figure(result, 0, True), x_unit="eV")
 
@@ -153,7 +163,9 @@ def show_results(job):
     def redraw():
         mode = active_mode()
         available = np.isfinite(result["lo"][mode]).any()
+        sigma_available = np.isfinite(result["se"][mode]).any()
         intervals.set_enabled(available)
+        sigma.set_enabled(sigma_available)
         if not np.isfinite(result["covariance"][mode]).any():
             message = "Covariance is undefined for these controls. Choose GMD2 only."
         elif job.extra["replicates"] and not available:
@@ -162,9 +174,11 @@ def show_results(job):
             message = ""
         status.set_text(message)
         status.set_visibility(bool(message))
-        replace_plot_traces(chart, spectra_figure(result, mode, available and intervals.value))
+        replace_plot_traces(chart, spectra_figure(result, mode, available and intervals.value,
+                                                  show_sigma=sigma_available and sigma.value))
 
     controls.on_value_change(redraw)
+    sigma.on_value_change(redraw)
     intervals.on_value_change(redraw)
     redraw()
     ui.button("Download spectra (CSV)", icon="download", on_click=lambda: download_csv(result, active_mode())).props("flat")

@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
-from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_options, spectra_job
+from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_options, spectra_figure, spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
@@ -66,6 +66,12 @@ class TofEnergyCovarianceTests(unittest.TestCase):
                                   for draw in bootstrap_shots(ids, segments, 40, 10, 0)])
                 np.testing.assert_allclose(output["se"][0, 0], draws.std(axis=0, ddof=1))
                 np.testing.assert_allclose(output["hi"][0, 0], np.percentile(draws, 97.5, axis=0))
+                figure = spectra_figure(output, 0, False, show_sigma=True)
+                line, bars, *_ = figure.data
+                self.assertEqual(line.legendgroup, bars.legendgroup)
+                np.testing.assert_allclose(bars.x, [0.5, 1.5])
+                np.testing.assert_allclose(bars.y, output["covariance"][0, 0])
+                np.testing.assert_allclose(bars.error_y.array, output["se"][0, 0])
             with self.assertRaisesRegex(ValueError, "8010 ns is between 8000 and 8100 ns"):
                 extract(source, parse_gates("Partial, 8010, 8200"), replicates=0, block=1, seed=0)
 
