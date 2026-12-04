@@ -2,6 +2,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -15,10 +16,13 @@ from vmi_analysis.gui.panels.shot_covariance import (
     find_saved_scan, pair_positions, scan_job, yield_figure,
 )
 from vmi_analysis.gui.panels import shot_covariance as panel, shot_pairing
+from vmi_analysis.gui.jobs import Job, JobManager
+from vmi_analysis.gui.panels.ion_tof import FILTER_JOB_NAME
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
 from vmi_analysis.ion_acquisition import PREFIX
 from vmi_analysis.ion_pipeline import PositionData
-from vmi_analysis.shot_pairing import CameraFrame, ShotPairs, pair_shots
+from vmi_analysis.ion_tof import gmd2_by_frame
+from vmi_analysis.shot_pairing import CameraFrame, ShotPairs, alignment_rows, pair_shots
 
 
 class ShotCovarianceTests(unittest.TestCase):
@@ -112,23 +116,34 @@ class ShotCovarianceTests(unittest.TestCase):
 
         page = ui.page("/_test_shot_pairing_inputs")
         store = {}
+        jobs = JobManager()
+        self.addCleanup(jobs.shutdown)
+        gate = Job(FILTER_JOB_NAME, status="done", extra={"gmd_shift": 0})
+        jobs._jobs[gate.id] = gate
         edits = {"Ion data subfolder": "data/ions", "Electron data subfolder": "data/electrons",
-                 "GMD2 shift (frames)": 0}
+                 "GMD2 shift": 0, "Count GMD2 shift by": "saved_row"}
 
         def build_form():
             client = Client(page)
             self.addCleanup(client.delete)
             with client:
-                shot_pairing.build(None)
+                shot_pairing.build(jobs)
             return client, {element.label: element for element in client.elements.values()
                             if getattr(element, "label", None) in edits}
 
-        with patch("vmi_analysis.gui.shared.settings_store", return_value=store):
+        callbacks = {}
+        def capture(button, callback):
+            callbacks[button.text] = callback
+
+        with (patch("vmi_analysis.gui.shared.settings_store", return_value=store),
+              patch.object(ui.button, "on_click", capture)):
             client, fields = build_form()
-            self.assertEqual([fields[label].value for label in edits], ["", "", -1])
+            self.assertEqual([fields[label].value for label in edits], ["", "", -1, "frame_number"])
             with client:
                 for label, value in edits.items():
-                    fields[label].value = value
+                    if label in ("Ion data subfolder", "Electron data subfolder"):
+                        fields[label].value = value
+                callbacks["Use latest Ion TOF shift"]()
             _, reloaded = build_form()
             self.assertEqual({label: field.value for label, field in reloaded.items()}, edits)
 
@@ -362,6 +377,16 @@ class ShotCovarianceTests(unittest.TestCase):
                 camera_file("b-unrelated.h5", 100, slots),
                 camera_file("z-early.h5", 200, np.array([i for i in range(2, 14) if i != 5])),
             ]
+            with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
+                job = shot_pairing.pairing_job(ion, root, -1)
+                tof_shift_job = shot_pairing.pairing_job(ion, root, -1, "saved_row")
+            completed = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(Path(job.extra["pairing_report"]).read_text(encoding="utf-8"))
+            completed = subprocess.run(tof_shift_job.cmd, cwd=tof_shift_job.cwd,
+                                       capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            tof_shift_report = json.loads(Path(tof_shift_job.extra["pairing_report"]).read_text(encoding="utf-8"))
             roster = root / "checkpoint.h5"
             sources = [(file, row) for file, length in files for row in range(length)]
             outcomes = np.full(len(sources), PROCESSED)
@@ -379,7 +404,13 @@ class ShotCovarianceTests(unittest.TestCase):
             self.assertEqual(pairs.ion_numbers[pairs.gmd_index].tolist(), [121 + i for i in expected])
             np.testing.assert_allclose(pairs.gmd2_na, np.array(expected) + 2)
             timeline, = pairs.timelines
-            by_slot = {row["slot"]: row for row in shot_pairing.alignment_rows(pairs, timeline)}
+            rows = alignment_rows(pairs, timeline)
+            self.assertEqual(report["summary"]["complete_triples"], len(expected))
+            self.assertEqual(report["summary"]["timestamp_pairs"], pairs.timing_count)
+            self.assertEqual(report["summary"]["gmd_shift"], -1)
+            self.assertEqual(report["summary"]["gmd_shift_by"], "frame_number")
+            self.assertEqual(report["timelines"][0]["rows"], rows)
+            by_slot = {row["slot"]: row for row in rows}
             self.assertEqual((by_slot[2]["ion"], by_slot[2]["counter"], by_slot[2]["source"]), (122, 2, 123))
             self.assertTrue(by_slot[2]["first_match"])
             self.assertEqual(by_slot[5]["ion"], 125)
@@ -390,6 +421,19 @@ class ShotCovarianceTests(unittest.TestCase):
             self.assertAlmostEqual(by_slot[13]["ion_gap"], (frame_ns[13] - frame_ns[11]) / 1e6)
             self.assertIn("residual", by_slot[7])
             self.assertNotIn("gmd", by_slot[7])
+            self.assertNotIn("gmd", by_slot[11])  # Ion frame 132 is missing.
+
+            self.assertEqual(tof_shift_report["summary"]["gmd_shift_by"], "saved_row")
+            tof_rows = {row["slot"]: row for row in tof_shift_report["timelines"][0]["rows"]}
+            self.assertEqual(tof_rows[11]["source"], 133)
+            saved_numbers = slots[slots != 12] + 120
+            readings = (saved_numbers - 119).astype(float)
+            readings[saved_numbers == 128] = np.nan
+            aligned = gmd2_by_frame(readings, [0, len(readings)], -1)
+            for number, reading in zip(saved_numbers, aligned, strict=True):
+                row = tof_rows[int(number - 120)]
+                if "counter" in row:
+                    np.testing.assert_equal(row.get("gmd", np.nan), reading)
 
             ids = np.flatnonzero(outcomes == PROCESSED)
             with patch.object(scan, "electron_yields", return_value=(ids, ids[:, None] * 2)):

@@ -1,7 +1,11 @@
 """Triples of ion, camera, and GMD2 records from synchronized acquisitions."""
 
+import argparse
 from dataclasses import dataclass
+import json
+from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
@@ -15,6 +19,11 @@ ION_TICKS_PER_SECOND = 10**13
 MIN_PAIRS = 5
 MAX_CLOCK_RMS_US = 10.0
 MAX_WALL_OFFSET_NS = 500_000_000
+REPORT_NAME = "shot-pairing.json"
+MAX_GAP_ROWS = 40
+FRAME_NUMBER = "frame_number"
+SAVED_ROW = "saved_row"
+SHIFT_METHODS = (FRAME_NUMBER, SAVED_ROW)
 
 
 @dataclass(frozen=True)
@@ -136,8 +145,10 @@ def _match_clocks(ion_wall, ion_time, camera_wall, camera_time):
     return i, c, residual, ion_slots, camera_slots + shift
 
 
-def pair_shots(ion_folder, camera_paths, *, shift, meta_key="raw/meta", data_key="raw/data"):
+def pair_shots(ion_folder, camera_paths, *, shift, shift_by=FRAME_NUMBER, meta_key="raw/meta", data_key="raw/data"):
     """Align acquisition timelines and identify the complete ion, camera, and GMD2 triples."""
+    if shift_by not in SHIFT_METHODS:
+        raise ValueError("Count the GMD2 shift by ion frame number or saved ion row.")
     paths, numbers = ion_frames(ion_folder)
     timing = [read_frame_timing(path) for path in paths]
     wall = np.array([row[0] for row in timing], dtype=np.int64)
@@ -168,10 +179,103 @@ def pair_shots(ion_folder, camera_paths, *, shift, meta_key="raw/meta", data_key
     order = np.argsort(i)
     i, c, residual = i[order], c[order], residual[order]
 
-    # The reading stored at frame j belongs to frame j + shift. Missing source
-    # frames and acquisition boundaries cannot supply a shifted reading.
-    wanted = numbers[i] - shift
-    gmd = np.minimum(np.searchsorted(numbers, wanted), len(numbers) - 1)
-    valid = (numbers[gmd] == wanted) & (segments[gmd] == segments[i]) & np.isfinite(raw_gmd[gmd])
+    # Ion TOF shifts by position in the saved rows. Frame-number shifts also count missing frames.
+    if shift_by == SAVED_ROW:
+        wanted = i - shift
+        gmd = np.clip(wanted, 0, len(numbers) - 1)
+        valid = gmd == wanted
+    else:
+        wanted = numbers[i] - shift
+        gmd = np.minimum(np.searchsorted(numbers, wanted), len(numbers) - 1)
+        valid = numbers[gmd] == wanted
+    valid &= (segments[gmd] == segments[i]) & np.isfinite(raw_gmd[gmd])
     return ShotPairs(numbers, segments, frames, i[valid], c[valid], gmd[valid], raw_gmd[gmd[valid]],
                      residual[valid], len(i), tuple(timelines))
+
+
+def alignment_rows(pairs, timeline):
+    ion_by_slot = {int(slot): index for index, slot in enumerate(timeline.ion_slots)}
+    camera_by_slot = {int(slot): index for index, slot in enumerate(timeline.camera_slots)}
+    triples = {(int(i), int(c)): (int(g), float(reading)) for i, c, g, reading in zip(
+        pairs.ion_index, pairs.camera_index, pairs.gmd_index, pairs.gmd2_na, strict=True)}
+    observed = sorted(ion_by_slot.keys() | camera_by_slot.keys())
+    first_match = min(ion_by_slot.keys() & camera_by_slot.keys())
+    rows = []
+    previous = observed[0] - 1
+    for slot in observed:
+        if slot - previous - 1 > MAX_GAP_ROWS:
+            rows.append(dict(slot=f"{previous + 1}–{slot - 1}"))
+        else:
+            rows.extend(dict(slot=s) for s in range(previous + 1, slot))
+        previous = slot
+        row = dict(slot=slot, first_match=slot == first_match)
+        ion_row, camera_row = ion_by_slot.get(slot), camera_by_slot.get(slot)
+        if ion_row is not None:
+            ion_index = timeline.ion_indices[ion_row]
+            row["ion"] = int(pairs.ion_numbers[ion_index])
+            if isfinite(gap := timeline.ion_gap_ms[ion_row]):
+                row["ion_gap"] = float(gap)
+            if isfinite(residual := timeline.ion_residual_us[ion_row]):
+                row["residual"] = round(float(residual), 4)
+        if camera_row is not None:
+            camera_index = timeline.camera_indices[camera_row]
+            frame = pairs.camera_frames[camera_index]
+            row.update(counter=frame.counter, row=frame.row, file=frame.file.name)
+            if isfinite(gap := timeline.camera_gap_ms[camera_row]):
+                row["camera_gap"] = float(gap)
+        if ion_row is not None and camera_row is not None and (triple := triples.get((ion_index, camera_index))):
+            source, reading = triple
+            row.update(gmd=round(reading, 6), source=int(pairs.ion_numbers[source]))
+        rows.append(row)
+    return rows
+
+
+def pairing_report(pairs, shift, shift_by=FRAME_NUMBER):
+    return {
+        "summary": {
+            "gmd_shift": shift,
+            "gmd_shift_by": shift_by,
+            "complete_triples": len(pairs.ion_index),
+            "timestamp_pairs": pairs.timing_count,
+            "ion_frames": len(pairs.ion_numbers),
+            "electron_frames": len(pairs.camera_frames),
+            "unaligned_ion_frames": len(pairs.ion_numbers) - len({i for t in pairs.timelines for i in t.ion_indices}),
+            "unaligned_electron_frames": len(pairs.camera_frames) - len({c for t in pairs.timelines for c in t.camera_indices}),
+        },
+        "timelines": [
+            {"first_ion_frame": int(pairs.ion_numbers[timeline.ion_indices[0]]),
+             "first_camera_file": pairs.camera_frames[timeline.camera_indices[0]].file.name,
+             "rows": alignment_rows(pairs, timeline)}
+            for timeline in pairs.timelines
+        ],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Pair ion, electron, and GMD2 shots for one delay.")
+    parser.add_argument("--ion-dir", type=Path, required=True)
+    parser.add_argument("--electron-dir", type=Path, required=True)
+    parser.add_argument("--gmd-shift", type=int, required=True, help="GMD2 at position j selects ion position j + shift.")
+    parser.add_argument("--gmd-shift-by", choices=SHIFT_METHODS, default=FRAME_NUMBER,
+                        help="Count by ion frame number or by saved ion row, as Ion TOF does (default: %(default)s).")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if not args.ion_dir.is_dir() or not args.electron_dir.is_dir():
+        parser.error("Choose two existing data subfolders.")
+    try:
+        camera_files = [path for path in args.electron_dir.glob("*.h5") if path.is_file()]
+        pairs = pair_shots(args.ion_dir, camera_files, shift=args.gmd_shift, shift_by=args.gmd_shift_by)
+        report = pairing_report(pairs, args.gmd_shift, args.gmd_shift_by)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=args.output_dir, prefix=".pairing-") as scratch:
+            staged = Path(scratch) / REPORT_NAME
+            with staged.open("w", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, allow_nan=False)
+            staged.replace(args.output_dir / REPORT_NAME)
+        print(f"{len(pairs.ion_index):,} complete triples from {pairs.timing_count:,} timestamp pairs.")
+    except (OSError, ValueError, OverflowError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

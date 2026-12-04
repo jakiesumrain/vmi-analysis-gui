@@ -24,7 +24,8 @@ from vmi_analysis.gui.panel_operations import build_registry
 from vmi_analysis.gui.jobs import Job, JobManager, ResourceBusyError
 from vmi_analysis.ion_acquisition import SCHEMA
 from vmi_analysis.gui.resources import job_access
-from vmi_analysis.gui.panels import accumulate, agent, binning, calibration, centroid, circularize, dark, gmd_map, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes
+from vmi_analysis.gui.panels import (accumulate, agent, binning, calibration, centroid, circularize, dark, gmd_map,
+                                    ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes, shot_pairing)
 from vmi_analysis.gui.panels.common import adopt_agent_form
 
 
@@ -48,6 +49,49 @@ class AgentPanelTests(unittest.TestCase):
                                 side_effect=lambda command, *_: command))
         self.jobs = JobManager()
         self.registry = build_registry()
+
+    def test_shot_pairing_reviews_the_tof_shift_and_exposes_completed_report(self):
+        ion, electron = self.datasets / "ion", self.datasets / "electron"
+        ion.mkdir()
+        electron.mkdir()
+        gate = Job(ion_tof.FILTER_JOB_NAME, status="done", owner=self.account.name, extra={"gmd_shift": -1})
+        self.jobs._jobs[gate.id] = gate
+        params = {"ion": "/datasets/ion", "electron": "/datasets/electron", "tof_gate_job_id": gate.id}
+
+        job, review = self.registry.prepare(self.jobs, "shot_pairing", params)
+        manual = shot_pairing.pairing_job(ion, electron, -1, "saved_row")
+        self.assertEqual(job.cmd[:-1], manual.cmd[:-1])
+        self.assertEqual(job.extra["panel_form"], manual.extra["panel_form"])
+        self.assertEqual(review["GMD2 shift"], -1)
+        self.assertEqual(review["Count GMD2 shift by"], "Saved ion row (Ion TOF)")
+        self.assertEqual(review["Ion TOF gate job ID"], gate.id)
+        self.assertIsNone(self.jobs.get(job.id))
+        self.assertTrue(job.extra["agent_panel"])
+        report = Path(job.extra["pairing_report"])
+        self.assertEqual(job_access(job).reads, {ion, electron})
+        self.assertEqual(job_access(job).writes, {report.parent})
+
+        with self.assertRaises(ValueError):
+            self.registry.prepare(self.jobs, "shot_pairing", {**params, "gmd_shift": -1})
+        with self.assertRaises(ValueError):
+            self.registry.prepare(self.jobs, "shot_pairing", {**params, "gmd_shift_by": "frame_number"})
+        direct, _ = self.registry.prepare(self.jobs, "shot_pairing", {"ion": str(ion), "electron": str(electron)})
+        self.assertEqual(direct.extra["panel_form"]["gmd_shift_by"], "frame_number")
+        gate.owner = "other-account"
+        with self.assertRaises(ValueError):
+            self.registry.prepare(self.jobs, "shot_pairing", params)
+
+        job.owner = self.account.name
+        self.jobs._jobs[job.id] = job
+        with self.assertRaises(ValueError):
+            self.registry.measure(self.jobs, job.id, {})
+        data = {"gmd_shift": -1, "gmd_shift_by": "saved_row", "complete_triples": 8, "timestamp_pairs": 10}
+        report.parent.mkdir(parents=True)
+        report.write_text(json.dumps({"summary": data, "timelines": []}), encoding="utf-8")
+        job.status = "done"
+        evidence = self.registry.measure(self.jobs, job.id, {})
+        self.assertEqual(evidence, {"job_id": job.id, "panel": shot_pairing.PANEL_NAME, **data})
+        self.assertIn("pairing_report", self.registry.status(self.jobs, job.id)["files"])
 
     def test_movie_proposal_streams_without_writes_and_reserves_both_export_formats(self):
         raw = self.datasets / "camera"
