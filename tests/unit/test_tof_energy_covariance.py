@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -7,13 +8,53 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
+from vmi_analysis.gui.panels.ion_gated_electron_spectra import spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
+from vmi_analysis.gui.resources import job_access
+from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
 from vmi_analysis.ion_pipeline import PositionData
-from vmi_analysis.shot_covariance import partial_covariance
+from vmi_analysis.shot_covariance import bootstrap_shots, partial_covariance
 from vmi_analysis.shot_pairing import CameraFrame, ShotPairs
 
 
 class TofEnergyCovarianceTests(unittest.TestCase):
+    def test_gated_spectra_match_map_sums_and_bootstrap_integrated_counts(self):
+        rng = np.random.default_rng(12)
+        ids = np.r_[np.arange(30), np.arange(40, 70)]
+        n = len(ids)
+        ions = rng.poisson(4, size=(n, 3))
+        gmd = rng.normal(size=n)
+        electrons = np.column_stack((ions[:, :2].sum(axis=1) + gmd, rng.normal(size=n)))
+        band = electrons[:, 1] + rng.normal(size=n)
+        segments = np.repeat([0, 1], 30)
+        shots = dict(ion_frame=ids, electron_shot=ids[::-1], segment=segments, tof_counts=ions,
+                     electron_yields=electrons, gmd2_na=gmd, **{"4d_yield": band})
+        axes = dict(tof_edges_ns=np.array([8000, 8100, 8200, 8300]), electron_edges_ev=np.array([0, 1, 2]))
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / scan.ARCHIVE
+            scan.write_archive(source, dict(replicates=0, block=1, seed=0, delay_mm=185.95), axes, shots)
+            with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
+                job = spectra_job(str(source), "Ion peak, 8000, 8200\nOff-peak, 8200, 8300", 40, 10)
+            result = Path(job.extra["result"])
+            self.assertEqual(job_access(job).reads, {source})
+            self.assertEqual(job_access(job).writes, {result.parent})
+            run = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            with np.load(result, allow_pickle=False) as output, h5py.File(source, "r") as archive:
+                self.assertEqual(output["gate_names"].tolist(), ["Ion peak", "Off-peak"])
+                self.assertEqual(int(output["matched"]), n)
+                np.testing.assert_array_equal(output["tof_counts"], ions.sum(axis=0))
+                for mode, key in enumerate(("gmd", "gmd_4d")):
+                    matrix = archive[f"maps/{key}/covariance"][:]
+                    np.testing.assert_allclose(output["covariance"][mode], [matrix[:2].sum(axis=0), matrix[2]])
+                draws = np.array([partial_covariance(ions[draw, :2].sum(axis=1), electrons[draw], gmd[draw, None])
+                                  for draw in bootstrap_shots(ids, segments, 40, 10, 0)])
+                np.testing.assert_allclose(output["se"][0, 0], draws.std(axis=0, ddof=1))
+                np.testing.assert_allclose(output["hi"][0, 0], np.percentile(draws, 97.5, axis=0))
+            with self.assertRaisesRegex(ValueError, "whole saved TOF bins"):
+                extract(source, parse_gates("Partial, 8010, 8200"), replicates=0, block=1, seed=0)
+
     def test_maps_match_independent_residual_fits_and_preserve_the_integrated_trace(self):
         rng = np.random.default_rng(42)
         gmd = rng.normal(size=500)

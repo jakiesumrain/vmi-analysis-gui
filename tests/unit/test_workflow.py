@@ -71,6 +71,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "shot_pairing.electron": "data/electrons",
             "shot_pairing.gmd_shift": 0,
             "shot_pairing.gmd_shift_by": "saved_row",
+            "ion_gated_electron_spectra.gates": "Ion peak, 9800, 10100\nOff-peak, 10700, 11000",
             "pes.beta_6_y_max": 2,
             "pes.uniform_ev_bin_width": 0.1,
             "pes.uniform_ev_x_min": 21,
@@ -118,7 +119,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                       "calibration", "circularize", "pes", "pes_julia", "pes_julia_fit", "ion_luna",
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
                                       "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback", "electron_delay_scan",
-                                      "shot_pairing", "shot_covariance", "tof_energy_covariance"})
+                                      "shot_pairing", "shot_covariance", "tof_energy_covariance",
+                                      "ion_gated_electron_spectra"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")
@@ -129,7 +131,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["centroid.tuning_colormap"], "Gray")
                     self.assertEqual(values["centroid.spectrum_plot.x_max"], 90)
                     for key in store:
-                        if key.startswith(("ion_live.", "pes.", "pes_julia_fit.", "shot_pairing.")):
+                        if key.startswith(("ion_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
+                                           "ion_gated_electron_spectra.")):
                             self.assertEqual(values[key], store[key])
                     self.assertEqual(values["pes_julia.mode"], "shots")
                     self.assertEqual(values["pes_julia.shots"], "corrected.h5")

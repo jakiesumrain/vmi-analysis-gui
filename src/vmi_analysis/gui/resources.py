@@ -208,6 +208,9 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         if len(args) >= 3 and args[0] in ("position", "recalculate"):
             read(args[1])
             write(args[2])
+    elif module == "vmi_analysis.ion_gated_electron_spectra":
+        read(value("--archive"))
+        write(value("--output-dir"))
     elif module == "vmi_analysis.shot_pairing":
         read(value("--ion-dir"))
         read(value("--electron-dir"))
