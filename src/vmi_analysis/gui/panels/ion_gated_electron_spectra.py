@@ -1,28 +1,53 @@
 """Compare electron covariance spectra from named ion TOF gates."""
 
+import asyncio
 import csv
 import io
 from pathlib import Path
 import sys
 
-from nicegui import ui
+import h5py
+from nicegui import background_tasks, run, ui
 import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED,
-                                                    RESULT_NAME, parse_gates, validate_bootstrap)
+                                                    RESULT_NAME, gate_bins, parse_gates, read_axis, validate_bootstrap)
+from vmi_analysis.tof_energy_covariance import ARCHIVE, FORMAT
 
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
 from ..jobs import Job, ResourceBusyError
+from ..workflow import register_value
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist
 from .ion_pipeline_options import integer
+from .picker import LocalFilePicker
 from .shot_covariance import covariance_plot, replace_plot_traces
-from .tof_energy_covariance import MODES
+from .tof_energy_covariance import MODES, archives
 
 
 JOB_NAME = "Ion-gated electron spectra"
 SETTINGS_KEY = "ion_gated_electron_spectra"
+
+
+def archive_options(path):
+    if path.is_file():
+        return {str(path): path.name}
+    if not path.is_dir():
+        raise ValueError("The selected archive or run folder does not exist.")
+    if (direct := path / ARCHIVE).is_file():
+        return {str(direct): path.name}
+    options = {str(source): f"{meta['delay_mm']:g} mm · {source.parent.name}" for source, meta in archives(path)}
+    if not options:
+        raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
+    return options
+
+
+def archive_tof_edges(path):
+    with h5py.File(path, "r") as file:
+        if file.attrs.get("format") != FORMAT:
+            raise ValueError("Choose a saved TOF–electron covariance archive.")
+        return read_axis(file, "tof_edges_ns")
 
 
 def spectra_job(archive, gates, replicates, block):
@@ -152,15 +177,110 @@ def build(jobs):
         ui.label("This panel runs on a local server.").classes("vmi-caption")
         return
 
-    def submit():
-        try:
-            view.attach(jobs.submit(spectra_job(archive.value, gates.value, replicates.value, block.value)))
-        except (OSError, ValueError, ResourceBusyError) as exc:
-            ui.notify(str(exc), type="warning")
+    store = shared.settings_store()
+    selection_key = f"{SETTINGS_KEY}.selected_archive"
+    register_value(selection_key, lambda: store.get(selection_key),
+                   lambda value: value is None or isinstance(value, str))
+    source_lock = asyncio.Lock()
+    loaded_source = None
+    submitting = False
 
-    with theme.panel_card():
-        archive = persist(path_input("TOF–electron covariance archive", browse="file", filters=[".h5", ".hdf5"]),
+    def source_text():
+        return (archive.value or "").strip().strip('"')
+
+    def show_grid():
+        if not delay.value:
+            grid.set_text("")
+            grid.set_visibility(False)
+            return
+        store[selection_key] = delay.value
+        try:
+            with jobs.preview_read_access([delay.value]):
+                edges = archive_tof_edges(delay.value)
+            widths = np.diff(edges)
+            spacing = f" · {widths[0]:g} ns bins" if np.allclose(widths, widths[0]) else ""
+            message = f"Saved TOF grid {edges[0]:g}–{edges[-1]:g} ns{spacing}"
+        except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
+            message = str(exc)
+        grid.set_text(message)
+        grid.set_visibility(True)
+
+    async def refresh_source():
+        nonlocal loaded_source
+        async with source_lock:
+            value = source_text()
+            if value == loaded_source:
+                return
+            options, message = {}, ""
+            if value:
+                try:
+                    path = shared.checked_path(value, cwd=shared.workspace_root())
+                    with jobs.preview_read_access([path]):
+                        options = await run.io_bound(archive_options, path)
+                except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
+                    message = str(exc)
+            if value != source_text() or archive.is_deleted:
+                return
+            loaded_source = value if not message else None
+            selected = store.get(selection_key)
+            if selected not in options:
+                selected = next(iter(options)) if len(options) == 1 else None
+            delay.set_options(options, value=selected)
+            delay.set_visibility(len(options) > 1)
+            error.set_text(message)
+            error.set_visibility(bool(message))
+
+    async def browse(mode):
+        path = await LocalFilePicker(start=source_text(), mode=mode,
+                                     filters=[".h5", ".hdf5"] if mode == "file" else None)
+        if path:
+            archive.value = path
+            await refresh_source()
+
+    async def prepare_and_submit():
+        nonlocal submitting
+        try:
+            await refresh_source()
+            if archive.is_deleted:
+                return
+            if not delay.value or source_text() != loaded_source:
+                raise ValueError(error.text or "Choose an archive or run folder and select a recorded delay.")
+            with jobs.preview_read_access([delay.value]):
+                gate_bins(archive_tof_edges(delay.value), parse_gates(gates.value or ""))
+            with form:
+                view.attach(jobs.submit(spectra_job(delay.value, gates.value, replicates.value, block.value)))
+        except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
+            if not form.is_deleted:
+                with form:
+                    ui.notify(str(exc), type="warning")
+        finally:
+            submitting = False
+
+    def submit():
+        nonlocal submitting
+        if not submitting:
+            submitting = True
+            background_tasks.create(prepare_and_submit(), name="ion-gated-spectra-submit")
+
+    with theme.panel_card() as form:
+        archive = persist(path_input("Covariance archive or run folder").props("debounce=250"),
                           f"{SETTINGS_KEY}.archive")
+        with archive.add_slot("append"):
+            for mode, icon, label in (("file", "description", "Browse archive file"),
+                                      ("dir", "folder_open", "Browse run folder")):
+                async def pick(mode=mode):
+                    await browse(mode)
+
+                ui.button(icon=icon, on_click=pick).classes("vmi-browse-icon").props(
+                    f'flat dense round aria-label="{label}"').tooltip(label)
+        archive.on_value_change(refresh_source)
+        delay = ui.select({}, label="Recorded delay").props('outlined dense aria-label="Recorded delay"').classes("w-full")
+        delay.set_visibility(False)
+        delay.on_value_change(show_grid)
+        error = ui.label().classes("vmi-caption text-negative").props("role=status")
+        error.set_visibility(False)
+        grid = ui.label().classes("vmi-caption")
+        grid.set_visibility(False)
         gates = persist(ui.textarea("TOF gates (name, lower ns, upper ns)",
                                    placeholder="Ion peak, 9800, 10100\nOff-peak, 10700, 11000")
                         .props("outlined dense rows=4").classes("w-full"), f"{SETTINGS_KEY}.gates")
@@ -172,3 +292,5 @@ def build(jobs):
         with action_bar(view, label="Extract spectra", on_click=submit):
             pass
     view.place_console()
+    if source_text():
+        ui.timer(0, refresh_source, once=True)

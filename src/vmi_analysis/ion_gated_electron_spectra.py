@@ -50,9 +50,15 @@ def gate_bins(tof_edges, gates):
         bounds = np.array([lo, hi])
         indices = np.abs(bounds[:, None] - tof_edges).argmin(axis=1)
         nearest = tof_edges[indices]
-        if indices[0] == indices[1] or not np.allclose(nearest, bounds, rtol=1e-12, atol=1e-9):
-            raise ValueError(f"Gate {name!r} must span whole saved TOF bins. "
-                             f"The nearest bin edges are {nearest[0]:.10g} and {nearest[1]:.10g} ns.")
+        for bound in bounds[~np.isclose(nearest, bounds, rtol=1e-12, atol=1e-9)]:
+            right = np.searchsorted(tof_edges, bound)
+            if 0 < right < len(tof_edges):
+                detail = f"{bound:.10g} ns is between {tof_edges[right - 1]:.10g} and {tof_edges[right]:.10g} ns."
+            else:
+                detail = f"{bound:.10g} ns is outside {tof_edges[0]:.10g}–{tof_edges[-1]:.10g} ns."
+            raise ValueError(f"Gate {name!r} must span whole saved TOF bins. {detail}")
+        if indices[0] == indices[1]:
+            raise ValueError(f"Gate {name!r} must span at least one whole saved TOF bin.")
         starts.append(indices[0])
         stops.append(indices[1])
     return np.array(starts), np.array(stops)

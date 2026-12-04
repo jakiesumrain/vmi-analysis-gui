@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
-from vmi_analysis.gui.panels.ion_gated_electron_spectra import spectra_job
+from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_options, spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.ion_gated_electron_spectra import extract, parse_gates
@@ -18,6 +18,20 @@ from vmi_analysis.shot_pairing import CameraFrame, ShotPairs
 
 
 class TofEnergyCovarianceTests(unittest.TestCase):
+    def test_gated_spectra_accept_a_file_delay_folder_or_run_folder(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            earlier = root / "z-earlier" / scan.ARCHIVE
+            later = root / "a-later" / scan.ARCHIVE
+            for path, delay in ((later, 186.05), (earlier, 185.95)):
+                path.parent.mkdir()
+                with h5py.File(path, "w") as archive:
+                    archive.attrs.update(format=scan.FORMAT, delay_mm=delay)
+            self.assertEqual(archive_options(earlier), {str(earlier): scan.ARCHIVE})
+            self.assertEqual(archive_options(earlier.parent), {str(earlier): "z-earlier"})
+            self.assertEqual(list(archive_options(root).items()), [
+                (str(earlier), "185.95 mm · z-earlier"), (str(later), "186.05 mm · a-later")])
+
     def test_gated_spectra_match_map_sums_and_bootstrap_integrated_counts(self):
         rng = np.random.default_rng(12)
         ids = np.r_[np.arange(30), np.arange(40, 70)]
@@ -52,7 +66,7 @@ class TofEnergyCovarianceTests(unittest.TestCase):
                                   for draw in bootstrap_shots(ids, segments, 40, 10, 0)])
                 np.testing.assert_allclose(output["se"][0, 0], draws.std(axis=0, ddof=1))
                 np.testing.assert_allclose(output["hi"][0, 0], np.percentile(draws, 97.5, axis=0))
-            with self.assertRaisesRegex(ValueError, "whole saved TOF bins"):
+            with self.assertRaisesRegex(ValueError, "8010 ns is between 8000 and 8100 ns"):
                 extract(source, parse_gates("Partial, 8010, 8200"), replicates=0, block=1, seed=0)
 
     def test_maps_match_independent_residual_fits_and_preserve_the_integrated_trace(self):
