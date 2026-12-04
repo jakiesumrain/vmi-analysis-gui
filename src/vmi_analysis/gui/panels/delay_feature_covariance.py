@@ -21,6 +21,7 @@ from .common import JobView, action_bar, field_grid, num_input, persist
 from .ion_pipeline import bind_delay_ticks, delay_axis_layout
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
+from .shot_covariance import covariance_plot
 
 
 JOB_NAME = "Delay-feature test"
@@ -75,6 +76,9 @@ def feature_figures(report):
     matched, shifted, difference = go.Figure(), go.Figure(), go.Figure()
     zero, lag = report["zero_mm"] or 0, report["lag"]
     unit = "shot" if lag == 1 else "shots"
+    offsets = (("lag_matched", "Matched subset", "solid"),
+               ("lag_minus", f"Electron −{lag} {unit}", "dash"),
+               ("lag_plus", f"Electron +{lag} {unit}", "dot"))
     positions = []
     for index, scan in enumerate(report["runs"]):
         color = SERIES_COLORS[index % len(SERIES_COLORS)]
@@ -87,11 +91,10 @@ def feature_figures(report):
                             name=name, legendgroup=name, line=dict(color=color),
                             customdata=[row["paired_shots"] for row in rows],
                             hovertemplate="%{x:.6g} mm<br>Partial r %{y:+.3f}<br>%{customdata} paired shots")
-        for key, label, dash in (("lag_matched", "Matched subset", "solid"),
-                                 ("lag_minus", f"Electron −{lag} {unit}", "dash"),
-                                 ("lag_plus", f"Electron +{lag} {unit}", "dot")):
+        for offset, (key, label, dash) in enumerate(offsets):
+            trace_color = SERIES_COLORS[(index + offset) % len(SERIES_COLORS)]
             shifted.add_scatter(x=xs, y=[row[key] for row in rows], name=f"{index + 1} · {label}",
-                                mode="lines+markers", line=dict(color=color, dash=dash),
+                                mode="lines+markers", line=dict(color=trace_color, dash=dash),
                                 customdata=[row["lag_shots"] for row in rows],
                                 hovertemplate="%{x:.6g} mm<br>r %{y:+.3f}<br>%{customdata} common shots")
         if "reference_correlation" in scan:
@@ -165,24 +168,22 @@ def show_results(job):
     ui.label(f"{len(rows)} acquisitions · {len(scans)} scans · Ion gate {ion_lo:g}–{ion_hi:g} ns · "
              f"Electron band {electron_lo:g}–{electron_hi:g} eV").classes("vmi-caption")
     figures = feature_figures(report)
-
-    def show_figure(figure):
-        chart = ui.plotly(plot_options(figure)).classes("w-full min-w-0")
-        bind_delay_ticks(chart, report["zero_mm"] or 0)
+    zero_mm = report["zero_mm"] or 0
 
     theme.form_section("Matched-shot feature by delay")
     if report["replicates"]:
         ui.label("Shading shows pointwise 95% intervals from paired shot blocks.").classes("vmi-caption")
-    show_figure(figures[0])
+    covariance_plot(figures[0], zero_mm=zero_mm, min_height=340)
     theme.form_section("Shifted-shot control")
     ui.label("All three offsets use the same ion rows. Shifts stay within contiguous shots.").classes("vmi-caption")
-    show_figure(figures[1])
+    covariance_plot(figures[1], zero_mm=zero_mm, min_height=340)
     if report["reference_mm"] is not None:
         theme.form_section("Change from the paired reference")
         with_reference = sum("reference_correlation" in scan for scan in scans)
         ui.label(f"{with_reference} of {len(scans)} scans contain a usable reference at {report['reference_mm']:g} mm. "
                  "Pointwise mean intervals use paired scans at stages with at least two repeats.").classes("vmi-caption")
-        show_figure(figures[2])
+        chart = ui.plotly(plot_options(figures[2])).classes("w-full min-w-0")
+        bind_delay_ticks(chart, zero_mm)
     with ui.row().classes("items-center gap-2"):
         ui.button("Download acquisitions (CSV)", icon="download", on_click=lambda: download_results(report)).props("flat")
         if report["reference_mm"] is not None:

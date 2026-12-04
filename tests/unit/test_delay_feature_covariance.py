@@ -73,7 +73,12 @@ class DelayFeatureTests(unittest.TestCase):
             self.assertEqual(report["differences"][1]["repeats"], 2)
             matched, shifted, difference = feature_figures(report)
             self.assertEqual(list(matched.data[-2].x), [185.95, 186.05])
-            self.assertEqual(len([trace for trace in shifted.data if trace.xaxis != "x2"]), 6)
+            shift_traces = [trace for trace in shifted.data if trace.xaxis != "x2"]
+            self.assertEqual(len(shift_traces), 6)
+            matched_colors = [trace.line.color for trace in matched.data if trace.name and trace.name.startswith("Scan ")]
+            for i, group in enumerate((shift_traces[:3], shift_traces[3:])):
+                self.assertEqual(len({trace.line.color for trace in group}), 3)
+                self.assertEqual(group[0].line.color, matched_colors[i])
             self.assertEqual(difference.data[-2].y[0], 0)
             self.assertEqual(difference.layout.shapes[0].x0, 185.95)
             for figure in (matched, shifted, difference):
