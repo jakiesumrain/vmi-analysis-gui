@@ -14,9 +14,10 @@ from nicegui import ui
 
 from vmi_analysis.pes import BETA_ORDERS
 from vmi_analysis.pes_julia import legacy_energy_grid
+from vmi_analysis.shot_covariance import COVARIANCE_KEYS
 
 from .centroid_plots import COLORMAPS, RESULT_COLORMAP_DEFAULTS
-from .settings import storage_key
+from .settings import ION_GATED_SPECTRA_KEY, ION_GATED_SPECTRA_VIEW_DEFAULTS, storage_key
 
 SCHEMA = "vmi-workflow/1"
 PES_UNIFORM_PREFIXES = {"eV": "pes.uniform_ev_", "pixel²": "pes.uniform_pixel2_"}
@@ -78,6 +79,15 @@ def result_fields(store):
         key = f"pes_julia.uniform_{unit}_bin_width"
         fields[key] = Field(lambda key=key: store.get(key),
                             lambda value: value is None or (_accepts_number(value) and value > 0))
+    for name, default in ION_GATED_SPECTRA_VIEW_DEFAULTS.items():
+        key = f"{ION_GATED_SPECTRA_KEY}.{name}"
+        if name == "controls":
+            accepts = COVARIANCE_KEYS.__contains__
+        elif isinstance(default, bool):
+            accepts = _accepts_bool
+        else:
+            accepts = _accepts_limit
+        fields[key] = Field(lambda key=key, default=default: store.get(key, default), accepts)
     return fields
 
 
@@ -87,6 +97,10 @@ def _accepts_number(value):
 
 def _accepts_limit(value):
     return value is None or _accepts_number(value)
+
+
+def _accepts_bool(value):
+    return isinstance(value, bool)
 
 
 def register_value(key, read, accepts):
@@ -103,7 +117,7 @@ def register_field(key, widget):
         choices = tuple(widget.options)
         accepts = choices.__contains__
     elif isinstance(widget, ui.checkbox):
-        accepts = lambda value: type(value) is bool
+        accepts = _accepts_bool
     elif isinstance(widget, (ui.number, ui.slider)):
         accepts = lambda value: (
             (value is None and isinstance(widget, ui.number))

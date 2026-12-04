@@ -19,6 +19,7 @@ from vmi_analysis.tof_energy_covariance import FORMAT
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, style_delay_scan_fonts
 from ..jobs import Job, ResourceBusyError
+from ..settings import ION_GATED_SPECTRA_KEY as SETTINGS_KEY, ION_GATED_SPECTRA_VIEW_DEFAULTS
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist, plot_range_fields, relayout_axis
 from .ion_pipeline import resizable_delay_plot
 from .ion_pipeline_options import integer
@@ -28,7 +29,6 @@ from .tof_energy_covariance import MODES
 
 
 JOB_NAME = "Ion-gated electron spectra"
-SETTINGS_KEY = "ion_gated_electron_spectra"
 
 
 def archive_tof_edges(path):
@@ -172,10 +172,18 @@ def show_results(job):
     results = load_results(job)
     single = len(results) == 1
     charts = []
+    store = shared.settings_store()
+    defaults = ION_GATED_SPECTRA_VIEW_DEFAULTS
+    replicates = job.extra["replicates"]
     theme.form_section("Electron covariance spectra")
     with field_grid():
-        controls = ui.select(MODES, value="gmd", label="Covariance controls").props("outlined dense")
-        sigma, intervals = uncertainty_fields(job.extra["replicates"], show_sigma=False, show_interval=True)
+        controls = persist(ui.select(MODES, value=defaults["controls"], label="Covariance controls")
+                           .props("outlined dense"), f"{SETTINGS_KEY}.controls")
+        sigma, intervals = uncertainty_fields(replicates, show_sigma=defaults["show_sigma"],
+                                              show_interval=defaults["show_intervals"])
+        if replicates:
+            persist(sigma, f"{SETTINGS_KEY}.show_sigma")
+            persist(intervals, f"{SETTINGS_KEY}.show_intervals")
         intervals.text = "Show pointwise 95% bootstrap intervals"
 
     theme.form_section("Axis limits for all electron spectra")
@@ -183,6 +191,16 @@ def show_results(job):
 
     def bind_axis(axis, fields):
         minimum, maximum, warning = fields
+        axis_key = f"{axis}axis"
+        names = f"{axis}_min", f"{axis}_max"
+        keys = tuple(f"{SETTINGS_KEY}.{name}" for name in names)
+        initial = tuple(store.get(key, defaults[name]) for key, name in zip(keys, names, strict=True))
+        try:
+            axis_limits[axis_key] = linear_axis_limits(*initial)
+        except (TypeError, ValueError):
+            initial = tuple(defaults[name] for name in names)
+            axis_limits[axis_key] = linear_axis_limits(*initial)
+        minimum.value, maximum.value = initial
 
         def update_axis():
             bounds = minimum.value, maximum.value
@@ -192,15 +210,16 @@ def show_results(job):
                 warning.set_visibility(True)
                 return
             warning.set_visibility(False)
-            axis_limits[axis] = limits
+            store.update(dict(zip(keys, bounds, strict=True)))
+            axis_limits[axis_key] = limits
             for _, _, chart in charts:
-                relayout_axis(chart, axis, *bounds)
+                relayout_axis(chart, axis_key, *bounds)
 
         minimum.on_value_change(update_axis)
         maximum.on_value_change(update_axis)
 
-    bind_axis("xaxis", plot_range_fields("X", "eV"))
-    bind_axis("yaxis", plot_range_fields("Y"))
+    bind_axis("x", plot_range_fields("X", "eV"))
+    bind_axis("y", plot_range_fields("Y"))
 
     def active_mode():
         return tuple(MODES).index(controls.value)
@@ -209,7 +228,7 @@ def show_results(job):
         intervals_available = np.isfinite(result["lo"][mode]).any()
         if not np.isfinite(result["covariance"][mode]).any():
             message = "Covariance is undefined for these controls."
-        elif job.extra["replicates"] and not intervals_available:
+        elif replicates and not intervals_available:
             message = "No bootstrap intervals are available. Try a shorter block length."
         else:
             message = ""
@@ -248,7 +267,7 @@ def show_results(job):
             tof.on_value_change(show_tof)
         charts.append((result, status, chart))
 
-    update_controls(0)
+    update_controls(active_mode())
     ui.button("Download spectra (CSV)", icon="download",
               on_click=lambda: download_csv(results, active_mode())).props("flat")
     if single:
