@@ -13,8 +13,9 @@ import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED,
-                                                    RESULT_NAME, archive_sources, gate_bins, parse_gates,
-                                                    read_axis, validate_bootstrap)
+                                                    RESULT_NAME, archive_sources, checkpoint_inputs,
+                                                    energy_binning, gate_bins, parse_gates, read_axis,
+                                                    validate_bootstrap)
 from vmi_analysis.tof_energy_covariance import FORMAT
 
 from .. import shared, theme
@@ -33,34 +34,48 @@ from .tof_energy_covariance import MODES
 JOB_NAME = "Ion-gated electron spectra"
 
 
-def archive_tof_edges(path):
-    with h5py.File(path, "r") as file:
-        if file.attrs.get("format") != FORMAT:
-            raise ValueError("Choose a saved TOF–electron covariance archive.")
-        return read_axis(file, "tof_edges_ns")
-
-
 def source_details(path):
     sources = archive_sources(path)
-    grids = [archive_tof_edges(source) for source in sources]
-    edges = grids[0]
+    tof_grids, energy_grids = [], []
+    for source in sources:
+        with h5py.File(source, "r") as file:
+            if file.attrs.get("format") != FORMAT:
+                raise ValueError("Choose a saved TOF–electron covariance archive.")
+            tof_grids.append(read_axis(file, "tof_edges_ns"))
+            energy_grids.append(read_axis(file, "electron_edges_ev"))
     count = f"{len(sources)} saved delays · " if len(sources) > 1 else ""
-    if any(not np.array_equal(edges, grid) for grid in grids[1:]):
-        return sources, f"{count}TOF grids vary. Use gate bounds that match the bin edges at every delay."
-    widths = np.diff(edges)
-    spacing = f" · {widths[0]:g} ns bins" if np.allclose(widths, widths[0]) else ""
-    return sources, f"{count}Saved TOF grid {edges[0]:g}–{edges[-1]:g} ns{spacing}"
+
+    def describe(grids, label, unit):
+        edges = grids[0]
+        if any(not np.array_equal(edges, grid) for grid in grids[1:]):
+            return f"Saved {label} grids vary"
+        widths = np.diff(edges)
+        spacing = f" ({widths[0]:g} {unit} bins)" if np.allclose(widths, widths[0]) else ""
+        return f"Saved {label} grid {edges[0]:g}–{edges[-1]:g} {unit}{spacing}"
+
+    tof = describe(tof_grids, "TOF", "ns")
+    energy = describe(energy_grids, "energy", "eV")
+    return sources, f"{count}{tof} · {energy}"
 
 
-def validate_gates(sources, gates):
+def validate_sources(sources, gates, energy_bin_width):
+    reads = set()
     for source in sources:
         try:
-            gate_bins(archive_tof_edges(source), gates)
-        except (OSError, ValueError, KeyError) as exc:
+            with h5py.File(source, "r") as file:
+                if file.attrs.get("format") != FORMAT:
+                    raise ValueError("Choose a saved TOF–electron covariance archive.")
+                gate_bins(read_axis(file, "tof_edges_ns"), gates)
+                _, starts = energy_binning(read_axis(file, "electron_edges_ev"), energy_bin_width, len(gates))
+                if starts is None:
+                    _, _, paths = checkpoint_inputs(source, file)
+                    reads.update(paths)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
             raise ValueError(f"{source.parent.name}: {exc}") from exc
+    return reads
 
 
-def spectra_job(sources, gates, replicates, block):
+def spectra_job(sources, gates, replicates, block, energy_bin_width=None):
     cwd = shared.workspace_root()
     if not sources:
         raise ValueError("Choose a saved TOF–electron covariance archive or run folder.")
@@ -68,15 +83,19 @@ def spectra_job(sources, gates, replicates, block):
     for source in sources:
         if not source.is_file():
             raise ValueError(f"The archive does not exist: {source}")
-    parse_gates(gates or "")
+    parsed = parse_gates(gates or "")
     replicates = integer(replicates, "bootstrap draws")
     block = integer(block, "bootstrap block length")
     validate_bootstrap(replicates, block, DEFAULT_SEED)
+    reads = validate_sources(sources, parsed, energy_bin_width)
     job = Job(JOB_NAME, cwd=str(cwd))
+    job.reads = [str(shared.checked_path(path, cwd=cwd)) for path in sorted(reads)]
     directory = shared.generated_dir() / f"ion-gated-spectra-{job.id}"
     archive_args = [f"--archive={source}" for source in sources]
     job.cmd = [sys.executable, "-m", "vmi_analysis.ion_gated_electron_spectra", *archive_args,
                f"--gates={gates}", "--replicates", str(replicates), "--block", str(block), "--output-dir", str(directory)]
+    if energy_bin_width is not None:
+        job.cmd.extend(("--energy-bin-width", str(energy_bin_width)))
     job.extra.update(archives=[str(source) for source in sources], result=str(directory / RESULT_NAME),
                      replicates=replicates)
     return job
@@ -375,13 +394,12 @@ def build(jobs):
                 raise ValueError(error.text or "Choose a saved covariance archive or run folder.")
             selected = sources
             gate_text, draws, length = gates.value or "", replicates.value, block.value
-            parsed = parse_gates(gate_text)
             with jobs.preview_read_access(selected):
-                await run.io_bound(validate_gates, selected, parsed)
+                job = await run.io_bound(spectra_job, selected, gate_text, draws, length, energy_bin_width.value)
             if form.is_deleted:
                 return
             with form:
-                view.attach(jobs.submit(spectra_job(selected, gate_text, draws, length)))
+                view.attach(jobs.submit(job))
         except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
             if not form.is_deleted:
                 with form:
@@ -415,6 +433,11 @@ def build(jobs):
                                    placeholder="Ion peak, 9800, 10100\nOff-peak, 10700, 11000")
                         .props("outlined dense rows=4").classes("w-full"), f"{SETTINGS_KEY}.gates")
         ui.label("Enter one gate per line. Use bin edges from the saved TOF map.").classes("vmi-caption")
+        with field_grid():
+            energy_bin_width = persist(num_input("Electron energy bin width (eV)", None, step="any")
+                                       .props('placeholder="Saved bins"'), f"{SETTINGS_KEY}.energy_bin_width")
+        ui.label("Leave blank to use the saved grid. Finer bins use the original electron checkpoint.") \
+            .classes("vmi-caption")
         with field_grid():
             replicates = persist(num_input("Bootstrap draws (0 = off)", DEFAULT_REPLICATES, step=1),
                                  f"{SETTINGS_KEY}.replicates")

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -8,6 +9,7 @@ import h5py
 import numpy as np
 
 from vmi_analysis import tof_energy_covariance as scan
+from vmi_analysis.centroiding.frame_roster import write_frame_roster
 from vmi_analysis.gui.panels.ion_gated_electron_spectra import archive_sources, load_results, spectra_figure, spectra_job
 from vmi_analysis.gui.panels.tof_energy_covariance import archives, find_saved_maps, map_figure
 from vmi_analysis.gui.resources import job_access
@@ -84,6 +86,48 @@ class TofEnergyCovarianceTests(unittest.TestCase):
                 np.testing.assert_allclose(bars.error_y.array, output["se"][0, 0])
             with self.assertRaisesRegex(ValueError, "8010 ns is between 8000 and 8100 ns"):
                 extract(source, parse_gates("Partial, 8010, 8200"), replicates=0, block=1, seed=0)
+            gates = parse_gates("Ion peak, 8000, 8200")
+            wider = extract(source, gates, replicates=40, block=10, seed=0, energy_bin_width=2)
+            np.testing.assert_array_equal(wider["electron_edges_ev"], [0, 2])
+            np.testing.assert_allclose(wider["se"][0, 0, 0], draws.sum(axis=1).std(ddof=1))
+            with self.assertRaisesRegex(ValueError, "original inversion settings"):
+                extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+
+    def test_finer_energy_bins_keep_exact_archive_pairs(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / scan.ARCHIVE
+            checkpoint = root / "centroided.h5"
+            manifest = root / "checkpoint.json"
+            manifest.write_text(json.dumps(dict(path=str(checkpoint), camera_shape=[32, 32])), encoding="utf-8")
+            with h5py.File(checkpoint, "w") as file:
+                write_frame_roster(file, [(root / "raw.h5", i) for i in range(6)], np.ones(6, dtype=int))
+            ids = np.array([5, 1, 4, 0])
+            counts = np.array([[2], [5], [1], [4]])
+            gmd = np.array([1., 3., 4., 2.])
+            band = np.array([1., 4., 3., 2.])
+            new_yields = np.array([[2., -1.], [0., 10.], [1., 4.], [3., 0.]])
+            shots = dict(electron_shot=ids, ion_frame=np.arange(4), segment=np.zeros(4), tof_counts=counts,
+                         electron_yields=new_yields.sum(axis=1, keepdims=True), gmd2_na=gmd,
+                         camera_row=ids, camera_file=np.array(["raw.h5"] * len(ids), dtype=h5py.string_dtype()),
+                         **{"4d_yield": band})
+            axes = dict(tof_edges_ns=np.array([8000., 8100.]), electron_edges_ev=np.array([0., 1.]))
+            cfg = json.dumps(dict(electron_backend="pyabel", quadrants=[1, 1, 1, 1]))
+            scan.write_archive(source, dict(replicates=0, block=1, seed=0, settings_json=cfg), axes, shots)
+            job = spectra_job((source,), "Ion peak, 8000, 8100", 0, 1, 0.5)
+            self.assertEqual(job_access(job).reads, {source, checkpoint, manifest})
+            gates = parse_gates("Ion peak, 8000, 8100")
+            with patch("vmi_analysis.ion_gated_electron_spectra.electron_yields", return_value=(ids, new_yields)) as rebuild:
+                finer = extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+                self.assertEqual(rebuild.call_args.args[3], [(0, .5), (.5, 1.)])
+                np.testing.assert_array_equal(rebuild.call_args.kwargs["selected_shots"], ids)
+                np.testing.assert_allclose(finer["covariance"], scan.partial_maps(counts, new_yields, gmd, band))
+                np.testing.assert_array_equal(finer["electron_edges_ev"], [0, .5, 1.])
+                with h5py.File(source, "r+") as archive:
+                    archive["shots/camera_row"][0] = 2
+                with self.assertRaisesRegex(ValueError, "does not match the camera frames"):
+                    extract(source, gates, replicates=0, block=1, seed=0, energy_bin_width=0.5)
+                rebuild.assert_called_once()
 
     def test_maps_match_independent_residual_fits_and_preserve_the_integrated_trace(self):
         rng = np.random.default_rng(42)

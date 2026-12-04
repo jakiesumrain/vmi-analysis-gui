@@ -2,13 +2,18 @@
 
 import argparse
 import csv
+import json
 from math import isfinite
 from pathlib import Path
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
 
+from .centroiding.frame_roster import PROCESSED, successful_shots
+from .pes_julia import pbasex_repo_path, uniform_windows
+from .shot_covariance import electron_yields, validate_energy_coverage
 from .tof_energy_covariance import ARCHIVE, FORMAT, MAX_MAP_CELLS, archives, summarize_maps
 
 
@@ -84,32 +89,114 @@ def read_axis(file, key):
     return edges
 
 
-def extract(archive, gates, *, replicates, block, seed):
+def energy_binning(saved_edges, width, gate_count):
+    """Return the new grid and saved bin starts, or None if it requires a new integration."""
+    if width is None:
+        edges = saved_edges
+        starts = np.arange(len(edges) - 1)
+    else:
+        windows = uniform_windows(float(saved_edges[0]), float(saved_edges[-1]), width)
+        edges = np.array([windows[0][0], *(hi for _, hi in windows)])
+        right = np.clip(np.searchsorted(saved_edges, edges), 1, len(saved_edges) - 1)
+        indices = np.where(edges - saved_edges[right - 1] < saved_edges[right] - edges, right - 1, right)
+        aligned = np.all(np.diff(indices) > 0) and np.allclose(saved_edges[indices], edges, rtol=1e-12, atol=1e-9)
+        starts = indices[:-1] if aligned else None
+        if aligned:
+            edges = saved_edges[indices]
+    if gate_count * (len(edges) - 1) > MAX_MAP_CELLS:
+        raise ValueError(f"Use wider energy bins or fewer gates for at most {MAX_MAP_CELLS:,} spectrum bins.")
+    return edges, starts
+
+
+def checkpoint_inputs(archive, file):
+    """Find the original electron checkpoint and the saved inversion settings."""
+    manifest = archive.with_name("checkpoint.json")
+    if not manifest.is_file() or "settings_json" not in file.attrs:
+        raise ValueError("This energy grid needs checkpoint.json and the original inversion settings. "
+                         "Open the original TOF–electron covariance run or use whole saved bins.")
+    if any(key not in file["shots"] for key in ("electron_shot", "camera_file", "camera_row")):
+        raise ValueError("The archive needs saved camera frame IDs to rebuild the electron bins.")
+    camera = json.loads(manifest.read_text(encoding="utf-8"))
+    settings = json.loads(file.attrs["settings_json"])
+    checkpoint = Path(camera["path"]).resolve()
+    if not checkpoint.is_file():
+        raise ValueError(f"The original electron checkpoint is missing. {checkpoint}")
+    camera["path"] = str(checkpoint)
+    paths = [manifest, checkpoint]
+    if settings.get("electron_backend", "pbasex") == "pbasex":
+        basis = Path(settings["basis"]).resolve()
+        if not basis.is_file():
+            raise ValueError(f"The saved pBASEX basis is missing. {basis}")
+        paths.extend((basis, pbasex_repo_path(settings.get("repo"))))
+    return camera, settings, paths
+
+
+def reintegrate_electrons(camera, settings, edges, selected, files, frames, scratch):
+    with h5py.File(camera["path"], "r") as checkpoint:
+        processed = successful_shots(checkpoint)
+        roster = checkpoint["frame_roster"]
+        ids = roster["id"][:]
+        indices = np.searchsorted(ids, selected)
+        if (selected.ndim != 1 or selected.dtype.kind not in "iu" or len(selected) != len(files)
+                or frames.shape != selected.shape or np.unique(selected).size != len(selected)
+                or np.any(indices >= len(ids)) or not np.array_equal(ids[indices], selected)
+                or not np.all(roster["status"][:][indices] == PROCESSED)
+                or not np.array_equal(roster["frame_in_file"][:][indices], frames)
+                or [Path(name).name for name in roster["source_file"].asstr()[:][indices]] != files.tolist()):
+            raise ValueError("The electron checkpoint does not match the camera frames saved in this archive.")
+    windows = list(zip(edges[:-1], edges[1:], strict=True))
+    validate_energy_coverage(settings, windows)
+    pyabel = settings.get("electron_backend") == "pyabel"
+    ids, yields = electron_yields(camera, scratch, settings, windows, selected_shots=selected if pyabel else None)
+    if not np.array_equal(ids, selected if pyabel else processed):
+        raise ValueError("The recomputed electron yields do not match the expected shot IDs.")
+    return yields if pyabel else yields[np.searchsorted(ids, selected)]
+
+
+def extract(archive, gates, *, replicates, block, seed, energy_bin_width=None, scratch_dir=None):
     validate_bootstrap(replicates, block, seed)
     with h5py.File(archive, "r") as file:
         if file.attrs.get("format") != FORMAT:
             raise ValueError("Choose a saved TOF–electron covariance archive.")
         tof_edges = read_axis(file, "tof_edges_ns")
-        energy_edges = read_axis(file, "electron_edges_ev")
+        saved_edges = read_axis(file, "electron_edges_ev")
+        energy_edges, energy_starts = energy_binning(saved_edges, energy_bin_width, len(gates))
         starts, stops = gate_bins(tof_edges, gates)
-        if len(gates) * (len(energy_edges) - 1) > MAX_MAP_CELLS:
-            raise ValueError(f"Choose fewer gates for at most {MAX_MAP_CELLS:,} spectrum bins.")
         counts = file["shots/tof_counts"][:]
         shots = {key: file[f"shots/{key}"][:] for key in ("electron_yields", "gmd2_na", "4d_yield", "segment")}
         # Use the ion frame order so the bootstrap breaks at missing ion shots in older archives too.
         ids = file["shots/ion_frame"][:]
         delay_mm = float(file.attrs.get("delay_mm", np.nan))
         source = str(file.attrs.get("source", ""))
+        if energy_starts is None:
+            camera, settings, _ = checkpoint_inputs(archive, file)
+            selected = file["shots/electron_shot"][:]
+            camera_files = file["shots/camera_file"].asstr()[:]
+            camera_rows = file["shots/camera_row"][:]
 
     n = len(shots["gmd2_na"])
     if (counts.shape != (n, len(tof_edges) - 1)
-            or shots["electron_yields"].shape != (n, len(energy_edges) - 1)
+            or shots["electron_yields"].shape != (n, len(saved_edges) - 1)
             or ids.shape != (n,) or any(shots[key].shape != (n,) for key in ("gmd2_na", "4d_yield", "segment"))):
         raise ValueError("The saved shot arrays and bin edges have different lengths.")
     if not all(np.isfinite(values).all() for values in (counts, *shots.values(), ids)):
         raise ValueError("The archive contains invalid shot values.")
     if n <= 2 or not np.ptp(shots["gmd2_na"]):
         raise ValueError("The archive needs at least three paired shots and varying GMD2.")
+
+    if energy_starts is None:
+        if selected.shape != (n,):
+            raise ValueError("The saved electron shot IDs do not match the paired shot count.")
+        print(f"{archive.parent.name}: Rebuilding {len(energy_edges) - 1:,} electron bins from the saved checkpoint.",
+              flush=True)
+        with TemporaryDirectory(dir=scratch_dir, prefix=".electron-bins-") as scratch:
+            yields = reintegrate_electrons(camera, settings, energy_edges, selected, camera_files, camera_rows,
+                                          Path(scratch))
+        if yields.shape != (n, len(energy_edges) - 1) or not np.isfinite(yields).all():
+            raise ValueError("Rebuilding the electron bins returned invalid shot yields.")
+        shots["electron_yields"] = yields
+    elif energy_bin_width is not None:
+        shots["electron_yields"] = np.add.reduceat(shots["electron_yields"], energy_starts, axis=1)
 
     shots["tof_counts"] = np.column_stack([counts[:, start:stop].sum(axis=1)
                                            for start, stop in zip(starts, stops, strict=True)])
@@ -125,6 +212,8 @@ def main():
                         help="Archive to extract. Repeat in the order to report the results.")
     parser.add_argument("--gates", required=True, help="One name, lower ns, upper ns row per line.")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--energy-bin-width", type=float,
+                        help="Electron bin width in eV. By default use the saved grid.")
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
     parser.add_argument("--block", type=int, default=DEFAULT_BLOCK)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -133,10 +222,12 @@ def main():
         gates = parse_gates(args.gates)
         results = {}
         total = len(args.archive)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
         for index, archive in enumerate(args.archive):
             try:
-                result = extract(archive, gates, replicates=args.replicates, block=args.block, seed=args.seed)
-            except (KeyError, OSError, TypeError, ValueError) as exc:
+                result = extract(archive, gates, replicates=args.replicates, block=args.block, seed=args.seed,
+                                 energy_bin_width=args.energy_bin_width, scratch_dir=args.output_dir)
+            except (CalledProcessError, KeyError, OSError, TypeError, ValueError) as exc:
                 raise ValueError(f"{archive.parent.name}/{archive.name}: {exc}") from exc
             prefix = f"{index}/" if total > 1 else ""
             results.update((prefix + key, value) for key, value in result.items())
@@ -145,7 +236,6 @@ def main():
             if args.replicates and not np.isfinite(result["lo"][0]).any():
                 print("  Bootstrap intervals unavailable. Check the block length against the contiguous shot runs.",
                       flush=True)
-        args.output_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output_dir, prefix=".spectra-") as temporary:
             staged = Path(temporary) / RESULT_NAME
             np.savez_compressed(staged, **results)
