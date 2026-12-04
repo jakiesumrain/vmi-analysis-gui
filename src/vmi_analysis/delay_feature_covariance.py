@@ -20,6 +20,7 @@ RESULT_NAME = "delay-feature-covariance.json"
 DEFAULT_ION_GATE = (9800., 10100.)
 DEFAULT_ELECTRON_BAND = (0., 15.)
 DEFAULT_LAG = 1
+SHIFT_KEYS = ("lag_matched", "lag_minus", "lag_plus")
 
 
 def validate_options(ion_gate, electron_band, lag, reference_mm, zero_mm, replicates, block, seed):
@@ -33,17 +34,18 @@ def validate_options(ion_gate, electron_band, lag, reference_mm, zero_mm, replic
     validate_bootstrap(replicates, block, seed)
 
 
-def gmd2_residuals(ion, electron, gmd2):
-    """Remove the fitted linear GMD2 trend from each signal."""
-    centered = gmd2 - gmd2.mean()
-    length = np.linalg.norm(centered)
+def gmd2_residuals(ion, electron, gmd2, *, sample=slice(None)):
+    """Fit the GMD2 trends on the sample and evaluate them on the original rows."""
+    centered = gmd2 - gmd2[sample].mean()
+    length = np.linalg.norm(centered[sample])
     if length == 0:
         return np.full((len(gmd2), 2), np.nan)
     centered /= length
-    signals = np.column_stack((ion - ion.mean(), electron - electron.mean()))
-    residuals = signals - np.outer(centered, centered @ signals)
-    tolerance = np.finfo(float).eps * len(gmd2) * np.linalg.norm(signals, axis=0)
-    residuals[:, np.linalg.norm(residuals, axis=0) <= tolerance] = 0
+    signals = np.column_stack((ion - ion[sample].mean(), electron - electron[sample].mean()))
+    sampled_signals = signals[sample]
+    residuals = signals - np.outer(centered, centered[sample] @ sampled_signals)
+    tolerance = np.finfo(float).eps * len(sampled_signals) * np.linalg.norm(sampled_signals, axis=0)
+    residuals[:, np.linalg.norm(residuals[sample], axis=0) <= tolerance] = 0
     return residuals
 
 
@@ -58,13 +60,49 @@ def correlation(ion, electron):
     return float(np.clip((ion @ electron) / denominator, -1., 1.))
 
 
-def shifted_check(residuals, ids, segments, lag):
-    """Compare all three offsets on the same rows, with no wrap or gap crossing."""
-    centers = np.concatenate([run[lag:-lag] for run in contiguous_shot_runs(ids, segments)])
+def shifted_centers(ids, segments, lag):
+    """Find the common ion rows with both electron neighbors in the same shot run."""
+    return np.concatenate([run[lag:-lag] for run in contiguous_shot_runs(ids, segments)])
+
+
+def shifted_check(residuals, centers, lag):
     ion, electron = residuals.T
-    return {"lag_shots": len(centers), "lag_matched": correlation(ion[centers], electron[centers]),
-            "lag_minus": correlation(ion[centers], electron[centers - lag]),
-            "lag_plus": correlation(ion[centers], electron[centers + lag])}
+    return [correlation(ion[centers], electron[centers + offset]) for offset in (0, -lag, lag)]
+
+
+def bootstrap_uncertainty(estimate, draws, replicates):
+    if estimate is None:
+        return None, None, None
+    values = np.asarray(draws, dtype=float)
+    valid = values[np.isfinite(values)]
+    if len(valid) < max(2, .9 * replicates):
+        return None, None, None
+    lo, hi = np.percentile(valid, [2.5, 97.5])
+    return float(valid.std(ddof=1)), float(lo), float(hi)
+
+
+def acquisition_statistics(ion, electron, gmd2, ids, segments, *, lag, replicates, block, seed):
+    centers = shifted_centers(ids, segments, lag)
+    residuals = gmd2_residuals(ion, electron, gmd2) if len(gmd2) >= 3 else np.empty((0, 2))
+    r = correlation(*residuals.T)
+    shifted = shifted_check(residuals, centers, lag)
+    draws = []
+    offset_draws = []
+    if r is not None:
+        eligible = np.zeros(len(ids), dtype=bool)
+        eligible[centers] = True
+        for sample in bootstrap_shots(ids, segments, replicates, block, seed):
+            sample = np.asarray(sample)
+            draw_residuals = gmd2_residuals(ion, electron, gmd2, sample=sample)
+            draws.append(correlation(*draw_residuals[sample].T))
+            # Apply offsets in the original shot order, never across a resampled block boundary.
+            offset_draws.append(shifted_check(draw_residuals, sample[eligible[sample]], lag))
+    se, lo, hi = bootstrap_uncertainty(r, draws, replicates)
+    result = dict(correlation=r, se=se, lo95=lo, hi95=hi, lag_shots=len(centers))
+    for i, (key, estimate) in enumerate(zip(SHIFT_KEYS, shifted, strict=True)):
+        se, lo, hi = bootstrap_uncertainty(estimate, [draw[i] for draw in offset_draws], replicates)
+        result.update({key: estimate, f"{key}_se": se, f"{key}_lo95": lo, f"{key}_hi95": hi})
+    return result
 
 
 def analyze_archive(path, ion_gate, electron_band, *, lag, replicates, block, seed):
@@ -86,19 +124,9 @@ def analyze_archive(path, ion_gate, electron_band, *, lag, replicates, block, se
                                     for values in (ion, electron, gmd2, ids, segments)):
         raise ValueError("The archive has invalid shot rows or a missing stage position.")
 
-    residuals = gmd2_residuals(ion, electron, gmd2) if n >= 3 else np.empty((0, 2))
-    r = correlation(*residuals.T)
-    draws = []
-    if r is not None:
-        for sample in bootstrap_shots(ids, segments, replicates, block, seed):
-            draw = correlation(*gmd2_residuals(ion[sample], electron[sample], gmd2[sample]).T)
-            if draw is not None:
-                draws.append(draw)
-    lo, hi = (map(float, np.percentile(draws, [2.5, 97.5]))
-              if len(draws) >= max(2, .9 * replicates) else (None, None))
-    diagnostic = shifted_check(residuals, ids, segments, lag) if n >= 3 else dict(
-        lag_shots=0, lag_matched=None, lag_minus=None, lag_plus=None)
-    return dict(archive=str(path), delay_mm=delay_mm, paired_shots=n, correlation=r, lo95=lo, hi95=hi, **diagnostic)
+    statistics = acquisition_statistics(ion, electron, gmd2, ids, segments, lag=lag,
+                                        replicates=replicates, block=block, seed=seed)
+    return dict(archive=str(path), delay_mm=delay_mm, paired_shots=n, **statistics)
 
 
 def reference_differences(scans, reference_mm, *, replicates, seed):
