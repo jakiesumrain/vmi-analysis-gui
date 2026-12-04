@@ -222,6 +222,13 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         read(value("--ion-dir"))
         read(value("--electron-dir"))
         write(value("--output-dir"))
+        write(value("--report-output"))
+    elif module == "vmi_analysis.gmd2_shot_counts":
+        read(value("--pairing"))
+        read_collection(value("--ion-dump"))
+        read(value("--ion-metadata"))
+        read(value("--electron-checkpoint"))
+        write(value("--output-dir"))
     elif module == "vmi_analysis.ion_tof":
         read_collection(value("--input"))
         read_collection(value("--metadata"))

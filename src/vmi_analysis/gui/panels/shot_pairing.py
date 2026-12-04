@@ -7,7 +7,7 @@ import sys
 from nicegui import ui
 
 from vmi_analysis.ion_pipeline_backend import DEFAULT_SHIFT
-from vmi_analysis.shot_pairing import FRAME_NUMBER, REPORT_NAME, SAVED_ROW, SHIFT_METHODS
+from vmi_analysis.shot_pairing import FRAME_NUMBER, REPORT_NAME, SAVED_ROW, SHIFT_METHODS, report_destination
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, require_completed_job, resolve_path
@@ -30,7 +30,7 @@ COLUMNS = (
 )
 
 
-def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT, gmd_shift_by=FRAME_NUMBER):
+def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT, gmd_shift_by=FRAME_NUMBER, report_output=""):
     cwd = shared.workspace_root()
     if not all(isinstance(value, (str, Path)) and str(value).strip() for value in (ion, electron)):
         raise ValueError("Choose an ion data subfolder and an electron data subfolder.")
@@ -48,6 +48,14 @@ def pairing_job(ion, electron, gmd_shift=DEFAULT_SHIFT, gmd_shift_by=FRAME_NUMBE
                "--output-dir", str(output_dir)]
     job.extra.update(pairing_report=str(report), panel_form=dict(ion=str(ion), electron=str(electron),
                      gmd_shift=shift, gmd_shift_by=gmd_shift_by))
+    if report_output and str(report_output).strip():
+        target = report_destination(shared.checked_path(str(report_output).strip(), write=True, cwd=cwd))
+        cache = shared.generated_dir().resolve()
+        if (target.parent.parent == cache and target.parent.name.startswith("shot-pairing-")
+                and target.name.lower() == REPORT_NAME):
+            raise ValueError("Choose a report path outside the workbench's saved Shot Pairing runs.")
+        job.cmd += ["--report-output", str(target)]
+        job.extra["report_output"] = str(target)
     return job
 
 
@@ -110,6 +118,8 @@ def _results(job):
         ui.label(f"Could not read the shot pairing report. {exc}").classes("vmi-caption")
         return
     summary = report["summary"]
+    if export := job.extra.get("report_output"):
+        ui.label(f"Report copy saved to {export}").classes("vmi-caption")
     shift_by = SHIFT_LABELS[summary.get("gmd_shift_by", FRAME_NUMBER)]
     ui.label(f'{summary["complete_triples"]:,} complete triples from {summary["timestamp_pairs"]:,} timestamp pairs · '
              f'{summary["ion_frames"]:,} ion frames · {summary["electron_frames"]:,} electron frames · '
@@ -173,6 +183,10 @@ def build(jobs):
             shift_by = persist(ui.select(SHIFT_LABELS, value=FRAME_NUMBER, label="Count GMD2 shift by")
                                .props("outlined dense").classes("w-full"), f"{SETTINGS_KEY}.gmd_shift_by")
         fields = dict(ion=ion, electron=electron, gmd_shift=shift, gmd_shift_by=shift_by)
+        fields["report_output"] = persist(path_input("Shot pairing report output (.json)", browse="save",
+                                                     filters=[".json"], default_name=REPORT_NAME)
+                                          .props('placeholder="Optional"'), f"{SETTINGS_KEY}.report_output")
+        fields["report_output"].tooltip("A successful run replaces this file if it already exists.")
         with action_bar(view, label="Pair shots", on_click=run):
             ui.button("Use latest Ion TOF shift", on_click=use_latest_shift).props("flat").tooltip(
                 "Use this shift if the latest completed Ion TOF gate used the same acquisition.")
