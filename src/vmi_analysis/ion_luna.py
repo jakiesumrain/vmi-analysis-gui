@@ -160,7 +160,7 @@ def preprocess_acquisition(paths, destination, metadata, *, numbered, combined=F
 # closes when the Windows job is stopped. No user values are shell code.
 _WSL_PROCESS = r"""
 set -e
-binary=$1; mode=$2; src=$3; dst=$4; matrix=$5; shift 5
+binary=${1#executable=}; mode=$2; src=$3; dst=$4; matrix=${5#matrix=}; shift 5
 if [ -z "$binary" ]; then
     binary=$(command -v tpx3dump || bash -ic 'command -v tpx3dump' || true)
 fi
@@ -195,8 +195,10 @@ def luna_command(source, output, matrix, args, distro="", executable="", *, wind
     mode = "apply-timewalk-correction" if correction else "process"
     if windows:
         distribution = ["--distribution", distro] if distro else []
+        # Some versions of wsl.exe reject empty arguments before Bash starts.
         return ["wsl.exe", *distribution, "--cd", "/", "--exec", "bash", "-c", _WSL_PROCESS,
-                "luna", executable, mode, str(source), str(output), str(matrix) if matrix else "", *args]
+                "luna", f"executable={executable}", mode, str(source), str(output),
+                f"matrix={matrix or ''}", *args]
     if correction:
         return ["tpx3dump", mode, "--timewalk-file", str(source), "--output-file", str(output), *args]
     args = [*args, "--timewalk-file", str(matrix)] if matrix else args

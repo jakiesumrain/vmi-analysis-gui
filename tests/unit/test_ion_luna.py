@@ -19,7 +19,12 @@ class LunaTests(unittest.TestCase):
         command = luna_command("E:\\source directory", "E:\\result file.h5", None, args,
                                "Ubuntu-20.04", "/opt/luna/bin/tpx3dump", windows=True)
         self.assertEqual(command[:7], ["wsl.exe", "--distribution", "Ubuntu-20.04", "--cd", "/", "--exec", "bash"])
-        self.assertEqual(command[-8:], ["/opt/luna/bin/tpx3dump", "process", "E:\\source directory", "E:\\result file.h5", "", *args])
+        self.assertEqual(command[-8:], ["executable=/opt/luna/bin/tpx3dump", "process", "E:\\source directory",
+                                        "E:\\result file.h5", "matrix=", *args])
+        default_command = luna_command("source", "output.h5", None, [], windows=True)
+        self.assertEqual(default_command[-5:], ["executable=", "process", "source", "output.h5", "matrix="])
+        matrix_command = luna_command("source", "output.h5", "matrix file.h5", [], windows=True)
+        self.assertEqual(matrix_command[-1], "matrix=matrix file.h5")
         self.assertEqual(luna_command("stats.h5", "corrected.h5", None, ["--ctot-cut", "500"],
                                      windows=False, correction=True),
                          ["tpx3dump", "apply-timewalk-correction", "--timewalk-file", "stats.h5",
