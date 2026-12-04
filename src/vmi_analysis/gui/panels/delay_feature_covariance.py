@@ -10,7 +10,7 @@ from nicegui import ui
 import plotly.graph_objects as go
 
 from vmi_analysis.delay_feature_covariance import (DEFAULT_ELECTRON_BAND, DEFAULT_ION_GATE, DEFAULT_LAG,
-                                                  RESULT_NAME, validate_options)
+                                                  RESULT_NAME, SHIFT_KEYS, validate_options)
 from vmi_analysis.ion_gated_electron_spectra import DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED
 from vmi_analysis.ion_pipeline import MM_PER_PS
 
@@ -21,7 +21,7 @@ from .common import JobView, action_bar, field_grid, num_input, persist
 from .ion_pipeline import bind_delay_ticks, delay_axis_layout
 from .ion_pipeline_options import integer
 from .picker import LocalFilePicker
-from .shot_covariance import covariance_plot
+from .shot_covariance import covariance_plot, replace_plot_traces, uncertainty_fields
 
 
 JOB_NAME = "Delay-feature test"
@@ -72,62 +72,80 @@ def add_interval(figure, xs, lows, highs, color, group):
                            showlegend=False, hoverinfo="skip")
 
 
-def feature_figures(report):
-    matched, shifted, difference = go.Figure(), go.Figure(), go.Figure()
-    zero, lag = report["zero_mm"] or 0, report["lag"]
+def add_correlation(figure, xs, rows, key, name, color, dash, *, show_sigma, show_interval):
+    shifted = key in SHIFT_KEYS
+    prefix = f"{key}_" if shifted else ""
+    if show_interval:
+        add_interval(figure, xs, [row.get(prefix + "lo95") for row in rows],
+                     [row.get(prefix + "hi95") for row in rows], color, name)
+    count_key = "lag_shots" if shifted else "paired_shots"
+    description = "common" if shifted else "paired"
+    figure.add_scatter(x=xs, y=[row[key] for row in rows], mode="lines+markers", name=name, legendgroup=name,
+                       line=dict(color=color, dash=dash), customdata=[row[count_key] for row in rows],
+                       hovertemplate=f"%{{x:.6g}} mm<br>r %{{y:+.3f}}<br>%{{customdata}} {description} shots")
+    if show_sigma:
+        points = [(x, row[key], row[prefix + "se"]) for x, row in zip(xs, rows, strict=True)
+                  if row[key] is not None and row.get(prefix + "se") is not None]
+        if points:
+            x, y, errors = zip(*points)
+            figure.add_scatter(x=x, y=y, mode="markers", marker=dict(size=0, opacity=0), hoverinfo="skip",
+                               legendgroup=name, showlegend=False,
+                               error_y=dict(type="data", array=errors, color=color, thickness=1.4, width=3))
+
+
+def style_feature_figure(figure, report, ytitle):
+    positions = [row["delay_mm"] for scan in report["runs"] for row in scan["acquisitions"]]
+    figure.add_scatter(x=[None], y=[None], xaxis="x2", showlegend=False, hoverinfo="skip")
+    _style(figure, "")
+    figure.update_layout(yaxis=dict(title_text=ytitle, zeroline=True, automargin=True), height=460,
+                         showlegend=True, margin=dict(l=88, r=34, t=104, b=110),
+                         legend=dict(orientation="h", xref="container", x=0.5, xanchor="center",
+                                     yref="container", y=0, yanchor="bottom", groupclick="togglegroup"),
+                         **delay_axis_layout(positions, zero_mm=report["zero_mm"] or 0))
+    return style_delay_scan_fonts(figure)
+
+
+def correlation_figure(report, *, shifted=False, show_sigma=False, show_interval=True):
+    figure = go.Figure()
+    lag = report["lag"]
     unit = "shot" if lag == 1 else "shots"
-    offsets = (("lag_matched", "Matched subset", "solid"),
-               ("lag_minus", f"Electron −{lag} {unit}", "dash"),
-               ("lag_plus", f"Electron +{lag} {unit}", "dot"))
-    positions = []
+    labels = ("Matched subset", f"Electron −{lag} {unit}", f"Electron +{lag} {unit}")
     for index, scan in enumerate(report["runs"]):
-        color = SERIES_COLORS[index % len(SERIES_COLORS)]
-        name = scan_name(scan, index)
         rows = scan["acquisitions"]
         xs = [row["delay_mm"] for row in rows]
-        positions.extend(xs)
-        add_interval(matched, xs, [row["lo95"] for row in rows], [row["hi95"] for row in rows], color, name)
-        matched.add_scatter(x=xs, y=[row["correlation"] for row in rows], mode="lines+markers",
-                            name=name, legendgroup=name, line=dict(color=color),
-                            customdata=[row["paired_shots"] for row in rows],
-                            hovertemplate="%{x:.6g} mm<br>Partial r %{y:+.3f}<br>%{customdata} paired shots")
-        for offset, (key, label, dash) in enumerate(offsets):
-            trace_color = SERIES_COLORS[(index + offset) % len(SERIES_COLORS)]
-            shifted.add_scatter(x=xs, y=[row[key] for row in rows], name=f"{index + 1} · {label}",
-                                mode="lines+markers", line=dict(color=trace_color, dash=dash),
-                                customdata=[row["lag_shots"] for row in rows],
-                                hovertemplate="%{x:.6g} mm<br>r %{y:+.3f}<br>%{customdata} common shots")
-        if "reference_correlation" in scan:
-            difference.add_scatter(x=xs, y=[row.get("delta_r") for row in rows], name=name,
-                                   mode="lines+markers", line=dict(color=color))
+        if shifted:
+            for offset, (key, label, dash) in enumerate(zip(SHIFT_KEYS, labels, ("solid", "dash", "dot"), strict=True)):
+                color = SERIES_COLORS[(index + offset) % len(SERIES_COLORS)]
+                add_correlation(figure, xs, rows, key, f"{index + 1} · {label}", color, dash,
+                                show_sigma=show_sigma, show_interval=show_interval)
+        else:
+            color = SERIES_COLORS[index % len(SERIES_COLORS)]
+            add_correlation(figure, xs, rows, "correlation", scan_name(scan, index), color, "solid",
+                            show_sigma=show_sigma, show_interval=show_interval)
+    title = "Shifted-shot correlation (r)" if shifted else "GMD2-adjusted correlation (r)"
+    return style_feature_figure(figure, report, title)
 
-    reference = report["reference_mm"]
-    if reference is not None:
+
+def reference_figure(report):
+    figure = go.Figure()
+    for index, scan in enumerate(report["runs"]):
+        if "reference_correlation" in scan:
+            rows = scan["acquisitions"]
+            figure.add_scatter(x=[row["delay_mm"] for row in rows], y=[row.get("delta_r") for row in rows],
+                               name=scan_name(scan, index), mode="lines+markers",
+                               line=dict(color=SERIES_COLORS[index % len(SERIES_COLORS)]))
+    color = "#172c43"
+    if len(report["runs"]) > 1:
         summary = report["differences"]
         xs = [row["delay_mm"] for row in summary]
-        color = "#172c43"
-        if len(report["runs"]) > 1:
-            add_interval(difference, xs, [row["lo95"] for row in summary], [row["hi95"] for row in summary],
-                         color, "Mean paired change")
-            difference.add_scatter(x=xs, y=[row["mean_delta_r"] for row in summary], name="Mean paired change",
-                                   mode="lines+markers", legendgroup="Mean paired change", line=dict(color=color, width=3),
-                                   customdata=[row["repeats"] for row in summary],
-                                   hovertemplate="%{x:.6g}<br>Mean Δr %{y:+.3f}<br>%{customdata} paired scans")
-        difference.add_vline(x=reference, line_dash="dot", line_color=color)
-
-    figures = [(matched, "GMD2-adjusted correlation (r)"), (shifted, "Shifted-shot correlation (r)")]
-    if reference is not None:
-        figures.append((difference, "Change from reference (Δr)"))
-    for figure, ytitle in figures:
-        figure.add_scatter(x=[None], y=[None], xaxis="x2", showlegend=False, hoverinfo="skip")
-        _style(figure, "")
-        figure.update_layout(yaxis=dict(title_text=ytitle, zeroline=True, automargin=True), height=460,
-                             showlegend=True, margin=dict(l=88, r=34, t=104, b=110),
-                             legend=dict(orientation="h", xref="container", x=0.5, xanchor="center",
-                                         yref="container", y=0, yanchor="bottom"),
-                             **delay_axis_layout(positions, zero_mm=zero))
-        style_delay_scan_fonts(figure)
-    return [figure for figure, _ in figures]
+        add_interval(figure, xs, [row["lo95"] for row in summary], [row["hi95"] for row in summary],
+                     color, "Mean paired change")
+        figure.add_scatter(x=xs, y=[row["mean_delta_r"] for row in summary], name="Mean paired change",
+                           mode="lines+markers", legendgroup="Mean paired change", line=dict(color=color, width=3),
+                           customdata=[row["repeats"] for row in summary],
+                           hovertemplate="%{x:.6g} mm<br>Mean Δr %{y:+.3f}<br>%{customdata} paired scans")
+    figure.add_vline(x=report["reference_mm"], line_dash="dot", line_color=color)
+    return style_feature_figure(figure, report, "Change from reference (Δr)")
 
 
 def download_results(report, *, paired=False):
@@ -146,15 +164,42 @@ def download_results(report, *, paired=False):
     else:
         fields = ("archive", "delay_mm", "paired_shots", "correlation", "lo95", "hi95",
                   "lag_shots", "lag_matched", "lag_minus", "lag_plus", "delta_r")
-        writer.writerow(("scan", *fields, "delay_ps", "lag", "reference_mm", *settings_fields))
+        uncertainty = ("se", *(f"{key}_{stat}" for key in SHIFT_KEYS for stat in ("se", "lo95", "hi95")))
+        writer.writerow(("scan", *fields, "delay_ps", "lag", "reference_mm", *settings_fields, *uncertainty))
         for scan in report["runs"]:
             rows = scan["acquisitions"]
             for row in rows:
                 delay_ps = (row["delay_mm"] - zero) / MM_PER_PS
                 writer.writerow((scan["path"], *(row.get(key) for key in fields), delay_ps,
-                                 report["lag"], report["reference_mm"], *settings))
+                                 report["lag"], report["reference_mm"], *settings,
+                                 *(row.get(key) for key in uncertainty)))
     name = "delay-feature-paired-changes.csv" if paired else "delay-feature-acquisitions.csv"
     ui.download.content(stream.getvalue(), name, "text/csv")
+
+
+def show_correlation_plot(report, rows, *, shifted=False):
+    prefixes = tuple(f"{key}_" for key in SHIFT_KEYS) if shifted else ("",)
+    sigma_available = any(row.get(prefix + "se") is not None for row in rows for prefix in prefixes)
+    interval_available = any(row.get(prefix + "lo95") is not None and row.get(prefix + "hi95") is not None
+                             for row in rows for prefix in prefixes)
+    sigma, interval = uncertainty_fields(report["replicates"], show_sigma=False,
+                                         show_interval=interval_available and not shifted)
+    if report["replicates"]:
+        for field, available in ((sigma, sigma_available), (interval, interval_available)):
+            if not available:
+                field.disable()
+                field.tooltip("Run the scan again with enough bootstrap draws and a block length that fits the shot runs.")
+
+    def figure():
+        return correlation_figure(report, shifted=shifted, show_sigma=sigma.value, show_interval=interval.value)
+
+    chart = covariance_plot(figure(), zero_mm=report["zero_mm"] or 0, min_height=340)
+
+    def update():
+        replace_plot_traces(chart, figure())
+
+    sigma.on_value_change(update)
+    interval.on_value_change(update)
 
 
 def show_results(job):
@@ -167,23 +212,20 @@ def show_results(job):
     electron_lo, electron_hi = report["electron_band"]
     ui.label(f"{len(rows)} acquisitions · {len(scans)} scans · Ion gate {ion_lo:g}–{ion_hi:g} ns · "
              f"Electron band {electron_lo:g}–{electron_hi:g} eV").classes("vmi-caption")
-    figures = feature_figures(report)
-    zero_mm = report["zero_mm"] or 0
-
     theme.form_section("Matched-shot feature by delay")
     if report["replicates"]:
-        ui.label("Shading shows pointwise 95% intervals from paired shot blocks.").classes("vmi-caption")
-    covariance_plot(figures[0], zero_mm=zero_mm, min_height=340)
+        ui.label("Uncertainty is estimated by resampling paired shot blocks.").classes("vmi-caption")
+    show_correlation_plot(report, rows)
     theme.form_section("Shifted-shot control")
     ui.label("All three offsets use the same ion rows. Shifts stay within contiguous shots.").classes("vmi-caption")
-    covariance_plot(figures[1], zero_mm=zero_mm, min_height=340)
+    show_correlation_plot(report, rows, shifted=True)
     if report["reference_mm"] is not None:
         theme.form_section("Change from the paired reference")
         with_reference = sum("reference_correlation" in scan for scan in scans)
         ui.label(f"{with_reference} of {len(scans)} scans contain a usable reference at {report['reference_mm']:g} mm. "
                  "Pointwise mean intervals use paired scans at stages with at least two repeats.").classes("vmi-caption")
-        chart = ui.plotly(plot_options(figures[2])).classes("w-full min-w-0")
-        bind_delay_ticks(chart, zero_mm)
+        chart = ui.plotly(plot_options(reference_figure(report))).classes("w-full min-w-0")
+        bind_delay_ticks(chart, report["zero_mm"] or 0)
     with ui.row().classes("items-center gap-2"):
         ui.button("Download acquisitions (CSV)", icon="download", on_click=lambda: download_results(report)).props("flat")
         if report["reference_mm"] is not None:

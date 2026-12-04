@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from vmi_analysis import delay_feature_covariance as analysis
-from vmi_analysis.gui.panels.delay_feature_covariance import delay_feature_job, feature_figures
+from vmi_analysis.gui.panels.delay_feature_covariance import correlation_figure, delay_feature_job, reference_figure
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.ion_pipeline import MM_PER_PS
 from vmi_analysis.tof_energy_covariance import ARCHIVE, write_archive
@@ -21,10 +21,45 @@ class DelayFeatureTests(unittest.TestCase):
         ids = np.array([1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15])
         segments = np.repeat([0, 1], [8, 4])
         center = np.array([1, 2, 5, 6, 9, 10])
-        result = analysis.shifted_check(residuals, ids, segments, 1)
-        self.assertEqual(result["lag_shots"], len(center))
-        for key, lag in (("lag_matched", 0), ("lag_minus", -1), ("lag_plus", 1)):
-            self.assertAlmostEqual(result[key], np.corrcoef(residuals[center, 0], residuals[center + lag, 1])[0, 1])
+        actual_centers = analysis.shifted_centers(ids, segments, 1)
+        np.testing.assert_array_equal(actual_centers, center)
+        result = analysis.shifted_check(residuals, actual_centers, 1)
+        for value, lag in zip(result, (0, -1, 1), strict=True):
+            self.assertAlmostEqual(value, np.corrcoef(residuals[center, 0], residuals[center + lag, 1])[0, 1])
+
+    def test_bootstrap_refits_gmd2_and_keeps_original_neighbors(self):
+        rng = np.random.default_rng(24)
+        ids = np.r_[0:9, 12:24]
+        segments = np.zeros(len(ids), dtype=int)
+        centers = np.r_[1:8, 10:20]
+        gmd2 = rng.normal(size=len(ids))
+        ion = 2 * gmd2 + rng.normal(size=len(ids))
+        electron = -gmd2 + .3 * ion + rng.normal(size=len(ids))
+        options = dict(lag=1, replicates=40, block=2, seed=7)
+        result = analysis.acquisition_statistics(ion, electron, gmd2, ids, segments, **options)
+
+        design = np.column_stack((np.ones(len(ids)), gmd2))
+        signals = np.column_stack((ion, electron))
+        draws = []
+        for sample in analysis.bootstrap_shots(ids, segments, 40, 2, 7):
+            sample = np.asarray(sample)
+            fit, *_ = np.linalg.lstsq(design[sample], signals[sample], rcond=None)
+            residuals = signals - design @ fit
+            common = sample[np.isin(sample, centers)]
+            matched = np.corrcoef(*residuals[sample].T)[0, 1]
+            shifted = [np.corrcoef(residuals[common, 0], residuals[common + lag, 1])[0, 1] for lag in (0, -1, 1)]
+            draws.append([matched, *shifted])
+        disabled = analysis.acquisition_statistics(ion, electron, gmd2, ids, segments,
+                                                   **dict(options, replicates=0))
+        for key, draw in zip(("correlation", *analysis.SHIFT_KEYS), np.array(draws).T, strict=True):
+            prefix = "" if key == "correlation" else f"{key}_"
+            lo, hi = np.percentile(draw, [2.5, 97.5])
+            self.assertAlmostEqual(result[prefix + "se"], draw.std(ddof=1))
+            self.assertAlmostEqual(result[prefix + "lo95"], lo)
+            self.assertAlmostEqual(result[prefix + "hi95"], hi)
+            self.assertEqual(result[key], disabled[key])
+            for statistic in ("se", "lo95", "hi95"):
+                self.assertIsNone(disabled[prefix + statistic])
 
     def test_repeat_reference_differences_use_one_value_per_scan(self):
         runs = [{"acquisitions": [{"delay_mm": 0, "correlation": .2}, {"delay_mm": 1, "correlation": .3},
@@ -71,7 +106,9 @@ class DelayFeatureTests(unittest.TestCase):
                 self.assertLess(abs(feature["lag_plus"]), .3)
                 self.assertIsNotNone(feature["lo95"])
             self.assertEqual(report["differences"][1]["repeats"], 2)
-            matched, shifted, difference = feature_figures(report)
+            matched = correlation_figure(report)
+            shifted = correlation_figure(report, shifted=True, show_interval=False)
+            difference = reference_figure(report)
             self.assertEqual(list(matched.data[-2].x), [185.95, 186.05])
             shift_traces = [trace for trace in shifted.data if trace.xaxis != "x2"]
             self.assertEqual(len(shift_traces), 6)
@@ -79,6 +116,10 @@ class DelayFeatureTests(unittest.TestCase):
             for i, group in enumerate((shift_traces[:3], shift_traces[3:])):
                 self.assertEqual(len({trace.line.color for trace in group}), 3)
                 self.assertEqual(group[0].line.color, matched_colors[i])
+            for shifted_mode, count in ((False, 2), (True, 6)):
+                figure = correlation_figure(report, shifted=shifted_mode, show_sigma=True, show_interval=True)
+                self.assertEqual(sum(trace.fill == "tonexty" for trace in figure.data), count)
+                self.assertEqual(sum(trace.error_y.array is not None for trace in figure.data), count)
             self.assertEqual(difference.data[-2].y[0], 0)
             self.assertEqual(difference.layout.shapes[0].x0, 185.95)
             for figure in (matched, shifted, difference):
