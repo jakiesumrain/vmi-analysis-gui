@@ -9,7 +9,7 @@ from .analysis_runs import operation as python_analysis_operation
 from .jobs import Job, Stage
 from .panels import (accumulate, binning, calibration, centroid, circularize, dark, gmd_map,
                      ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes, pes_julia,
-                     shot_pairing)
+                     shot_pairing, tof_energy_covariance)
 
 
 DUMP_TO_TOF = "TPX3 Dump → Ion TOF"
@@ -65,7 +65,8 @@ def build_registry():
     registry = PanelRegistry()
     registry.register(python_analysis_operation())
     for panel in (dark, gmd_map, accumulate, centroid, binning, circularize, calibration,
-                  pes, pes_julia, movie, ion_luna, ion_tof, shot_pairing, ion_momenta, ion_pipeline, ion_live):
+                  pes, pes_julia, movie, ion_luna, ion_tof, shot_pairing, tof_energy_covariance,
+                  ion_momenta, ion_pipeline, ion_live):
         for operation in panel.agent_operations():
             registry.register(operation)
     registry.register(ion_luna.timewalk_workflow_operation(registry))

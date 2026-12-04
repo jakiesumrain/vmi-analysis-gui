@@ -299,7 +299,8 @@ In \emph{Electron}, \emph{Acquire} groups \emph{GMD Map}, \emph{Movie},
 \emph{Centroiding}, \emph{Binning}, \emph{Trig Calibration},
 \emph{Circularize}, and \emph{PES}.
 \emph{Ion} contains \emph{TPX3 Dump}, \emph{Ion TOF},
-\emph{Ion--Electron Shot Pairing}, \emph{Ion momenta},
+\emph{Ion--Electron Shot Pairing}, \emph{TOF--Electron Covariance},
+\emph{Ion momenta},
 \emph{Ion Pipeline}, and \emph{Live TPX3}. The folded \emph{Fallback} group
 contains three manual comparison tools. \emph{Agent} appears above
 \emph{Workbench} when enabled. Use its chevron in the expanded sidebar to
@@ -2586,6 +2587,45 @@ and counting method. You can also point the Agent to a completed Ion TOF
 GMD2 gate for the same acquisition. The Agent uses saved ion rows for that
 gate. Review the folders, shift, and counting method before you approve the
 run. The Agent can read these shift settings and the counts from the report.
+
+\subsection{TOF--Electron Covariance}
+\label{sec:tof-electron-covariance}
+
+Open \emph{TOF--Electron Covariance} in \emph{Ion}, just below
+\emph{Ion--Electron Shot Pairing}. The panel runs on a local server.
+Choose the ion and electron scan roots. Each root must contain a matching
+set of delay positions. Enter the position at zero delay and, if needed,
+limit the number of positions to process. The scan matches frames by hardware
+timestamp at each delay. Enter the GMD2 shift in ion frame numbers.
+
+Choose the TOF range, bin width, and LUNA count source. Set the electron
+energy range and bin width, and choose Julia pBASEX or PyAbel. For Julia
+pBASEX, supply the basis and checkout. For either backend, set the detector
+center, energy calibration, rotation, and quadrants. Enter the 4d band and
+optional continuum sidebands used for the second covariance map. Each
+grid span must divide evenly by its bin width. Set the number of bootstrap
+draws and the block length in shots. Set the draw count to zero to skip
+uncertainty estimation.
+
+Select \emph{Run TOF covariance scan}. The scan reuses matching centroid
+checkpoints in the output directory. For each delay, it saves a
+\code{tof-energy-covariance.h5} archive with bin edges, matched shot data,
+and two partial covariance maps. One map adjusts for GMD2. The other also
+adjusts for 4d electron yield.
+
+Select a recorded delay and covariance controls. Both maps use the same
+color scale across the scan. Hover over a cell to see its bin bounds,
+partial covariance, bootstrap standard error, and pointwise 95\% interval
+when available. The marker option identifies cells whose pointwise 95\%
+interval excludes zero. Download the selected HDF5 archive or export the
+maps to PowerPoint. To reopen a completed run, select its folder in
+\emph{Output directory} and choose \emph{View saved results}.
+
+To run the panel with the Agent, name the scan roots and output directory
+and specify the grids, inversion, and GMD2 alignment. Review the resolved
+settings before approval. The Agent can list the saved HDF5 files and
+matched-shot counts, or read a cell by stage position, covariance controls,
+ion TOF, and electron energy.
 
 \subsection{Ion momenta}
 
