@@ -563,4 +563,4 @@ def build(jobs: JobManager):
         with action_bar(view, on_click=run):
             pass
     view.place_console()
-    inspect_output = file_details(jobs)
+    inspect_output = file_details(jobs, get_cutoff=lambda: fields["ctot-cut"].value)
