@@ -29,6 +29,13 @@ class TimewalkGrid:
     samples: np.ndarray
 
 
+@dataclass(frozen=True)
+class TimewalkLut:
+    pixel_tot_ns: np.ndarray
+    correction_ns: np.ndarray
+    samples: np.ndarray
+
+
 def check_cancelled(stopping):
     if stopping():
         raise ValueError("HDF5 inspection was stopped.")
@@ -114,31 +121,35 @@ def timewalk_summary(dataset, stopping):
     return summary
 
 
-def read_timewalk_grid(path, stopping):
-    """Read LUNA's long-form matrix as pixel ToT rows and cluster ToT columns."""
+def _timewalk_rows(file, name, fields, stopping):
+    if not isinstance(file.get(name, getlink=True), h5py.HardLink):
+        return
+    dataset = file[name]
+    if (not isinstance(dataset, h5py.Dataset) or dataset.ndim != 2 or dataset.dtype.kind not in "uif"
+            or dataset.is_virtual or dataset.external):
+        return
+    names = _timewalk_columns(dataset)
+    if len(names) != dataset.shape[1] or not all(name in names for name in fields):
+        return
+    columns = [names.index(name) for name in fields]
+    for start in range(0, len(dataset), ROWS_PER_BLOCK):
+        check_cancelled(stopping)
+        yield dataset[start:start + ROWS_PER_BLOCK][:, columns]
+
+
+def _valid_tot_bins(coordinates):
+    bins = coordinates / TPX3_TOT_BIN_NS
+    return (bins >= 0) & (bins < TPX3_TOT_LEVELS) & (bins == np.floor(bins))
+
+
+def _read_timewalk_grid(file, stopping):
     blocks = []
-    with h5py.File(path, "r") as file:
-        if not isinstance(file.get("TimewalkMatrix", getlink=True), h5py.HardLink):
-            return None
-        matrix = file["TimewalkMatrix"]
-        if (not isinstance(matrix, h5py.Dataset) or matrix.ndim != 2 or matrix.dtype.kind not in "uif"
-                or matrix.is_virtual or matrix.external):
-            return None
-        names = _timewalk_columns(matrix)
-        required = ("CToT", "ToT", "AverageDToA", "Count")
-        if len(names) != matrix.shape[1] or not all(name in names for name in required):
-            return None
-        columns = [names.index(name) for name in required]
-        for start in range(0, len(matrix), ROWS_PER_BLOCK):
-            check_cancelled(stopping)
-            block = matrix[start:start + ROWS_PER_BLOCK][:, columns]
-            counts = block[:, 3]
-            bin_coordinates = block[:, :2] / TPX3_TOT_BIN_NS
-            valid = np.isfinite(counts) & (counts > 0)
-            valid &= np.all((bin_coordinates >= 0) & (bin_coordinates < TPX3_TOT_LEVELS)
-                            & (bin_coordinates == np.floor(bin_coordinates)), axis=1)
-            if np.any(valid):
-                blocks.append(block[valid])
+    fields = ("CToT", "ToT", "AverageDToA", "Count")
+    for block in _timewalk_rows(file, "TimewalkMatrix", fields, stopping):
+        counts = block[:, 3]
+        valid = np.isfinite(counts) & (counts > 0) & _valid_tot_bins(block[:, :2]).all(axis=1)
+        if np.any(valid):
+            blocks.append(block[valid])
     if not blocks:
         return None
 
@@ -158,6 +169,35 @@ def read_timewalk_grid(path, stopping):
     mean = np.divide(delay_sum * 1e-4, supported, out=np.full(size, np.nan), where=supported > 0)
     return TimewalkGrid(x_axis * TPX3_TOT_BIN_NS, y_axis * TPX3_TOT_BIN_NS,
                         mean.reshape(shape), samples.reshape(shape))
+
+
+def _read_timewalk_lut(file, stopping):
+    lookup = np.full(TPX3_TOT_LEVELS, np.nan)
+    samples = np.zeros(TPX3_TOT_LEVELS)
+    fields = ("ToT", "AverageDToA", "Count")
+    for block in _timewalk_rows(file, "TimewalkLookupTable", fields, stopping):
+        tot, delay, count = block.T
+        valid = _valid_tot_bins(tot) & np.isfinite(delay) & np.isfinite(count) & (count > 0)
+        bins = (tot[valid] / TPX3_TOT_BIN_NS).astype(int)
+        lookup[bins] = delay[valid].astype(float) * 1e-4
+        samples[bins] = count[valid]
+    populated = np.flatnonzero(samples)
+    if populated.size == 0:
+        return None
+    first, last = populated[0], populated[-1] + 1
+    return TimewalkLut(np.arange(first, last) * TPX3_TOT_BIN_NS, lookup[first:last], samples[first:last])
+
+
+def read_timewalk_grid(path, stopping):
+    """Read LUNA's long-form matrix as pixel ToT rows and cluster ToT columns."""
+    with h5py.File(path, "r") as file:
+        return _read_timewalk_grid(file, stopping)
+
+
+def read_timewalk_data(path, stopping):
+    """Read the timewalk matrix and the recorded correction table, when available."""
+    with h5py.File(path, "r") as file:
+        return _read_timewalk_grid(file, stopping), _read_timewalk_lut(file, stopping)
 
 
 def inspect_hdf5(path, stopping):

@@ -6,8 +6,8 @@ from unittest.mock import patch
 import h5py
 import numpy as np
 
-from vmi_analysis.gui.panels.hdf5_details import timewalk_figure
-from vmi_analysis.hdf5_details import inspect_hdf5, read_timewalk_grid
+from vmi_analysis.gui.panels.hdf5_details import timewalk_cutoff_figure, timewalk_figure, timewalk_lut_figure
+from vmi_analysis.hdf5_details import TimewalkGrid, inspect_hdf5, read_timewalk_data, read_timewalk_grid
 
 
 class Hdf5DetailsTests(unittest.TestCase):
@@ -68,7 +68,38 @@ class Hdf5DetailsTests(unittest.TestCase):
             with h5py.File(path, "w"):
                 pass
             self.assertIsNone(read_timewalk_grid(path, lambda: False))
+            self.assertEqual(read_timewalk_data(path, lambda: False), (None, None))
             with h5py.File(path, "a") as file:
                 matrix = file.create_dataset("TimewalkMatrix", data=[[500, 25, 10000, 0]])
                 matrix.attrs["col_names"] = [b"CToT", b"ToT", b"AverageDToA", b"Count"]
             self.assertIsNone(read_timewalk_grid(path, lambda: False))
+
+    def test_saved_lookup_preserves_supported_zero_and_missing_bins(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "calibration.h5"
+            with h5py.File(path, "w") as file:
+                lut = file.create_dataset("TimewalkLookupTable", data=[
+                    [40, 100, 25_000], [0, 125, 100_000], [7, 150, -40_000], [12, 175, 0],
+                ])
+                lut.attrs["col_names"] = np.array(
+                    [(b"Count",), (b"ToT",), (b"AverageDToA",)], dtype=[("inner", "S12")]
+                )
+            matrix, lut = read_timewalk_data(path, lambda: False)
+            self.assertIsNone(matrix)
+            trace, = timewalk_lut_figure(lut).data
+            np.testing.assert_array_equal(trace.x, [100, 125, 150, 175])
+            np.testing.assert_allclose(trace.y, [2.5, np.nan, -4, 0])
+            np.testing.assert_array_equal(trace.customdata, [40, 0, 7, 12])
+
+    def test_cutoff_profiles_weight_by_sample_count_and_show_preview_cutoff(self):
+        matrix = TimewalkGrid(
+            cluster_tot_ns=np.array([750, 775, 800]), pixel_tot_ns=np.array([500, 525, 550]),
+            mean_dtoa_ns=np.array([[1, np.nan, 4], [3, np.nan, 7], [np.nan, np.nan, np.nan]]),
+            samples=np.array([[10, 0, 5], [30, 0, 0], [100, 0, 100]]),
+        )
+        figure = timewalk_cutoff_figure(matrix, cutoff=775)
+        trace, = figure.data
+        np.testing.assert_array_equal(trace.x, [750, 775, 800])
+        np.testing.assert_allclose(trace.y, [2.5, np.nan, 4])
+        np.testing.assert_array_equal(trace.customdata, [40, 0, 5])
+        self.assertEqual(figure.layout.shapes[0].x0, 775)

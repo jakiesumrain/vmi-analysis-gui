@@ -8,15 +8,17 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from vmi_analysis.hdf5_details import TPX3_TOT_BIN_NS, inspect_hdf5, read_timewalk_grid
+from vmi_analysis.hdf5_details import TPX3_TOT_BIN_NS, inspect_hdf5, read_timewalk_data
 
-from ..centroid_plots import _style, plot_options
+from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..shared import workspace_root
 from ..jobs import ResourceBusyError
 from .common import REPO_ROOT, num_input, path_input
 
 
 DEFAULT_MINIMUM_SAMPLES = 100
+PIXEL_TOT_BANDS = (0, 500, 1000, 1500, 2000)
+PROFILE_DASHES = ("solid", "dash", "dot", "dashdot", "longdash")
 
 
 def _visible_delays(matrix, minimum):
@@ -85,11 +87,96 @@ def _show_timewalk(matrix):
     chart = ui.plotly(plot_options(figure)).classes("w-full min-w-0")
 
 
-def file_details(jobs):
+def timewalk_lut_figure(lut):
+    figure = go.Figure(go.Scatter(
+        x=lut.pixel_tot_ns, y=lut.correction_ns, customdata=lut.samples,
+        mode="lines+markers", marker=dict(size=4),
+        hovertemplate="Pixel ToT %{x:g} ns<br>Correction %{y:.2f} ns<br>Samples %{customdata:,.0f}<extra></extra>",
+    ))
+    _style(figure, "Timewalk correction curve (LUT)")
+    figure.update_layout(height=355, margin=dict(l=58, r=20, t=60, b=65))
+    figure.update_xaxes(title_text="Pixel ToT (ns)", automargin=True)
+    figure.update_yaxes(title_text="Correction to subtract (ns)", automargin=True)
+    return figure
+
+
+def _cutoff_profile(matrix, low, high):
+    band = (matrix.pixel_tot_ns >= low) & (matrix.pixel_tot_ns < high)
+    timing = matrix.mean_dtoa_ns[band]
+    finite = np.isfinite(timing)
+    weights = np.where(finite, matrix.samples[band], 0)
+    samples = weights.sum(axis=0)
+    timing_sum = (np.where(finite, timing, 0) * weights).sum(axis=0)
+    mean = np.divide(timing_sum, samples, out=np.full(samples.shape, np.nan), where=samples > 0)
+    return mean, samples
+
+
+def timewalk_cutoff_figure(matrix, cutoff):
+    figure = go.Figure()
+    profiles = []
+    for low in PIXEL_TOT_BANDS:
+        high = low + 200
+        mean, samples = _cutoff_profile(matrix, low, high)
+        if np.any(samples):
+            profiles.append((low, high, mean, samples))
+    if not profiles:
+        low, high = int(matrix.pixel_tot_ns[0]), int(matrix.pixel_tot_ns[-1]) + TPX3_TOT_BIN_NS
+        mean, samples = _cutoff_profile(matrix, low, high)
+        if np.any(samples):
+            profiles.append((low, high, mean, samples))
+    for index, (low, high, mean, samples) in enumerate(profiles):
+        figure.add_trace(go.Scatter(
+            x=matrix.cluster_tot_ns, y=mean, customdata=samples,
+            name=f"{low}–{high - TPX3_TOT_BIN_NS} ns", mode="lines+markers", marker=dict(size=3),
+            line=dict(color=SERIES_COLORS[index], dash=PROFILE_DASHES[index]),
+            hovertemplate="Cluster ToT %{x:g} ns<br>Mean ΔToA %{y:.2f} ns"
+                          "<br>Samples %{customdata:,.0f}<extra>Pixel ToT %{fullData.name}</extra>",
+        ))
+    figure.add_vline(x=cutoff, line=dict(color="#475569", dash="dash", width=1.5))
+    _style(figure, "Cluster ToT cutoff analysis")
+    figure.update_layout(height=420, margin=dict(l=58, r=20, t=60, b=130), uirevision="timewalk-cutoff",
+                         showlegend=True, legend=dict(orientation="h", yanchor="top", y=-0.23, xanchor="left", x=0))
+    half_bin = TPX3_TOT_BIN_NS / 2
+    figure.update_xaxes(title_text="Cluster ToT (ns)", automargin=True,
+                        range=[matrix.cluster_tot_ns[0] - half_bin, matrix.cluster_tot_ns[-1] + half_bin])
+    figure.update_yaxes(title_text="Mean ΔToA (ns)", automargin=True)
+    return figure
+
+
+def _show_cutoff(matrix, cutoff):
+    if cutoff is None or not np.isfinite(cutoff) or cutoff < 0 or int(cutoff) != cutoff:
+        cutoff = int(matrix.cluster_tot_ns[0])
+    counts = matrix.samples.sum(axis=0)
+    total = counts.sum()
+
+    def coverage(value):
+        included = counts[matrix.cluster_tot_ns >= value].sum()
+        return f"{included:,.0f} of {total:,.0f} samples at or above {value:g} ns."
+
+    def update_cutoff(event):
+        value = event.value
+        if value is None or not np.isfinite(value) or value < 0 or int(value) != value:
+            return
+        figure.layout.shapes[0].update(x0=value, x1=value)
+        chart.update_figure(plot_options(figure))
+        status.text = coverage(value)
+
+    figure = timewalk_cutoff_figure(matrix, cutoff)
+    chart = ui.plotly(plot_options(figure)).classes("w-full min-w-0")
+    with ui.row().classes("w-full items-center gap-3"):
+        num_input("Preview cutoff (ns)", cutoff, min=0, step=TPX3_TOT_BIN_NS,
+                  on_change=update_cutoff).props("debounce=250").classes("w-48 max-w-full")
+        status = ui.label(coverage(cutoff)).classes("vmi-subtitle").props('role="status"')
+    ui.label("Each line covers a pixel ToT band. Points are weighted by sample count. "
+             "The dashed line marks the preview cutoff.").classes("vmi-caption")
+
+
+def file_details(jobs, *, get_cutoff=lambda: None):
     def read(path):
         with jobs.preview_read_access([path]) as stopping:
             rows, structure = inspect_hdf5(path, stopping)
-            return rows, structure, read_timewalk_grid(path, stopping)
+            matrix, lut = read_timewalk_data(path, stopping)
+            return rows, structure, matrix, lut
 
     async def inspect_selected():
         selected = file_input.value.strip()
@@ -101,13 +188,21 @@ def file_details(jobs):
         status.text = "Inspecting HDF5 file…"
         try:
             path = (workspace_root(REPO_ROOT) / Path(selected).expanduser()).resolve()
-            rows, structure, matrix = await asyncio.to_thread(read, path)
+            rows, structure, matrix, lut = await asyncio.to_thread(read, path)
             status.text = str(path)
             with output:
                 if matrix is not None:
                     _show_timewalk(matrix)
                 elif any(row["dataset"] == "/TimewalkMatrix" for row in rows):
                     ui.label("No populated timewalk bins are available to plot.").classes("vmi-subtitle")
+                if matrix is not None or lut is not None:
+                    columns = " xl:grid-cols-2" if matrix is not None and lut is not None else ""
+                    with ui.element("div").classes(f"w-full grid grid-cols-1 gap-4{columns}"):
+                        if lut is not None:
+                            ui.plotly(plot_options(timewalk_lut_figure(lut))).classes("w-full min-w-0")
+                        if matrix is not None:
+                            with ui.column().classes("w-full min-w-0"):
+                                _show_cutoff(matrix, get_cutoff())
                 if rows:
                     columns = [dict(name=key, field=key, label=label, align="left")
                                for key, label in (("dataset", "Dataset"), ("metric", "Metric"), ("value", "Value"))]
