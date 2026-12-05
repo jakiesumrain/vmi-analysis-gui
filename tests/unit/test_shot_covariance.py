@@ -18,6 +18,7 @@ from vmi_analysis.gui.panels.shot_covariance import (
 from vmi_analysis.gui.panels import shot_covariance as panel, shot_pairing
 from vmi_analysis.gui.jobs import Job, JobManager
 from vmi_analysis.gui.panels.ion_tof import FILTER_JOB_NAME
+from vmi_analysis.gui.resources import canonical_path, job_access
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
 from vmi_analysis.ion_acquisition import PREFIX
 from vmi_analysis.ion_pipeline import PositionData
@@ -121,7 +122,8 @@ class ShotCovarianceTests(unittest.TestCase):
         gate = Job(FILTER_JOB_NAME, status="done", extra={"gmd_shift": 0})
         jobs._jobs[gate.id] = gate
         edits = {"Ion data subfolder": "data/ions", "Electron data subfolder": "data/electrons",
-                 "GMD2 shift": 0, "Count GMD2 shift by": "saved_row"}
+                 "GMD2 shift": 0, "Count GMD2 shift by": "saved_row",
+                 "Shot pairing report output (.json)": "reports/matched-shots.json"}
 
         def build_form():
             client = Client(page)
@@ -138,10 +140,10 @@ class ShotCovarianceTests(unittest.TestCase):
         with (patch("vmi_analysis.gui.shared.settings_store", return_value=store),
               patch.object(ui.button, "on_click", capture)):
             client, fields = build_form()
-            self.assertEqual([fields[label].value for label in edits], ["", "", -1, "frame_number"])
+            self.assertEqual([fields[label].value for label in edits], ["", "", -1, "frame_number", ""])
             with client:
                 for label, value in edits.items():
-                    if label in ("Ion data subfolder", "Electron data subfolder"):
+                    if label in ("Ion data subfolder", "Electron data subfolder", "Shot pairing report output (.json)"):
                         fields[label].value = value
                 callbacks["Use latest Ion TOF shift"]()
             _, reloaded = build_form()
@@ -380,12 +382,18 @@ class ShotCovarianceTests(unittest.TestCase):
                 camera_file("b-unrelated.h5", 100, slots),
                 camera_file("z-early.h5", 200, np.array([i for i in range(2, 14) if i != 5])),
             ]
+            export = root / "reports" / "matched shots.json"
             with patch("vmi_analysis.gui.shared.generated_dir", return_value=root / "cache"):
-                job = shot_pairing.pairing_job(ion, root, -1)
+                job = shot_pairing.pairing_job(ion, root, -1, report_output=export)
                 tof_shift_job = shot_pairing.pairing_job(ion, root, -1, "saved_row")
+                with self.assertRaisesRegex(ValueError, "outside the workbench"):
+                    shot_pairing.pairing_job(ion, root, -1, report_output=Path(job.extra["pairing_report"]))
+            cached = Path(job.extra["pairing_report"])
+            self.assertEqual(job_access(job).writes, {canonical_path(cached.parent), canonical_path(export)})
             completed = subprocess.run(job.cmd, cwd=job.cwd, capture_output=True, encoding="utf-8", timeout=30)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            report = json.loads(Path(job.extra["pairing_report"]).read_text(encoding="utf-8"))
+            self.assertEqual(cached.read_bytes(), export.read_bytes())
+            report = json.loads(cached.read_text(encoding="utf-8"))
             completed = subprocess.run(tof_shift_job.cmd, cwd=tof_shift_job.cwd,
                                        capture_output=True, encoding="utf-8", timeout=30)
             self.assertEqual(completed.returncode, 0, completed.stderr)

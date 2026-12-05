@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from math import isfinite
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import h5py
@@ -251,6 +252,13 @@ def pairing_report(pairs, shift, shift_by=FRAME_NUMBER):
     }
 
 
+def report_destination(path):
+    path = Path(path).resolve()
+    if path.suffix.lower() != ".json" or path.is_dir():
+        raise ValueError("Choose a JSON file for the shot pairing report.")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pair ion, electron, and GMD2 shots for one delay.")
     parser.add_argument("--ion-dir", type=Path, required=True)
@@ -259,10 +267,13 @@ def main():
     parser.add_argument("--gmd-shift-by", choices=SHIFT_METHODS, default=FRAME_NUMBER,
                         help="Count by ion frame number or by saved ion row, as Ion TOF does (default: %(default)s).")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--report-output", type=Path, help="Save a copy of the report to this JSON file.")
     args = parser.parse_args()
     if not args.ion_dir.is_dir() or not args.electron_dir.is_dir():
         parser.error("Choose two existing data subfolders.")
     try:
+        export = report_destination(args.report_output) if args.report_output is not None else None
+        cached = args.output_dir / REPORT_NAME
         camera_files = [path for path in args.electron_dir.glob("*.h5") if path.is_file()]
         pairs = pair_shots(args.ion_dir, camera_files, shift=args.gmd_shift, shift_by=args.gmd_shift_by)
         report = pairing_report(pairs, args.gmd_shift, args.gmd_shift_by)
@@ -271,7 +282,15 @@ def main():
             staged = Path(scratch) / REPORT_NAME
             with staged.open("w", encoding="utf-8") as stream:
                 json.dump(report, stream, ensure_ascii=False, allow_nan=False)
-            staged.replace(args.output_dir / REPORT_NAME)
+            if export is not None and export != cached.resolve():
+                export.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=export.parent, prefix=".pairing-export-") as export_scratch:
+                    copy = Path(export_scratch) / REPORT_NAME
+                    copyfile(staged, copy)
+                    copy.replace(export)
+            staged.replace(cached)
+        if export is not None:
+            print(f"Shot pairing report saved to {export}.")
         print(f"{len(pairs.ion_index):,} complete triples from {pairs.timing_count:,} timestamp pairs.")
     except (OSError, ValueError, OverflowError) as exc:
         parser.exit(1, f"{exc}\n")
