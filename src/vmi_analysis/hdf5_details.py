@@ -34,6 +34,29 @@ class TimewalkLut:
     pixel_tot_ns: np.ndarray
     correction_ns: np.ndarray
     samples: np.ndarray
+    standard_error_ns: np.ndarray
+
+
+def timewalk_lut_from_matrix(matrix, cutoff):
+    """Average retained cluster ToT bin means at each pixel ToT."""
+    if cutoff < matrix.cluster_tot_ns[0]:
+        return None
+    start = matrix.cluster_tot_ns.searchsorted(cutoff)
+    delays = matrix.mean_dtoa_ns[:, start:]
+    valid = np.isfinite(delays) & (matrix.samples[:, start:] > 0)
+    count = valid.sum(axis=1)
+    populated = np.flatnonzero(count)
+    if populated.size == 0:
+        return None
+
+    # LUNA's LUT gives each populated matrix bin equal weight.
+    means = np.divide(np.where(valid, delays, 0).sum(axis=1), count,
+                      out=np.full(count.shape, np.nan), where=count > 0)
+    residuals = np.where(valid, delays - means[:, None], 0)
+    variance_of_mean = np.divide((residuals ** 2).sum(axis=1), count * (count - 1),
+                                 out=np.full(count.shape, np.nan), where=count > 1)
+    span = slice(populated[0], populated[-1] + 1)
+    return TimewalkLut(matrix.pixel_tot_ns[span], means[span], count[span], np.sqrt(variance_of_mean[span]))
 
 
 def check_cancelled(stopping):
@@ -121,7 +144,7 @@ def timewalk_summary(dataset, stopping):
     return summary
 
 
-def _timewalk_rows(file, name, fields, stopping):
+def _timewalk_rows(file, name, fields, stopping, *, optional_fields=()):
     if not isinstance(file.get(name, getlink=True), h5py.HardLink):
         return
     dataset = file[name]
@@ -132,9 +155,16 @@ def _timewalk_rows(file, name, fields, stopping):
     if len(names) != dataset.shape[1] or not all(name in names for name in fields):
         return
     columns = [names.index(name) for name in fields]
+    optional_columns = [names.index(name) if name in names else None for name in optional_fields]
     for start in range(0, len(dataset), ROWS_PER_BLOCK):
         check_cancelled(stopping)
-        yield dataset[start:start + ROWS_PER_BLOCK][:, columns]
+        block = dataset[start:start + ROWS_PER_BLOCK]
+        required = block[:, columns]
+        if optional_columns:
+            extra = [block[:, index] if index is not None else np.full(len(block), np.nan)
+                     for index in optional_columns]
+            required = np.column_stack((required, *extra))
+        yield required
 
 
 def _valid_tot_bins(coordinates):
@@ -174,18 +204,25 @@ def _read_timewalk_grid(file, stopping):
 def _read_timewalk_lut(file, stopping):
     lookup = np.full(TPX3_TOT_LEVELS, np.nan)
     samples = np.zeros(TPX3_TOT_LEVELS)
+    standard_error = np.full(TPX3_TOT_LEVELS, np.nan)
     fields = ("ToT", "AverageDToA", "Count")
-    for block in _timewalk_rows(file, "TimewalkLookupTable", fields, stopping):
-        tot, delay, count = block.T
+    for block in _timewalk_rows(file, "TimewalkLookupTable", fields, stopping, optional_fields=("Std",)):
+        tot, delay, count, spread = block.T
         valid = _valid_tot_bins(tot) & np.isfinite(delay) & np.isfinite(count) & (count > 0)
         bins = (tot[valid] / TPX3_TOT_BIN_NS).astype(int)
+        count = count[valid].astype(float)
+        spread = spread[valid].astype(float)
         lookup[bins] = delay[valid].astype(float) * 1e-4
-        samples[bins] = count[valid]
+        samples[bins] = count
+        # LUNA's LUT Count and Std describe the contributing matrix-bin means.
+        supported = (count >= 2) & np.isfinite(spread) & (spread >= 0)
+        standard_error[bins] = np.where(supported, spread * 1e-4 / np.sqrt(count), np.nan)
     populated = np.flatnonzero(samples)
     if populated.size == 0:
         return None
     first, last = populated[0], populated[-1] + 1
-    return TimewalkLut(np.arange(first, last) * TPX3_TOT_BIN_NS, lookup[first:last], samples[first:last])
+    return TimewalkLut(np.arange(first, last) * TPX3_TOT_BIN_NS, lookup[first:last], samples[first:last],
+                       standard_error[first:last])
 
 
 def read_timewalk_grid(path, stopping):

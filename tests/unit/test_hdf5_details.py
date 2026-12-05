@@ -7,7 +7,8 @@ import h5py
 import numpy as np
 
 from vmi_analysis.gui.panels.hdf5_details import timewalk_cutoff_figure, timewalk_figure, timewalk_lut_figure
-from vmi_analysis.hdf5_details import TimewalkGrid, inspect_hdf5, read_timewalk_data, read_timewalk_grid
+from vmi_analysis.hdf5_details import (TimewalkGrid, TimewalkLut, inspect_hdf5, read_timewalk_data, read_timewalk_grid,
+                                      timewalk_lut_from_matrix)
 
 
 class Hdf5DetailsTests(unittest.TestCase):
@@ -89,7 +90,28 @@ class Hdf5DetailsTests(unittest.TestCase):
             trace, = timewalk_lut_figure(lut).data
             np.testing.assert_array_equal(trace.x, [100, 125, 150, 175])
             np.testing.assert_allclose(trace.y, [2.5, np.nan, -4, 0])
-            np.testing.assert_array_equal(trace.customdata, [40, 0, 7, 12])
+            self.assertEqual([row[0] for row in trace.customdata], [40, 0, 7, 12])
+            self.assertIsNone(trace.error_y.array)
+
+    def test_lookup_error_bars_use_standard_error_across_matrix_bins(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "calibration.h5"
+            with h5py.File(path, "w") as file:
+                lut = file.create_dataset("TimewalkLookupTable", data=[
+                    [60_000, 100, 25_000, 9],
+                    [0, 125, -40_000, 1],
+                    [np.nan, 150, 35_000, 5],
+                    [0, 175, 0, 4],
+                ])
+                lut.attrs["col_names"] = [b"Std", b"ToT", b"AverageDToA", b"Count"]
+            _, lut = read_timewalk_data(path, lambda: False)
+            np.testing.assert_allclose(lut.standard_error_ns, [2, np.nan, np.nan, 0])
+            trace, bars = timewalk_lut_figure(lut).data
+            np.testing.assert_allclose(trace.y, [2.5, -4, 3.5, 0])
+            np.testing.assert_array_equal(bars.x, [100])
+            np.testing.assert_allclose(bars.y, [2.5])
+            np.testing.assert_allclose(bars.error_y.array, [2])
+            self.assertEqual([row[1] for row in trace.customdata], ["2.00 ns", "Unavailable", "Unavailable", "0.00 ns"])
 
     def test_cutoff_profiles_weight_by_sample_count_and_show_preview_cutoff(self):
         matrix = TimewalkGrid(
@@ -103,3 +125,29 @@ class Hdf5DetailsTests(unittest.TestCase):
         np.testing.assert_allclose(trace.y, [2.5, np.nan, 4])
         np.testing.assert_array_equal(trace.customdata, [40, 0, 5])
         self.assertEqual(figure.layout.shapes[0].x0, 775)
+
+    def test_lut_overlays_average_retained_bins_and_keep_the_saved_curve(self):
+        matrix = TimewalkGrid(
+            cluster_tot_ns=np.array([500, 1000, 1500, 2000, 2500]),
+            pixel_tot_ns=np.array([100, 125, 150]),
+            mean_dtoa_ns=np.array([[900, 2, 4, 6, 8], [50, np.nan, np.nan, np.nan, np.nan], [7, 9, 11, 13, 15]]),
+            samples=np.array([[100, 1, 1, 100, 1], [1, 0, 0, 0, 0], [1, 0, 1, 0, 1]]),
+        )
+        saved = TimewalkLut(np.array([100]), np.array([77]), np.array([5]), np.array([0]))
+        figure = timewalk_lut_figure(saved, matrix=matrix, cutoff=500)
+        baseline, plus_500, bars_500, plus_1000, bars_1000 = figure.data
+        self.assertEqual([curve.name for curve in (baseline, plus_500, plus_1000)],
+                         ["Saved LUT", "1,000 ns (+500)", "1,500 ns (+1,000)"])
+        np.testing.assert_array_equal(baseline.y, [77])
+        np.testing.assert_array_equal(plus_500.x, [100, 125, 150])
+        np.testing.assert_allclose(plus_500.y, [5, np.nan, 13])
+        np.testing.assert_allclose(plus_1000.y, [6, np.nan, 13])
+        np.testing.assert_allclose(bars_500.error_y.array, [np.sqrt(5 / 3), 2])
+        np.testing.assert_allclose(bars_1000.error_y.array, [np.sqrt(4 / 3), 2])
+        self.assertEqual(bars_500.legendgroup, plus_500.legendgroup)
+
+        self.assertIsNone(timewalk_lut_from_matrix(matrix, 499))
+        self.assertIsNone(timewalk_lut_from_matrix(matrix, 2501))
+        sparse = timewalk_lut_from_matrix(matrix, 2500)
+        np.testing.assert_allclose(sparse.correction_ns, [8, np.nan, 15])
+        self.assertTrue(np.isnan(sparse.standard_error_ns).all())

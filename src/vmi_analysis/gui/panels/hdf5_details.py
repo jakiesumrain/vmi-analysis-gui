@@ -8,7 +8,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from vmi_analysis.hdf5_details import TPX3_TOT_BIN_NS, inspect_hdf5, read_timewalk_data
+from vmi_analysis.hdf5_details import TPX3_TOT_BIN_NS, inspect_hdf5, read_timewalk_data, timewalk_lut_from_matrix
 
 from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..shared import workspace_root
@@ -19,6 +19,7 @@ from .common import REPO_ROOT, num_input, path_input
 DEFAULT_MINIMUM_SAMPLES = 100
 PIXEL_TOT_BANDS = (0, 500, 1000, 1500, 2000)
 PROFILE_DASHES = ("solid", "dash", "dot", "dashdot", "longdash")
+LUT_CUTOFF_OFFSETS_NS = (500, 1000)
 
 
 def _visible_delays(matrix, minimum):
@@ -87,14 +88,50 @@ def _show_timewalk(matrix):
     chart = ui.plotly(plot_options(figure)).classes("w-full min-w-0")
 
 
-def timewalk_lut_figure(lut):
-    figure = go.Figure(go.Scatter(
-        x=lut.pixel_tot_ns, y=lut.correction_ns, customdata=lut.samples,
-        mode="lines+markers", marker=dict(size=4),
-        hovertemplate="Pixel ToT %{x:g} ns<br>Correction %{y:.2f} ns<br>Samples %{customdata:,.0f}<extra></extra>",
-    ))
+def _add_lut_curve(figure, lut, *, label, key, color, dash):
+    hover = [(count, f"{error:.2f} ns" if np.isfinite(error) else "Unavailable")
+             for count, error in zip(lut.samples, lut.standard_error_ns)]
+    figure.add_scatter(
+        uid=key, name=label, legendgroup=key,
+        x=lut.pixel_tot_ns, y=lut.correction_ns, customdata=hover,
+        mode="lines+markers", marker=dict(size=4, color=color), line=dict(color=color, dash=dash),
+        hovertemplate=("Pixel ToT %{x:g} ns<br>Correction %{y:.2f} ns<br>"
+                       "Contributing matrix bins %{customdata[0]:,.0f}<br>"
+                       "1σ standard error %{customdata[1]}<extra>%{fullData.name}</extra>"),
+    )
+    # Plotly draws a zero-length bar for missing entries in an error array.
+    visible_bars = lut.standard_error_ns > 0
+    if np.any(visible_bars):
+        figure.add_scatter(
+            uid=f"{key}-errors", legendgroup=key, showlegend=False,
+            x=lut.pixel_tot_ns[visible_bars], y=lut.correction_ns[visible_bars],
+            mode="markers", marker=dict(opacity=0), opacity=0.45, hoverinfo="skip",
+            error_y=dict(type="data", array=lut.standard_error_ns[visible_bars],
+                         color=color, thickness=1, width=2),
+        )
+
+
+def timewalk_lut_figure(lut, *, matrix=None, cutoff=None):
+    figure = go.Figure()
+    show_legend = False
+    if lut is not None:
+        _add_lut_curve(figure, lut, label="Saved LUT", key="saved-lut", color=SERIES_COLORS[0], dash="solid")
+    if matrix is not None:
+        for index, offset in enumerate(LUT_CUTOFF_OFFSETS_NS, start=1):
+            threshold = cutoff + offset
+            preview = timewalk_lut_from_matrix(matrix, threshold)
+            if preview is not None:
+                _add_lut_curve(figure, preview, label=f"{threshold:,.0f} ns (+{offset:,})", key=f"cutoff-{offset}",
+                               color=SERIES_COLORS[index], dash=PROFILE_DASHES[index])
+                show_legend = True
+    if not figure.data:
+        figure.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
+                              text="No stored bins for these cutoffs.")
     _style(figure, "Timewalk correction curve (LUT)")
-    figure.update_layout(height=355, margin=dict(l=58, r=20, t=60, b=65))
+    figure.update_layout(height=405 if matrix is not None else 355,
+                         margin=dict(l=58, r=20, t=60, b=95 if matrix is not None else 65),
+                         showlegend=show_legend, legend=dict(orientation="h", y=-0.25, yanchor="top"),
+                         uirevision="timewalk-lut")
     figure.update_xaxes(title_text="Pixel ToT (ns)", automargin=True)
     figure.update_yaxes(title_text="Correction to subtract (ns)", automargin=True)
     return figure
@@ -143,9 +180,11 @@ def timewalk_cutoff_figure(matrix, cutoff):
     return figure
 
 
-def _show_cutoff(matrix, cutoff):
-    if cutoff is None or not np.isfinite(cutoff) or cutoff < 0 or int(cutoff) != cutoff:
-        cutoff = int(matrix.cluster_tot_ns[0])
+def _valid_cutoff(value):
+    return value is not None and np.isfinite(value) and value >= 0 and int(value) == value
+
+
+def _show_cutoff(matrix, cutoff, update_lut):
     counts = matrix.samples.sum(axis=0)
     total = counts.sum()
 
@@ -155,11 +194,12 @@ def _show_cutoff(matrix, cutoff):
 
     def update_cutoff(event):
         value = event.value
-        if value is None or not np.isfinite(value) or value < 0 or int(value) != value:
+        if not _valid_cutoff(value):
             return
         figure.layout.shapes[0].update(x0=value, x1=value)
         chart.update_figure(plot_options(figure))
         status.text = coverage(value)
+        update_lut(value)
 
     figure = timewalk_cutoff_figure(matrix, cutoff)
     chart = ui.plotly(plot_options(figure)).classes("w-full min-w-0")
@@ -169,6 +209,29 @@ def _show_cutoff(matrix, cutoff):
         status = ui.label(coverage(cutoff)).classes("vmi-subtitle").props('role="status"')
     ui.label("Each line covers a pixel ToT band. Points are weighted by sample count. "
              "The dashed line marks the preview cutoff.").classes("vmi-caption")
+
+
+def _show_lut_analysis(matrix, lut, cutoff):
+    if matrix is not None and not _valid_cutoff(cutoff):
+        cutoff = int(matrix.cluster_tot_ns[0])
+
+    def update_lut(value):
+        lut_chart.update_figure(plot_options(timewalk_lut_figure(lut, matrix=matrix, cutoff=value)))
+
+    columns = " xl:grid-cols-2" if matrix is not None else ""
+    with ui.element("div").classes(f"w-full grid grid-cols-1 gap-4{columns}"):
+        with ui.column().classes("w-full min-w-0"):
+            lut_chart = ui.plotly(plot_options(timewalk_lut_figure(lut, matrix=matrix, cutoff=cutoff))).classes(
+                "w-full min-w-0")
+            if matrix is not None:
+                first, last = matrix.cluster_tot_ns[[0, -1]]
+                ui.label(f"Overlays add 500 ns and 1,000 ns to Preview cutoff. "
+                         f"The stored matrix covers {first:,.0f}–{last:,.0f} ns cluster ToT.").classes("vmi-caption")
+            if matrix is not None or np.any(lut.standard_error_ns > 0):
+                ui.label("Bars show ±1 standard error across contributing cluster ToT bins.").classes("vmi-caption")
+        if matrix is not None:
+            with ui.column().classes("w-full min-w-0"):
+                _show_cutoff(matrix, cutoff, update_lut)
 
 
 def file_details(jobs, *, get_cutoff=lambda: None):
@@ -196,13 +259,7 @@ def file_details(jobs, *, get_cutoff=lambda: None):
                 elif any(row["dataset"] == "/TimewalkMatrix" for row in rows):
                     ui.label("No populated timewalk bins are available to plot.").classes("vmi-subtitle")
                 if matrix is not None or lut is not None:
-                    columns = " xl:grid-cols-2" if matrix is not None and lut is not None else ""
-                    with ui.element("div").classes(f"w-full grid grid-cols-1 gap-4{columns}"):
-                        if lut is not None:
-                            ui.plotly(plot_options(timewalk_lut_figure(lut))).classes("w-full min-w-0")
-                        if matrix is not None:
-                            with ui.column().classes("w-full min-w-0"):
-                                _show_cutoff(matrix, get_cutoff())
+                    _show_lut_analysis(matrix, lut, get_cutoff())
                 if rows:
                     columns = [dict(name=key, field=key, label=label, align="left")
                                for key, label in (("dataset", "Dataset"), ("metric", "Metric"), ("value", "Value"))]
