@@ -1,12 +1,15 @@
 """Read an HDF5 file's structure and summarize known LUNA datasets."""
 
 from collections import Counter
+from dataclasses import dataclass
 
 import h5py
 import numpy as np
 
 
 ROWS_PER_BLOCK = 65_536
+TPX3_TOT_BIN_NS = 25
+TPX3_TOT_LEVELS = 1024
 FIELDS = {
     "Clusters": {"cx": ("Centroid X", "px"), "cy": ("Centroid Y", "px"),
                  "size": ("Cluster size", "pixels"), "ctot": ("Cluster ToT", "ns"),
@@ -16,6 +19,14 @@ FIELDS = {
     "frames": {"gmd1": ("GMD 1", ""), "gmd2": ("GMD 2", ""), "timestamp_ns": None},
 }
 TIME_FIELDS = {"Clusters": "ctoa", "PixelHits": "toa", "TDCEvents": "timestamp", "frames": "timestamp_ns"}
+
+
+@dataclass(frozen=True)
+class TimewalkGrid:
+    cluster_tot_ns: np.ndarray
+    pixel_tot_ns: np.ndarray
+    mean_dtoa_ns: np.ndarray
+    samples: np.ndarray
 
 
 def check_cancelled(stopping):
@@ -69,13 +80,17 @@ def event_summary(name, dataset, stopping):
     return summary
 
 
-def timewalk_summary(dataset, stopping):
-    if dataset.ndim != 2 or dataset.dtype.kind not in "uif":
-        return []
+def _timewalk_columns(dataset):
     cols = np.asarray(dataset.attrs.get("col_names", []))
     if cols.dtype.names:
         cols = cols[cols.dtype.names[0]]
-    names = [item.decode(errors="replace") if isinstance(item, bytes) else str(item) for item in cols.flat]
+    return [item.decode(errors="replace") if isinstance(item, bytes) else str(item) for item in cols.flat]
+
+
+def timewalk_summary(dataset, stopping):
+    if dataset.ndim != 2 or dataset.dtype.kind not in "uif":
+        return []
+    names = _timewalk_columns(dataset)
     if len(names) != dataset.shape[1] or "Count" not in names:
         return []
     count_col = names.index("Count")
@@ -97,6 +112,52 @@ def timewalk_summary(dataset, stopping):
     if "correction" in stats:
         summary.append(("Average ΔToA", describe(stats["correction"], "ns")))
     return summary
+
+
+def read_timewalk_grid(path, stopping):
+    """Read LUNA's long-form matrix as pixel ToT rows and cluster ToT columns."""
+    blocks = []
+    with h5py.File(path, "r") as file:
+        if not isinstance(file.get("TimewalkMatrix", getlink=True), h5py.HardLink):
+            return None
+        matrix = file["TimewalkMatrix"]
+        if (not isinstance(matrix, h5py.Dataset) or matrix.ndim != 2 or matrix.dtype.kind not in "uif"
+                or matrix.is_virtual or matrix.external):
+            return None
+        names = _timewalk_columns(matrix)
+        required = ("CToT", "ToT", "AverageDToA", "Count")
+        if len(names) != matrix.shape[1] or not all(name in names for name in required):
+            return None
+        columns = [names.index(name) for name in required]
+        for start in range(0, len(matrix), ROWS_PER_BLOCK):
+            check_cancelled(stopping)
+            block = matrix[start:start + ROWS_PER_BLOCK][:, columns]
+            counts = block[:, 3]
+            bin_coordinates = block[:, :2] / TPX3_TOT_BIN_NS
+            valid = np.isfinite(counts) & (counts > 0)
+            valid &= np.all((bin_coordinates >= 0) & (bin_coordinates < TPX3_TOT_LEVELS)
+                            & (bin_coordinates == np.floor(bin_coordinates)), axis=1)
+            if np.any(valid):
+                blocks.append(block[valid])
+    if not blocks:
+        return None
+
+    cluster_tot, pixel_tot, delay, counts = np.concatenate(blocks).T
+    x = (cluster_tot / TPX3_TOT_BIN_NS).astype(int)
+    y = (pixel_tot / TPX3_TOT_BIN_NS).astype(int)
+    x_axis = np.arange(x.min(), x.max() + 1)
+    y_axis = np.arange(y.min(), y.max() + 1)
+    shape = (len(y_axis), len(x_axis))
+    cells = (y - y_axis[0]) * len(x_axis) + x - x_axis[0]
+    size = len(x_axis) * len(y_axis)
+    samples = np.bincount(cells, weights=counts, minlength=size)
+    finite = np.isfinite(delay)
+    supported = np.bincount(cells[finite], weights=counts[finite], minlength=size)
+    delay_sum = np.bincount(cells[finite], weights=delay[finite] * counts[finite].astype(float), minlength=size)
+    # LUNA stores arrival-time differences in 100 fs ticks and ToT in ns.
+    mean = np.divide(delay_sum * 1e-4, supported, out=np.full(size, np.nan), where=supported > 0)
+    return TimewalkGrid(x_axis * TPX3_TOT_BIN_NS, y_axis * TPX3_TOT_BIN_NS,
+                        mean.reshape(shape), samples.reshape(shape))
 
 
 def inspect_hdf5(path, stopping):

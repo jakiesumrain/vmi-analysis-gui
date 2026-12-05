@@ -6,7 +6,8 @@ from unittest.mock import patch
 import h5py
 import numpy as np
 
-from vmi_analysis.hdf5_details import inspect_hdf5
+from vmi_analysis.gui.panels.hdf5_details import timewalk_figure
+from vmi_analysis.hdf5_details import inspect_hdf5, read_timewalk_grid
 
 
 class Hdf5DetailsTests(unittest.TestCase):
@@ -33,3 +34,41 @@ class Hdf5DetailsTests(unittest.TestCase):
             self.assertIn("/nested/data  dataset  shape=(2, 3)", structure)
             self.assertIn("@label = 'example'", structure)
             self.assertIn("timestamp_ns: int64", structure)
+
+    def test_timewalk_grid_and_sample_filter(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "calibration.h5"
+            with h5py.File(path, "w") as file:
+                matrix = file.create_dataset("TimewalkMatrix", data=[
+                    [100, 500, 125_000, 25],
+                    [5, 550, -15_000, 50],
+                    [0, 525, 100_000, 50],
+                ])
+                matrix.attrs["col_names"] = np.array(
+                    [(b"Count",), (b"CToT",), (b"AverageDToA",), (b"ToT",)], dtype=[("inner", "S12")]
+                )
+            grid = read_timewalk_grid(path, lambda: False)
+            np.testing.assert_array_equal(grid.cluster_tot_ns, [500, 525, 550])
+            np.testing.assert_array_equal(grid.pixel_tot_ns, [25, 50])
+            np.testing.assert_array_equal(grid.samples, [[100, 0, 0], [0, 0, 5]])
+            np.testing.assert_allclose(grid.mean_dtoa_ns, [[12.5, np.nan, np.nan], [np.nan, np.nan, -1.5]])
+
+            figure = timewalk_figure(grid)
+            self.assertEqual(figure.data[0].z[0, 0], 12.5)
+            self.assertTrue(np.isnan(figure.data[0].z[1, 2]))
+            self.assertEqual(figure.data[1].customdata[1, 2], 5)
+            self.assertAlmostEqual(figure.data[1].z[1, 2], np.log10(5))
+            self.assertEqual(timewalk_figure(grid, minimum=5).data[0].z[1, 2], -1.5)
+            self.assertEqual(figure.layout.xaxis.matches, "x2")
+            self.assertEqual(figure.layout.yaxis2.matches, "y")
+
+    def test_files_without_populated_timewalk_data(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "dump.h5"
+            with h5py.File(path, "w"):
+                pass
+            self.assertIsNone(read_timewalk_grid(path, lambda: False))
+            with h5py.File(path, "a") as file:
+                matrix = file.create_dataset("TimewalkMatrix", data=[[500, 25, 10000, 0]])
+                matrix.attrs["col_names"] = [b"CToT", b"ToT", b"AverageDToA", b"Count"]
+            self.assertIsNone(read_timewalk_grid(path, lambda: False))
