@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -522,7 +523,7 @@ class AgentPanelTests(unittest.TestCase):
             self.assertEqual(stage.value, ion_luna.CORRECT)
             self.assertEqual(self.account.settings["ion_luna.correction_input"], str(source))
 
-    def test_calibration_stage_reruns_in_calibration_mode_and_stays_out_of_science_handoffs(self):
+    def test_calibration_stage_opens_in_dump_and_stays_out_of_science_handoffs(self):
         raw = self.datasets / "calibration.tpx3"
         raw.touch()
         workflow, _ = self.registry.prepare(self.jobs, "tpx3_timewalk_calibration", {
@@ -558,18 +559,22 @@ class AgentPanelTests(unittest.TestCase):
                                 if element._props.get("label") == "LUNA HDF5 file or acquisition collection")
                 self.assertEqual(selected.value, str(science_path))
 
-        client = Client(ui.page("/_test_calibration_rerun"))
+        client = Client(ui.page("/_test_calibration_dump_form"))
         self.addCleanup(client.delete)
         with (client, patch.object(ui, "button", button), patch.object(shared, "workspace_timer"),
               patch.object(self.jobs, "submit", side_effect=lambda job: job) as submit):
             ion_luna.build(self.jobs)
             stage = next(element for element in client.elements.values()
-                         if isinstance(element, ui.toggle) and ion_luna.CALIBRATE in element.options)
-            self.assertEqual(stage.value, ion_luna.CALIBRATE)
+                         if isinstance(element, ui.toggle) and ion_luna.DUMP in element.options)
+            self.assertEqual(list(stage.options), [ion_luna.DUMP, ion_luna.CORRECT])
+            self.assertEqual(stage.value, ion_luna.DUMP)
+            self.assertEqual(self.account.settings["ion_luna.input"], str(raw))
+            self.assertEqual(self.account.settings["ion_luna.output"], str(self.workspace / "master.h5"))
             buttons["Run"]()
             rerun = submit.call_args.args[0]
-            self.assertEqual(rerun.cmd, calibration.cmd)
-            self.assertTrue(rerun.extra["timewalk_calibration"])
+            self.assertIn("--split-acquisitions", rerun.cmd)
+            self.assertIn("--calculate-timewalk-statistics", rerun.cmd)
+            self.assertNotIn("--timewalk-calibration", rerun.cmd)
 
     def test_discovery_exposes_typed_inputs_and_rejects_internal_builder_options(self):
         spectrum = self.registry.describe("ion_tof")
@@ -1241,6 +1246,46 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(failed.status, "failed")
         self.assertEqual([stage.status for stage in failed.stages], ["done", "failed", "cancelled", "cancelled"])
 
+    def test_timewalk_skill_skips_recordings_with_restarts_and_keeps_the_seed_chain(self):
+        for name, clocks in (("first", (100, 200)), ("middle_restart", (100, 50)),
+                             ("last_valid", (200, 300)), ("last_restart", (300, 200, 100)),
+                             ("target_restart", (100, 50))):
+            recording = self.datasets / name
+            recording.mkdir()
+            for frame, clock in enumerate(clocks, 1):
+                trigger = (0x6F << 56) | (clock << 12) | (1 << 5)
+                (recording / f"frame_{frame}.tpx3").write_bytes(struct.pack("<qqddQ", frame, 0, 1, 2, trigger))
+
+        params = {
+            "recordings": [f"/datasets/{name}" for name in ("first", "middle_restart", "last_valid", "last_restart")],
+            "output": "/workspace/master.h5",
+            "skip_segmented": True,
+            "target": {"input": "/datasets/target_restart", "dump_output": "/workspace/target.h5"},
+        }
+        operation = "tpx3_timewalk_calibration"
+        workflow, summary = asyncio.run(self.registry.prepare_proposal(self.jobs, operation, params))
+        first, final, target, correction = workflow.stages
+        skipped = [{"input": "/datasets/middle_restart", "segments": 2},
+                   {"input": "/datasets/last_restart", "segments": 3}]
+        self.assertEqual(summary["Skipped recordings"], skipped)
+        self.assertEqual(first.result.extra["panel_form"]["input"], str(self.datasets / "first"))
+        self.assertEqual(final.result.extra["panel_form"]["input"], str(self.datasets / "last_valid"))
+        self.assertEqual(final.result.extra["panel_form"]["timewalk_file"], first.result.extra["output"])
+        self.assertEqual(target.result.extra["panel_form"]["timewalk_file"], str(self.workspace / "master.h5"))
+        self.assertIn("--split-acquisitions", target.cmd)
+        self.assertEqual(correction.result.extra["panel_form"]["correction_input"],
+                         str(self.workspace / "target.segments.json"))
+        reads = job_access(workflow).reads
+        self.assertTrue({self.datasets / name for name in ("first", "last_valid", "target_restart")} <= reads)
+        self.assertTrue(reads.isdisjoint(self.datasets / name for name in ("middle_restart", "last_restart")))
+        self.assertEqual(self.jobs.jobs(), [])
+        workflow.owner = self.account.name
+        self.jobs._jobs[workflow.id] = workflow
+        self.assertEqual(self.registry.status(self.jobs, workflow.id)["skipped_recordings"], skipped)
+
+        with self.assertRaisesRegex(ValueError, r"Skipped all.+last_restart \(3 segments\)"):
+            self.registry.prepare(self.jobs, operation, params | {"recordings": [item["input"] for item in skipped]})
+
     def test_workflow_reserves_the_future_collection_and_stops_after_dump_failure(self):
         (self.datasets / "sample.tpx3").touch()
         workflow, summary = self.registry.prepare(self.jobs, "ion_dump_to_tof", {
@@ -1438,6 +1483,45 @@ class AgentPanelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer available"):
             agent._attachment_reference(self.workspace / "deleted.h5", container=True)
 
+    def test_tpx3_dump_starts_the_clustering_skill_as_the_first_agent_message(self):
+        raw = self.datasets / "ion recording"
+        raw.mkdir()
+        request = AgentRequest(self.account.name, self.workspace, self.root / "agent",
+                               "https://example.test/v1", "test-model", "test-key")
+        client = Client(ui.page("/_test_tpx3_agent_skill"))
+        self.addCleanup(client.delete)
+        navigate = Mock()
+        clicks = {}
+        real_button = ui.button
+
+        def button(text="", **kwargs):
+            if text == "Ask Agent to tune clustering":
+                clicks[text] = kwargs["on_click"]
+            return real_button(text, **kwargs)
+
+        with (client, patch.object(agent.AGENTS, "current", return_value=None),
+              patch.object(agent.AGENTS, "connection", return_value=request),
+              patch.object(agent.AGENTS, "prompt_chat", return_value=SimpleNamespace(chat=None)) as submit,
+              patch.object(ui, "button", side_effect=button)):
+            with ui.dialog() as settings_dialog:
+                connection_settings = ui.expansion("Agent connection")
+            ask_agent = agent.build(self.jobs, registry=self.registry, navigate=navigate,
+                                    settings_dialog=settings_dialog, connection_settings=connection_settings,
+                                    history_navigation=ui.column())
+            ion_luna.build(self.jobs, ask_agent=ask_agent)
+            source = next(element for element in client.elements.values() if element._props.get("label") == "TPX3 input")
+            source.value = str(raw)
+            asyncio.run(clicks["Ask Agent to tune clustering"]())
+
+        navigate.assert_called_once_with("Agent")
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.args[0], self.account.name)
+        self.assertTrue(submit.call_args.args[1].startswith("/skill:tune-ion-clustering "))
+        self.assertEqual(submit.call_args.kwargs["attachments"], ("/datasets/ion recording",))
+        self.assertEqual(json.loads(submit.call_args.kwargs["model_context"].splitlines()[-1]),
+                         {"layout": "single", "tof-tdc-reference": "TDC1Rising", "prefixed": True})
+        self.assertFalse(self.jobs.jobs())
+
     def test_contextual_fit_stays_in_its_tab_and_submits_the_edited_bounds(self):
         data = self.datasets / "sample.h5"
         data.touch()
@@ -1449,11 +1533,13 @@ class AgentPanelTests(unittest.TestCase):
         jobs.jobs.return_value = []
         jobs.submit.side_effect = lambda job: job
 
-        session = Mock(id="session", status="ready")
-        session.chat = None
-        session.snapshot.return_value = {
-            "id": session.id, "status": "ready", "activity": "", "entries": [], "diagnostics": [],
-        }
+        request = AgentRequest(self.account.name, self.workspace, self.root / "agent",
+                               "https://example.test/v1", "test-model", "test-key")
+        session = AgentSession(request, None)
+        session.status = "ready"
+        session.prompt = Mock()
+        session.answer_panel_request = Mock()
+        session.take_panel_request = Mock(wraps=session.take_panel_request)
         page = ui.page("/_test_agent_view")
         origin, other = Client(page), Client(page)
         self.addCleanup(origin.delete)
@@ -1505,11 +1591,11 @@ class AgentPanelTests(unittest.TestCase):
             context = session.prompt.call_args.kwargs["model_context"]
             view_id = json.loads(context.splitlines()[-1])["view_id"]
             session.status = "running"
-            session.snapshot.return_value["status"] = "running"
-            session.panel_request.return_value = ("draft", {
-                "action": "propose", "operation": "ion_tof_fit", "view_id": view_id,
-                "parameters": {"gate_job_id": "different-run", "region_ns": [3, 7]},
-            })
+            session.handle_record({"type": "extension_ui_request", "id": "draft", "method": "input",
+                                   "title": PANEL_REQUEST_TITLE, "placeholder": json.dumps({
+                                       "action": "propose", "operation": "ion_tof_fit", "view_id": view_id,
+                                       "parameters": {"gate_job_id": "different-run", "region_ns": [3, 7]},
+                                   })})
 
             with other:
                 asyncio.run(other_timers["refresh_panel"]())

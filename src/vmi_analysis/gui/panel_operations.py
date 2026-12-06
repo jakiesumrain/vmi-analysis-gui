@@ -8,7 +8,7 @@ from .agent_panels import PanelOperation, PanelRegistry, boolean, number
 from .analysis_runs import operation as python_analysis_operation
 from .jobs import Job, Stage
 from .panels import (accumulate, binning, calibration, centroid, circularize, dark, gmd_map,
-                     ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes, pes_julia,
+                     ion_clustering_review, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes, pes_julia,
                      shot_pairing, tof_energy_covariance)
 
 
@@ -87,4 +87,6 @@ def build_registry():
         "ion_dump_to_tof", workflow, partial(_dump_to_tof, registry),
         (DUMP_TO_TOF,), workflow_panels=(ion_luna.JOB_NAME, ion_tof.JOB_NAME),
     ))
+    for operation in ion_clustering_review.operations(registry):
+        registry.register(operation)
     return registry

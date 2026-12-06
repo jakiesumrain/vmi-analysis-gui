@@ -472,17 +472,21 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
 .vmi-agent-connection {
   padding: var(--vmi-space-2);
 }
-.vmi-agent-notice,
-.vmi-agent-workflow {
+.vmi-agent-notice {
   max-width: var(--vmi-agent-measure);
   margin-inline: auto;
+  margin-top: var(--vmi-space-3);
 }
-.vmi-agent-notice { margin-top: var(--vmi-space-3); }
+.vmi-agent-entries,
+.vmi-agent-approval,
+.vmi-agent-workflow,
+.vmi-agent-composer {
+  max-width: var(--vmi-agent-reading-measure);
+  margin-inline: auto;
+}
 .vmi-agent-timeline { flex: 1 0 auto; }
 .vmi-agent-entries {
   flex: 1 0 auto;
-  max-width: var(--vmi-agent-reading-measure);
-  margin-inline: auto;
   padding-block: var(--vmi-space-5);
   gap: var(--vmi-space-2);
 }
@@ -540,11 +544,6 @@ html:has(.vmi-agent-page) { overflow-anchor: none; }
   box-shadow: var(--vmi-shadow-2);
 }
 .vmi-agent-latest[hidden] { display: none !important; }
-.vmi-agent-approval,
-.vmi-agent-composer {
-  max-width: var(--vmi-agent-reading-measure);
-  margin-inline: auto;
-}
 .vmi-agent-approval { margin-bottom: var(--vmi-space-3); }
 .vmi-agent-approval-card.vmi-panel {
   border-radius: var(--vmi-agent-surface-radius);

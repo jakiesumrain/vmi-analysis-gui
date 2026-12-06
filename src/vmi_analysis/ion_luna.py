@@ -270,12 +270,23 @@ def apply_timewalk(source, output, options, *, windows, log=None):
         publish_result(command, pending, output, windows=windows, log=log)
 
 
-def acquisition_boundaries(paths):
+def acquisition_boundaries(paths, *, stopping=None):
     if not paths:
         raise ValueError("No TPX3 frames to process.")
-    timing = [read_timing(path) for path in paths]
+    timing = []
+    for path in paths:
+        if stopping is not None and stopping():
+            raise RuntimeError("The acquisition scan was stopped.")
+        timing.append(read_timing(path))
     wall = np.array([row[0] for row in timing], dtype=np.int64)
     return [0, *acquisition_splits(wall, np.array([row[1] for row in timing])), len(paths)], wall
+
+
+def calibration_segment_count(paths, numbered_paths, *, stopping=None):
+    if numbered_paths is None and len(paths) > 1:
+        raise ValueError("Timewalk calibration requires frame numbers in prefixed input filenames.")
+    boundaries, _ = acquisition_boundaries(numbered_paths or paths, stopping=stopping)
+    return len(boundaries) - 1
 
 
 def dump_acquisitions(paths, output, matrix, values, options, *, windows):
@@ -392,12 +403,8 @@ def main(argv=None):
         if options.timewalk_calibration:
             if not options.calculate_timewalk_statistics or options.split_acquisitions:
                 raise ValueError("Timewalk calibration requires statistics calculation and a single HDF5 output.")
-            if metadata is not None:
-                if numbered_paths is None and len(paths) > 1:
-                    raise ValueError("Timewalk calibration requires frame numbers in prefixed input filenames.")
-                boundaries, _ = acquisition_boundaries(numbered_paths or paths)
-                if len(boundaries) > 2:
-                    raise ValueError("A calibration recording has an acquisition restart. Select an uninterrupted recording.")
+            if metadata is not None and calibration_segment_count(paths, numbered_paths) > 1:
+                raise ValueError("A calibration recording has an acquisition restart. Select an uninterrupted recording.")
         if options.split_acquisitions:
             if metadata is None or options.layout not in (None, "single"):
                 raise ValueError("Acquisition splitting requires single-chip data with a 32-byte acquisition prefix.")

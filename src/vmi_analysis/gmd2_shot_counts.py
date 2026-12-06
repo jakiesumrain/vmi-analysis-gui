@@ -56,7 +56,7 @@ def validate_tof_range(tof_min, tof_max):
         raise ValueError("Ion TOF maximum must be at least the minimum.")
 
 
-def _ion_frames(dump, metadata, sources, *, tof_min=None, tof_max=None):
+def _ion_frames(dump, metadata, sources, *, tof_min=None, tof_max=None, reference=DEFAULT_REFERENCE):
     frames = {}
     gated = tof_min is not None or tof_max is not None
     # Leave room for floating-point rounding when converting detector ticks to ns.
@@ -73,9 +73,9 @@ def _ion_frames(dump, metadata, sources, *, tof_min=None, tof_max=None):
         if not all(numbers) or np.any(entries["timestamp_ns"][1:] <= entries["timestamp_ns"][:-1]):
             raise ValueError("Ion metadata needs frame-numbered files in acquisition order.")
         with h5py.File(ion_path, "r") as file:
-            triggers = _trigger_times(file, DEFAULT_REFERENCE)
+            triggers = _trigger_times(file, reference)
             if len(entries) != len(triggers):
-                raise ValueError(f"{ion_path.name} has a different number of TDC1 rising triggers and metadata frames.")
+                raise ValueError(f"{ion_path.name} has a different number of {reference} triggers and metadata frames.")
             counts = {source: np.zeros(len(triggers), dtype=np.int64) for source in sources}
             for source, totals in counts.items():
                 dataset, field = ARRIVALS[source]
@@ -126,12 +126,12 @@ def _electron_frames(checkpoint, keys):
     return {key: count_by_shot.get(shot) for key, shot in matched.items()}
 
 
-def count_triples(pairing, dump, metadata, checkpoint, source, *, tof_min=None, tof_max=None):
+def count_paired_ions(pairing, dump, metadata, source, *, tof_min=None, tof_max=None, reference=DEFAULT_REFERENCE):
     validate_tof_range(tof_min, tof_max)
     if dump.suffix.lower() != ".json" and metadata is None:
         raise ValueError("Choose the matching acquisition metadata for a standalone LUNA HDF5 dump.")
     rows = _paired_rows(pairing)
-    ions = _ion_frames(dump, metadata, SOURCES[source], tof_min=tof_min, tof_max=tof_max)
+    ions = _ion_frames(dump, metadata, SOURCES[source], tof_min=tof_min, tof_max=tof_max, reference=reference)
     for row in rows:
         ion, gmd_source = ions.get(row["ion_frame"]), ions.get(row["gmd2_source_frame"])
         if (ion is None or gmd_source is None or ion[0] != gmd_source[0]
@@ -139,12 +139,33 @@ def count_triples(pairing, dump, metadata, checkpoint, source, *, tof_min=None, 
             raise ValueError(f"Ion frame {row['ion_frame']} has no matching frame and GMD2 reading in the dump metadata.")
         row.update(ion[2])
         row["gmd2_na"] = gmd_source[1]
+    return rows
+
+
+def count_triples(pairing, dump, metadata, checkpoint, source, *, tof_min=None, tof_max=None):
+    rows = count_paired_ions(pairing, dump, metadata, source, tof_min=tof_min, tof_max=tof_max)
     electrons = _electron_frames(checkpoint, {_camera_key(row) for row in rows})
     for row in rows:
         row["electrons"] = electrons[_camera_key(row)]
     if all(row["electrons"] is None for row in rows):
         raise ValueError("None of the paired camera frames was successfully centroided.")
     return rows
+
+
+def log_power_fit(gmd2, count):
+    """Fit positive populations and return the log amplitude and exponent."""
+    log_x = np.log(gmd2)
+    if log_x.size < 2 or log_x.min() == log_x.max():
+        raise ValueError("Fit needs two distinct positive GMD2 readings with positive counts.")
+    exponent, log_amplitude = np.polyfit(log_x, np.log(count), 1)
+    return float(log_amplitude), float(exponent)
+
+
+def power_amplitude(log_amplitude):
+    """Return the amplitude when it can be represented as a positive finite float."""
+    with np.errstate(over="ignore", under="ignore"):
+        amplitude = float(np.exp(log_amplitude))
+    return amplitude if 0 < amplitude < np.inf else None
 
 
 def main():

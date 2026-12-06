@@ -508,6 +508,7 @@ class JobView:
         self._console_head = None
         self._console_open = False
         self._console_opened_for_job = False
+        self._console_auto_open = True
         self._results_placeholder = None
         self._interval = interval
 
@@ -553,8 +554,9 @@ class JobView:
         self.action_button.props("color=negative" if active else "color=primary")
         self.action_button.set_enabled(not stopping)
 
-    def place_console(self, title: str = "Console") -> None:
+    def place_console(self, title: str = "Console", *, monitor=True, auto_open=True) -> None:
         """Create the collapsible log console and results area; call at panel bottom."""
+        self._console_auto_open = auto_open
         with ui.column().classes("vmi-console w-full gap-2"):
             head = ui.row().classes(
                 "vmi-console-head w-full items-center gap-2 no-wrap")
@@ -574,7 +576,8 @@ class JobView:
             self.results = ui.column().classes("w-full gap-4 vmi-results")
         self._reset_results()
         self._sync_console()
-        shared.workspace_timer(self._interval, self.refresh)
+        if monitor:
+            shared.workspace_timer(self._interval, self.refresh)
         self.refresh(restore_finished=True)
 
     def toggle_console(self) -> None:
@@ -693,7 +696,7 @@ class JobView:
                 "cancelled": "Cancelled",
             }.get(j.status, "Output appears here after a run.")
         running = j.status == "running"
-        if not self._console_opened_for_job and (running or j.status in ("done", "failed", "cancelled")):
+        if self._console_auto_open and not self._console_opened_for_job and (running or j.status in TERMINAL):
             self._console_opened_for_job = True
             self.open_console()
         if self.spinner is not None:

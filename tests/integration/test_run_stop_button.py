@@ -22,7 +22,7 @@ def wait_for(predicate, timeout=8):
 
 
 class ButtonFixture(unittest.TestCase):
-    def make_view(self, manager, on_run, job_name="Centroiding", label="Run", results_builder=None):
+    def make_view(self, manager, on_run, job_name="Centroiding", label="Run", results_builder=None, *, console_auto_open=True):
         callbacks = []
         def button(text="Run", **kwargs):
             callbacks.append(kwargs["on_click"])
@@ -32,7 +32,7 @@ class ButtonFixture(unittest.TestCase):
         with client, patch.object(theme, "run_button", button):
             view = JobView(manager, job_name=job_name, results_builder=results_builder)
             view.run_button(label, on_click=on_run)
-            view.place_console()
+            view.place_console(auto_open=console_auto_open)
         return view, callbacks[0]
 
 
@@ -62,6 +62,22 @@ class RunStopButtonTests(ButtonFixture):
         self.assertFalse(view.log.visible)
         view.attach(Job(name="Centroiding", status="running"))
         self.assertTrue(view.log.visible)
+
+    def test_console_with_auto_open_disabled_stays_collapsed_until_expanded(self):
+        view, _ = self.make_view(self.manager, Mock(), console_auto_open=False)
+        job = Job(name="Centroiding", status="running")
+        view.attach(job)
+        self.assertFalse(view.log.visible)
+        job.status = "done"
+        view.refresh()
+        self.assertFalse(view.log.visible)
+
+        view.toggle_console()
+        view.refresh()
+        self.assertTrue(view.log.visible)
+        view.toggle_console()
+        view.refresh()
+        self.assertFalse(view.log.visible)
 
     def test_run_stop_stopping_and_restart_use_one_button(self):
         run = Mock()

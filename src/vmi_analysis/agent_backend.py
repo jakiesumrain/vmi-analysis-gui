@@ -44,6 +44,20 @@ SLASH_CONTROLS = {
     "session": ("get_session_stats", "Show session statistics"),
 }
 PANEL_EXTENSION = files("vmi_analysis.gui.assets") / "agent_panels.js"
+SKILL_RESOURCES = files("vmi_analysis") / "agent_skills"
+CLUSTERING_SKILL = SKILL_RESOURCES / "tune-ion-clustering"
+
+
+def install_bundled_skills(config_dir: Path) -> None:
+    """Install the workbench skills for this Pi session."""
+    for skill, resources in (
+        (CLUSTERING_SKILL, ("SKILL.md", "references/review.md", "scripts/review.py")),
+        (SKILL_RESOURCES / "calibrate-tpx3-timewalk", ("SKILL.md",)),
+    ):
+        for relative in resources:
+            destination = config_dir / "skills" / skill.name / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(skill.joinpath(*relative.split("/")).read_bytes())
 
 
 @dataclass(frozen=True)
@@ -342,7 +356,7 @@ class AgentSession:
         self.created = time.time()
         self.history = history
         self.chat = chat
-        self.entries = deque(history.entries(chat) if chat is not None else (), maxlen=1000)
+        self.entries = history.entries(chat) if chat is not None else []
         self.diagnostics = deque(maxlen=500)
         self.process: subprocess.Popen | None = None
         self.config_dir = request.config_root / self.id
@@ -380,6 +394,7 @@ class AgentSession:
     def start(self) -> "AgentSession":
         try:
             write_models_config(self.config_dir, self.request)
+            install_bundled_skills(self.config_dir)
             process = self.launcher.launch(self.request, self.config_dir, self.id)
             self.request = replace(self.request, api_key="")
             with self._lock:
@@ -412,17 +427,16 @@ class AgentSession:
         text = str(value)
         return text.replace(self._api_key, "[redacted]") if self._api_key else text
 
-    def _append(self, kind: str, text: str = "", detail: str = "") -> None:
+    def _append(self, kind: str, text: str = "", detail: str = "", **fields) -> None:
         with self._lock:
             self.entries.append({"kind": kind, "text": self._redact(text),
-                                 "detail": self._redact(detail)})
+                                 "detail": self._redact(detail), **fields})
             if kind != "assistant":
                 self._assistant_index = None
 
     def _append_assistant(self, delta: str) -> None:
         with self._lock:
-            if (self._assistant_index is None or self._assistant_index >= len(self.entries)
-                    or len(self.entries) == self.entries.maxlen):
+            if self._assistant_index is None or self._assistant_index >= len(self.entries):
                 self.entries.append({"kind": "assistant", "text": "", "detail": ""})
                 self._assistant_index = len(self.entries) - 1
             entry = self.entries[self._assistant_index]
@@ -568,6 +582,20 @@ class AgentSession:
             request = self._panel_requests.pop(key, None)
             return (request is not None and self.running and request[1] > self.clock()
                     and not self._stop_requested.is_set())
+
+    def record_approval(self, key, title):
+        with self._lock:
+            if self.panel_request() is None or key not in self._panel_requests:
+                return None
+            entry_id = f"{self.id}:{key}"
+            if not any(entry.get("approval_id") == entry_id for entry in self.entries):
+                self.record_timeline("approval", title, approval_id=entry_id)
+            return entry_id
+
+    def record_timeline(self, kind, text, detail="", **fields):
+        with self._lock:
+            self._append(kind, text, detail, **fields)
+            self._save_transcript()
 
     def answer_panel_request(self, key, value):
         with self._lock:
@@ -737,7 +765,7 @@ class AgentSession:
         if self.chat is None:
             return
         try:
-            entries = [dict(entry, text=self._redact(entry["text"]), detail=self._redact(entry["detail"]))
+            entries = [dict(entry, text=self._redact(entry["text"]), detail=self._redact(entry.get("detail", "")))
                        for entry in self.entries]
             self.chat = self.history.save_entries(self.chat, entries)
         except OSError:
@@ -957,6 +985,27 @@ class AgentManager:
     def current(self, owner: str) -> AgentSession | None:
         with self._lock:
             return self._sessions.get(owner)
+
+    def record_run_result(self, session, job_id, title, status, images):
+        """Append a worker's result to its originating chat, even after switching chats."""
+        owner = session.request.owner
+        fields = {"job_id": job_id, "status": status, "images": images}
+        with self._owner_lock(owner):
+            current = self.current(owner)
+            if session is current or (current is not None and current.chat is not None and session.chat is not None
+                                      and current.chat.id == session.chat.id):
+                current.record_timeline("run_result", title, **fields)
+            elif session.chat is not None:
+                try:
+                    chat = session.history.chat(session.chat.id)
+                    entries = session.history.entries(chat)
+                    entries.append({"kind": "run_result", "text": title, "detail": "", **fields})
+                    session.history.save_entries(chat, entries)
+                except (OSError, ValueError):
+                    # A detached run can finish after its archived chat has been deleted.
+                    return
+            else:
+                session.record_timeline("run_result", title, **fields)
 
     def set_archived(self, owner, history, *, chat_id=None, project_id=None, archived):
         with self._owner_lock(owner):

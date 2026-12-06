@@ -57,6 +57,44 @@ class AgentHistoryTests(TestCase):
             self.history.create_project("Outside", self.root)
         self.assertFalse(self.history.session_dir(chat).is_relative_to(self.workspace))
 
+    def test_workflow_events_persist_in_conversation_order_across_chat_switches(self):
+        manager = AgentManager()
+        with patch.object(AgentSession, "start", autospec=True, side_effect=lambda session: session):
+            original = manager.start(self.request, shared_mode=True, history=self.history)
+            original._append("user", "Compare both settings")
+            original.status = "running"
+            original._panel_requests["first"] = ({"action": "propose"}, float("inf"))
+            approval_id = original.record_approval("first", "First diagnostic")
+            self.assertEqual(original.record_approval("first", "First diagnostic"), approval_id)
+            self.assertTrue(original.take_panel_request("first"))
+            original.record_timeline("approval_decision", "Approved first diagnostic")
+            original.record_timeline("run", "First diagnostic", job_id="11111111")
+            original._append_assistant("The first run has started.")
+            images = [{"path": str(self.workspace / "first.png"), "label": "Flash candidates"}]
+            manager.record_run_result(original, "11111111", "First diagnostic", "done", images)
+            original._append_assistant("Here is the first plot.")
+            original._panel_requests["second"] = ({"action": "propose"}, float("inf"))
+            original.record_approval("second", "Second diagnostic")
+            original.record_timeline("run", "Second diagnostic", job_id="22222222")
+            original.handle_record({"type": "agent_settled"})
+            manager.stop("alice")
+            other = manager.start(self.request, shared_mode=True, history=self.history)
+            other.record_timeline("user", "A different dataset")
+            manager.record_run_result(original, "22222222", "Second diagnostic", "done", [])
+            self.assertEqual([entry["kind"] for entry in other.snapshot()["entries"]], ["user"])
+            manager.stop("alice")
+            reopened = manager.start(self.request, shared_mode=True, history=self.history, chat_id=original.chat.id)
+            reopened.record_timeline("user", "Continue here")
+            manager.record_run_result(original, "33333333", "A late result", "done", [])
+            entries = reopened.snapshot()["entries"]
+            self.assertEqual([entry["kind"] for entry in entries], [
+                "user", "approval", "approval_decision", "run", "assistant", "run_result", "assistant",
+                "approval", "run", "run_result", "user", "run_result",
+            ])
+            self.assertEqual(entries[5]["images"], images)
+            self.assertEqual(self.history.entries(reopened.chat), entries)
+            self.assertIsNone(reopened.panel_request())
+
     def test_one_connection_starts_and_resumes_chats_in_different_projects(self):
         manager = AgentManager()
         supplied_keys = []

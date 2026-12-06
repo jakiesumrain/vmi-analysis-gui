@@ -450,6 +450,7 @@ Save a separate Trig Calibration session for applied processing, the
 selected band, masks, and fitted rings.
 
 \subsection{Run a panel with the Agent}
+\label{sec:agent}
 
 Open \emph{Settings} and expand \emph{Agent connection}. Enter the model endpoint,
 model ID, API format, and API key. Choose \emph{Connect provider}.
@@ -468,6 +469,15 @@ review the selection in that panel. In Trig Calibration, inspect the fitted
 ridge and residuals, then choose \emph{Accept ring} to append the fit to the
 selected extracted \code{.txt} calibration file. TPX3 Dump supports reviewed
 timewalk correction of an HDF5 file or acquisition collection.
+
+Agent chat shows messages, approvals, and workflow results in time order.
+Earlier results stay in the chat when you approve a later step. Expand
+\emph{Workflow console} to read its log. It starts collapsed in Agent chat.
+
+A skill gives the Agent instructions for a workflow. Send a full skill
+command as the first message if you know its name. The \code{/skill}
+suggestions appear after the first message starts Pi, the Agent runtime.
+See Section~\ref{sec:tpx3dump} for the TPX3 skills.
 
 In Ion momenta, the result view's \emph{Ask Agent} controls apply or clear
 position and TOF gates, fit the current position-filtered spectrum, append
@@ -500,6 +510,7 @@ read fitted Gaussian centers and FWHMs from a saved fit. A histogram bin
 center and a fitted peak center are different measurements.
 
 \subsection{Run a Python analysis with the Agent}
+\label{sec:agent-analysis}
 
 Ask the Agent to draft a Python script and propose it as a Python analysis.
 Read the script, inputs, and parameters in the review before choosing
@@ -843,10 +854,41 @@ Check each panel for its output paths. Some tools use workspace defaults.
 \section{Panel reference}
 \label{sec:panels}
 
-This section documents every panel in tab order. Each subsection gives the
-panel's purpose and the command-line module it launches, a table of every
-input field in user-interface order, the buttons and controls, what the
-results and log show, the output files, and panel-specific pitfalls.
+Use these links to find a panel from its sidebar group.
+
+\begin{description}[leftmargin=0pt,style=nextline]
+  \item[Electron / Acquire]
+    \hyperref[sec:gmdmap]{GMD Map} links shots to pulse energy.
+    \hyperref[sec:movie]{Movie} previews camera frames.
+    \hyperref[sec:dark]{Dark Frame} measures the camera background.
+    \hyperref[sec:accumulate]{Accumulate} combines camera images.
+  \item[Electron / Analyze]
+    \hyperref[sec:centroiding]{Centroiding} finds electron hit positions.
+    \hyperref[sec:binning]{Binning} builds weighted histograms.
+    \hyperref[sec:trigcal]{Trig Calibration} fits calibration rings.
+    \hyperref[sec:circularize]{Circularize} corrects detector distortion.
+    \hyperref[sec:pes]{PES} calculates photoelectron spectra with PyAbel or
+    Julia pBASEX.
+  \item[Ion]
+    \hyperref[sec:tpx3dump]{TPX3 Dump} converts raw detector files and applies
+    timewalk correction.
+    \hyperref[sec:ion-tof]{Ion TOF} plots and fits arrival times.
+    \hyperref[sec:shot-pairing]{Ion--Electron Shot Pairing} matches shots and
+    their GMD2 readings.
+    \hyperref[sec:tof-electron-covariance]{TOF--Electron Covariance} compares
+    ion and electron signals across a delay scan.
+    \hyperref[sec:ion-momenta]{Ion momenta} reconstructs ion momentum.
+    \hyperref[sec:ion-pipeline]{Ion Pipeline} measures peak yields across a
+    delay scan.
+    \hyperref[sec:ion-live]{Live TPX3} shows the live detector preview.
+  \item[Ion / Fallback]
+    \hyperref[sec:ion-fallback]{TPX3 Dump (fallback), Ion TOF (fallback), and
+    Ion Pipeline (fallback)} run with the standalone decoder.
+  \item[Agent]
+    \hyperref[sec:agent]{Agent} prepares panel runs for your review.
+    \hyperref[sec:agent-analysis]{Analysis runs} lets you review scripts and
+    reuse approved analyses.
+\end{description}
 
 Field tables use these columns: \emph{Field} (the verbatim label),
 \code{Type and default} (widget kind and the value on a fresh installation),
@@ -2424,14 +2466,11 @@ cluster arrival times and preserves the TDC events.
 \emph{Strip 32-byte acquisition prefix} is on by default for single-chip
 recordings with a timestamp and GMD prefix. The panel reads the prefix,
 adds Serval chunk headers to temporary copies of the raw packets, and passes
-the copies to LUNA. The panel sorts files with a \code{frame\_<number>}
-suffix by numeric frame number. Prefixed files without frame numbers use
-acquisition timestamp order. The original files stay intact. The panel writes
-\code{<output-stem>\_metadata.h5} beside the LUNA output before LUNA starts.
-Its \code{/frames} dataset has one row per source file in the same order.
-Each row contains the original
-filename, the timestamp in integer nanoseconds since the Unix epoch,
-\code{gmd1}, and \code{gmd2}. Ties follow filename order.
+the copies to LUNA. For a prefixed dump, use file names ending in
+\code{frame\_<number>.tpx3}. The panel sorts them by frame number and keeps
+the original files. The metadata HDF5 stores one \code{/frames} row per
+source file. Each row has the original file name, the acquisition timestamp
+in integer nanoseconds from the Unix epoch, \code{gmd1}, and \code{gmd2}.
 Leave the option clear for a standard Serval export.
 
 For prefixed recordings, the panel detects acquisition restarts from backward
@@ -2439,29 +2478,65 @@ TDC timestamps and acquisition timestamps. It processes each detected segment
 as a separate LUNA stream to prevent incorrect hit-to-trigger pairing across
 a clock reset. A long acquisition gap alone does not require a split.
 Each segment has a separate data HDF5 and metadata HDF5 file. The
-\code{.segments.json} collection records their paths and the split reasons.
-The segments still represent the same experimental condition. Use
-\emph{Use latest dump} in Ion TOF to load the collection.
+\code{.segments.json} collection records their paths and the split reasons,
+even for a single segment. The segments share the same experimental condition.
+Choose \emph{Use latest dump from TPX3 Dump} in Ion TOF to load the collection.
 
 Expand \emph{Inspect HDF5 files} below the console to inspect a saved file.
-Completed jobs provide \emph{Inspect output} and, when acquisition metadata
-is available, \emph{Inspect metadata} shortcuts. The
+Use \emph{Inspect segment} with its segment number for a collection, or
+\emph{Inspect output} for a standalone HDF5. If the standalone output has
+acquisition metadata, use \emph{Inspect metadata} to open it. The
 summary shows counts, time spans, and statistics for recognized datasets.
 Expand \emph{HDF5 structure} for groups, dataset shapes and data types,
 compound fields, and attributes. The inspection reads the file without
 changing it.
 
+\paragraph{Read the timewalk plots.}
+Timewalk is the change in measured arrival time with signal size. Time over
+threshold (ToT) measures how long a signal stays above the detector threshold.
+Inspect a data HDF5 with timewalk statistics to see these plots.
+\begin{description}[leftmargin=0pt,style=nextline]
+  \item[Timewalk matrix and sample count]
+    The horizontal axis is cluster ToT. The vertical axis is pixel ToT.
+    The matrix color shows the mean arrival-time difference in each bin.
+    The sample-count color shows how many hits contributed to that bin.
+    Use \emph{Minimum samples per bin} to hide sparse bins in the matrix.
+    The sample-count plot still shows all populated bins on a log scale.
+  \item[Cluster ToT cutoff analysis]
+    Each line covers a band of pixel ToT. It plots the sample-weighted mean
+    timing difference against cluster ToT. The dashed line marks the preview
+    cutoff. Use the plot to find where the mean starts to stay stable.
+  \item[Timewalk correction curve (LUT)]
+    The saved lookup table (LUT) gives the time to subtract at each pixel ToT.
+    The preview curves use cutoffs 500 ns and 1,000 ns above the preview value.
+    At each pixel ToT, each populated cluster ToT bin at or above the curve's
+    cutoff gets equal weight. The bars show one standard error across the bin
+    means when the data support it. The preview uses the stored matrix range
+    and changes only the plots.
+\end{description}
+
+\paragraph{Tune ion clustering with the Agent.}
+Connect a model provider. In \emph{Dump TPX3}, select the recording and
+choose \emph{Ask Agent to tune clustering}. The skill carries the selected
+input, detector layout, trigger reference, and prefix setting into Agent chat.
+It asks about missing inputs and gives you intermediate plots for review.
+It compares how the time and space gaps split single flashes, merge replayed
+pairs, and change the ion yield fit against paired GMD2 readings.
+
 \subsubsection{Build a common timewalk calibration across recordings}
 \label{sec:timewalk-accumulation}
 
 \paragraph{Use the Agent.}
-Ask the Agent to build a master timewalk calibration from your recordings in
-the stated order. Give it a destination HDF5 and specify the input format
-and any shared dump options. Review the input, seed, and output for each
-stage, then approve the workflow. It keeps the intermediate HDF5 files and
-reports the master when complete. For prefixed input, a detected restart
-stops a calibration stage. For Serval input, select uninterrupted
-recordings yourself.
+Send \code{/skill:calibrate-tpx3-timewalk} in Agent chat to build a master
+timewalk calibration. Give the recordings in order, a destination HDF5,
+the input format, and any shared dump options. You can give one folder per
+recording. Place its TPX3 files directly in that folder. Review the input, seed,
+and output for each stage before approving. The workflow runs in TPX3 Dump,
+keeps the intermediate HDF5 files, and reports the master when complete.
+For prefixed input, the skill skips recordings with multiple segments and
+lists them with their segment counts in the review. The master uses the
+remaining recordings in their original order.
+For Serval input, select uninterrupted recordings yourself.
 To correct a separate target in the same workflow, also give the Agent
 the target input and an uncorrected dump path. The Agent presents the
 corrected output path for review. The target's LUT includes its own statistics.
@@ -2473,15 +2548,16 @@ Use recordings with consistent detector, readout, and clustering settings.
 The workflow below builds the master calibration from uninterrupted recordings.
 Recordings with acquisition restarts remain target datasets for analysis.
 
-\paragraph{Accumulate the master calibration.}
+\paragraph{Accumulate the master calibration manually.}
 \begin{enumerate}[leftmargin=*]
-  \item Choose \emph{Build timewalk calibration} in TPX3 Dump and select
-        the first uninterrupted recording.
+  \item Choose \emph{Dump TPX3} and select the first uninterrupted recording.
         Enable clustering and \emph{Calculate timewalk statistics}.
         Leave \emph{Seed with existing statistics HDF5 (optional)} blank.
-        Select a separate output, such as \code{calibration\_01.h5}, and run.
+        Choose an output such as \code{calibration\_01.h5}, and run.
+        For prefixed recordings, check that there is one segment in the
+        result and use that segment's data HDF5 as the calibration file.
   \item Select the next uninterrupted recording. Keep statistics calculation
-        enabled. Set the seed field to \code{calibration\_01.h5}.
+        enabled. Select the preceding calibration HDF5 in the seed field.
         Write a new output, such as \code{calibration\_02.h5}.
   \item Repeat for the remaining calibration recordings. Each run must use
         the preceding accumulated output as its seed. Include each recording
@@ -2501,9 +2577,10 @@ momenta select science dumps and corrected targets.
 
 \paragraph{Correct a target recording.}
 \begin{enumerate}[leftmargin=*]
-  \item Dump the target with \emph{Calculate timewalk statistics} enabled
-        and the master calibration selected as the seed.
-        Use a separate output path.
+  \item If the target is still raw TPX3 data, dump it with clustering and
+        \emph{Calculate timewalk statistics} enabled. To carry forward a
+        master calibration, select its HDF5 in the seed field. With the
+        seed field blank, the dump uses the target's own statistics.
   \item Open \emph{Apply timewalk correction}. Select that target dump in
         \emph{Statistics HDF5}, or leave the field blank to use the dump output.
         For segmented output, select the \code{.segments.json} collection.
@@ -2511,9 +2588,10 @@ momenta select science dumps and corrected targets.
         corrected output in Ion TOF. The panel preserves the uncorrected output.
 \end{enumerate}
 
-The correction command reads events and calibration statistics from the same
-input HDF5. It has no separate input for an external LUT.
-The seeded target dump puts both into one file. It also adds the target's
+The correction command reads pixel hits, clusters, and timewalk statistics
+from each input HDF5. An existing target dump can go straight to correction
+if all three datasets are present and nonempty in each segment. The seeded
+target dump puts the events and statistics in the same file and adds the target's
 statistics, so its LUT can differ from the master LUT.
 If the target already contributed to the master, this step adds its contribution
 again. This workflow does not apply one frozen LUT unchanged to every target.
@@ -2525,6 +2603,7 @@ Keep the master calibration unchanged and exclude these target outputs from
 the master accumulation sequence. A separate output path preserves the seed file.
 
 \subsection{Ion TOF}
+\label{sec:ion-tof}
 
 Open a LUNA HDF5 dump or a segmented acquisition collection
 (\code{.segments.json}). Choose an uncorrected or timewalk-corrected output,
@@ -2581,8 +2660,9 @@ The table shows acquisition gaps, zero-based camera rows, GMD2 source
 frames, and clock residuals. The first matched row is highlighted in each
 timeline. The run saves the shift, counting method, summary, and tables in
 \code{shot-pairing.json} in the workbench cache.
-To save a copy at a specific path, set \emph{Shot pairing report output}
-before running the panel.
+To save a copy at a specific path, set \emph{Shot pairing report output (.json)}
+before running the panel. A successful run replaces any file at that path.
+The workbench also keeps its cached report for downstream tools.
 
 To run this panel with the Agent, name both subfolders and specify a shift
 and counting method. You can also point the Agent to a completed Ion TOF
@@ -2630,6 +2710,7 @@ matched-shot counts, or read a cell by stage position, covariance controls,
 ion TOF, and electron energy.
 
 \subsection{Ion momenta}
+\label{sec:ion-momenta}
 
 Open a LUNA dump or acquisition collection, choose the event source and
 trigger reference, and plot detector positions and TOF. Drag on the
@@ -2657,6 +2738,7 @@ reconstruction. Enter any missing reference values before approving
 reconstruction.
 
 \subsection{Ion Pipeline}
+\label{sec:ion-pipeline}
 
 Select a dataset root with one subfolder per delay position and a writable
 output directory. Set the LUNA and trigger options, the number of parallel
@@ -2681,6 +2763,7 @@ scales. Delay-line position is in mm, with a displayed conversion of
 0.15 mm per ps.
 
 \subsection{Live TPX3 and fallback tools}
+\label{sec:ion-live}
 
 Install the optional receiver with \code{uv sync --extra live}. In local
 mode, enter the acquisition publisher address. On a shared server the
@@ -2692,10 +2775,12 @@ remain visible in the receiver's diagnostic counts. The Agent can inspect
 the current tab's live snapshot and propose starting, stopping, or resetting
 the preview. Approved start settings also appear in the Live TPX3 form.
 
-The \emph{Ion} $\rightarrow$ \emph{Fallback} group contains TPX3 Dump,
-Ion TOF, and Ion Pipeline variants for comparison with the standalone
-decoder. Use those panels manually and keep their outputs separate from
-LUNA results.
+\paragraph{Fallback tools.}\label{sec:ion-fallback}
+Open \emph{Ion} $\rightarrow$ \emph{Fallback} to use the standalone decoder.
+\emph{TPX3 Dump (fallback)} writes an HDF5 for \emph{Ion TOF (fallback)}.
+In the TOF panel, choose that file or use \emph{Use latest dump}.
+\emph{Ion Pipeline (fallback)} processes a delay scan with the same decoder.
+Run these panels manually and keep their outputs separate from LUNA results.
 
 \section{Output files}
 \label{sec:outputs}

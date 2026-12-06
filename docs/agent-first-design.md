@@ -28,6 +28,7 @@ The table describes the registered actions in the current application. The Agent
 | PES (PyAbel) | `pes`, `pes_fit`, `pes_shot_bootstrap` | Generate spectra and anisotropy from VMI images or a corrected checkpoint. Measure a uniform-grid bin, review a peak fit from **Ask Agent**, or bootstrap a completed checkpoint spectrum and optional fixed peak windows. |
 | PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks, estimate yield and β errors, and check how those errors change with the shot-bootstrap block length. Uncertainties and diagnostics inherit the fit's quadrant selection. Requires a local Julia environment. |
 | TPX3 Dump | `tpx3_dump`, `tpx3_timewalk`, `tpx3_timewalk_calibration` | Prepare a LUNA dump, correct a dump or collection, or build a master timewalk calibration from ordered recordings and optionally correct a separate target. |
+| TPX3 Dump (tune ion clustering) | `ion_clustering_sweep`, `ion_clustering_diagnostics` | Review a raw TOF gate and flash sample, run LUNA at several gaps, score pair replays, and compare paired-shot yield. Each diagnostic plot appears in its Agent workflow card. |
 | Ion TOF | `ion_tof`, `ion_tof_gate`, `ion_tof_fit` | Prepare spectra, GMD2 gating with optional per-shot weighting, and Gaussian fits. Inspect linked completed spectra and saved fits through registered measurements. |
 | Ion–Electron Shot Pairing | `shot_pairing` | Match ion and electron timestamps for one delay. Set `gmd_shift` and optionally `gmd_shift_by`, which defaults to ion frame numbers. Use `tof_gate_job_id` to reuse a shift from the same acquisition and count by saved ion row, as Ion TOF does. Read the counts, shift, and counting method with `measure` and empty parameters. |
 | TOF–Electron Covariance | `tof_energy_covariance` | On a local server, prepare a paired delay scan and generate a TOF × electron energy map for each delay. Get the HDF5 files with `status`. Use `measure` with empty parameters to list delays and matched-shot counts, or specify `delay_mm`, `controls` (`gmd` or `gmd_4d`), `tof_ns`, and `energy_ev` to read a cell and its bootstrap uncertainty. |
@@ -45,20 +46,46 @@ the same radial continuation and optional radial reassignment as image correctio
 successfully processed zero-hit shots. The NumPy output contains unweighted
 integer counts. See [Circularize in the user manual](manual.pdf).
 
-`tpx3_timewalk_calibration` takes the calibration recordings in the requested
-order and an output path for the master HDF5. It uses the same dump options
-for each recording. The review shows the exact seed and output for each
+Ion momenta reconstruction requires the detector geometry, ion mass, and
+zero-momentum TOF. Its optional higher-order coefficients default to zero.
+
+## Bundled skills
+
+Connect a model provider before sending a skill command. You can send the
+full `/skill:<name>` command as the first message. The `/skill` suggestions
+appear after the first message starts Pi, the Agent runtime.
+
+In **TPX3 Dump**, click **Ask Agent to tune clustering** to start
+`/skill:tune-ion-clustering` with the selected input and timing settings.
+Review the raw TOF gate and sample flashes before the sweep. The Agent uses
+the same sample to compare split rates and controlled pair merges. It can
+then compare fits of ion yield against GMD2 on the same paired shots.
+
+Send `/skill:calibrate-tpx3-timewalk` to build a master timewalk calibration
+or correct a target recording. Give the calibration files or folders in
+order. Each calibration folder can contain many TPX3 files directly inside
+it. The skill guides you through the TPX3 Dump plots if you need to choose a
+cluster ToT cutoff.
+
+The skill uses `tpx3_timewalk_calibration` to process the recordings in the
+requested order and write the master HDF5 to the chosen path. Before approval,
+it checks prefixed calibration recordings and lists any multi-segment inputs
+it skips. At least one uninterrupted recording must remain. It uses the same
+dump options for each recording. The review shows the seed and output for each
 stage. An optional target is dumped with the master as its seed and corrected
 using the LUT in that target dump, which includes the target's statistics.
-Individual calibration stages reopen in **Build timewalk calibration**. The
-**Use latest dump from TPX3 Dump** shortcuts select science dumps or
-corrected targets. Ion momenta reconstruction requires user-supplied detector
-geometry, ion mass, and zero-momentum TOF. Its optional higher-order
-coefficients default to zero.
+Individual calibration stages reopen in **Dump TPX3**, where you can inspect
+their output. Segmented targets are corrected one segment at a time. The
+**Use latest dump from TPX3 Dump** shortcuts select science dumps or corrected
+targets.
 
 ## Review and inspect a run
 
 The Agent presents an Ion TOF proposal. The user can check the input, trigger, bin width, and output before submitting.
+
+Workflow results stay in the chat in time order. A later approval appears
+after earlier results. Expand **Workflow console** on a result card to read
+the log. The console starts collapsed in Agent chat.
 
 ![Agent proposal for a raw-pixel Ion TOF run, showing resolved settings and approval controls](assets/agent-approval.jpg)
 
