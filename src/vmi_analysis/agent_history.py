@@ -191,8 +191,16 @@ class AgentHistory:
         except FileNotFoundError:
             return []
 
+    def entries_revision(self, chat):
+        try:
+            stat = _record_path(self.root / "transcripts", chat.id).stat()
+            return stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            return None
+
     def save_entries(self, chat, entries):
-        messages = [entry for entry in entries if entry["kind"] in ("user", "assistant") and entry["text"]]
+        messages = [entry for entry in entries if entry["kind"] in (
+            "user", "assistant", "approval", "approval_decision", "run", "run_result") and entry["text"]]
         if not messages:
             return chat
         _write_json(_record_path(self.root / "transcripts", chat.id), messages)

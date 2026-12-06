@@ -30,12 +30,17 @@ All source paths below are relative to [`src/vmi_analysis`](../src/vmi_analysis/
 
 The browser Agent panel talks to the Pi RPC process through `AgentSession`. The launcher appends the VMI Analysis Agent identity and workbench instructions to Pi's system prompt. `vmi_panel` exposes `describe`, `propose`, `status`, `wait`, `inspect`, and `measure`. Inspection uses a `PanelInspection` tied to one browser tab. Exact measurements require a supported completed run visible to the current account. See the [capability matrix](agent-first-design.md#agent-capabilities).
 
+`AgentSession` copies bundled skills into the session configuration before it
+starts Pi. A `SkillLaunch` can pass the selected panel input and settings as
+the first chat message. The TPX3 clustering and timewalk skills use registered
+panel operations and the same proposal review as other Agent jobs.
+
 ## Scientific handoffs
 
 - Circularize checkpoint export writes an integer NumPy histogram and a paired HDF5 file with corrected event coordinates, a complete processed-shot roster, and explicit histogram bin edges. PES → PBASEX uses the integer image for Poisson errors or the HDF5 checkpoint for shot-bootstrap errors.
 - PES → PyAbel can build its pooled image from the corrected HDF5 checkpoint. Its bootstrap subprocess uses the full shot roster and runs the selected PyAbel inversion for each resampled image. It stores event indices and observable draws on disk and returns pointwise and fixed-window estimates with their uncertainties.
 - PES → PBASEX is local-only. The Python runner launches Julia through the bridge script and links the selected PBASEX-Julia checkout into an environment under the GUI cache. A saved fit archive carries the FWHM windows and inversion settings for uncertainty analysis or a bootstrap block-length diagnostic.
-- The timewalk calibration workflow chains each LUNA statistics HDF5 into the next dump. It keeps the stage outputs and publishes the final master path. Optional target stages produce a separate seeded dump and corrected output. Ion TOF and Ion momenta select science dumps and corrected targets for their latest-dump shortcuts.
+- The timewalk skill scans prefixed calibration inputs for restarts before review. The operation reports skipped recordings and chains the accepted statistics HDF5 files in order. It keeps the stage outputs and publishes the final master path. Optional target stages produce a separate seeded dump and corrected output. Ion TOF and Ion momenta select science dumps and corrected targets for their latest-dump shortcuts.
 - TOF–Electron Covariance runs locally. Each delay uses a centroid checkpoint followed by a timestamp-matched covariance stage. The HDF5 archive stores both control modes, TOF and energy bin edges, bootstrap estimates, and matched shot arrays. The panel and Agent read the archives from the submitted job's output folder.
 
 The Agent's ordinary shell and file tools run inside its own session. A reviewed Python analysis takes a separate route through the queue and runs a saved script snapshot. The run record stores the script digest, input references and file metadata, parameters, runtime, logs, and outputs. A saved analysis form describes fields and result views for the approved script. The app renders those declarations with its own controls.
@@ -60,6 +65,11 @@ account's provider connection follows the user across chats. After a server
 restart, connect the provider again or start the GUI from the desktop client.
 A resumed chat uses the current account's mounts and requests fresh approval
 for any new panel proposal.
+
+`AgentHistory` keeps messages, approval decisions, and workflow result records
+in time order. While a job is available on the server, its chat card can show
+the workflow console and open stage results in their panels. Saved result
+records can also refer to plots on disk.
 
 Saved results and records also reopen from disk. A portable workflow restores
 form values. Save a Trig Calibration session separately to preserve rings,

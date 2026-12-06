@@ -20,9 +20,9 @@ from .. import shared, theme
 from ..agent_attachments import (IMAGE_SUFFIXES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_FILES, MAX_BATCH_BYTES,
                                  MAX_PROMPT_IMAGES, attachment_root, prompt_image)
 from ..agent_completion import path_completions
-from ..agent_panels import PanelInspection, PanelView, RunCapture
+from ..agent_panels import PanelInspection, PanelView, RunCapture, SkillLaunch
 from ..jobs import ACTIVE
-from .common import JobView, checkpoint_view, field_grid
+from .common import JobView, checkpoint_view, field_grid, file_url
 from .picker import LocalFilePicker
 
 
@@ -64,32 +64,31 @@ def _render_review_value(value):
         ui.label("None" if value is None or isinstance(value, (dict, list, tuple)) else str(value))
 
 
-def _workflow_card(jobs, name, targets, navigate):
-    view = JobView(jobs, job_name=name)
-    with theme.panel_card() as card:
-        theme.form_section(name)
+def _workflow_card(jobs, job, targets, navigate):
+    view = JobView(jobs)
+    with theme.panel_card().classes("vmi-agent-workflow"):
+        theme.form_section(job.name)
         with ui.row().classes("items-center gap-4"):
             steps = ui.label().classes("vmi-caption")
             stop = ui.button("Stop workflow", icon="stop", on_click=view.cancel).props("flat")
-        with ui.row().classes("items-center gap-2"):
-            for target in targets:
-                ui.button(f"Open {target}", on_click=lambda target=target: navigate(target)).props("flat")
+        if targets:
+            with ui.row().classes("items-center gap-2"):
+                for target in targets:
+                    ui.button(f"Open {target}", on_click=lambda target=target: navigate(target)).props("flat")
         show_checkpoint = checkpoint_view(jobs)
-        view.place_console("Workflow console")
-    card.classes("vmi-agent-workflow")
-    card.set_visibility(False)
+        view.place_console("Workflow console" if job.stages else "Run console", monitor=False, auto_open=False)
+    view.attach(job)
 
     def refresh():
-        job = view.job
-        card.set_visibility(job is not None)
+        view.refresh()
         show_checkpoint(job)
-        if job is not None:
-            steps.text = " · ".join(f"{stage.name} {stage.status}" for stage in job.stages)
-            stop.set_visibility(job.status in ACTIVE)
-            stop.set_enabled(not job.cancel_requested)
+        steps.text = " · ".join(f"{stage.name} {stage.status}" for stage in job.stages or ()) or job.status
+        stop.set_visibility(job.status in ACTIVE)
+        stop.set_enabled(not job.cancel_requested)
+        return job.status in ACTIVE
 
-    shared.workspace_timer(0.4, refresh)
-    return view, refresh
+    refresh()
+    return refresh
 
 
 def _attachment_reference(value, *, container):
@@ -173,10 +172,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 activity_label = ui.label().props('role="status"')
                 activity_spinner = ui.spinner("dots", size="sm", color="primary").props('aria-hidden="true"')
             activity_row.visible = False
-    approval_view = ui.column().classes("vmi-agent-approval w-full gap-2")
-
-    workflow_views = {name: _workflow_card(jobs, name, targets, navigate)
-                      for name, targets in registry.workflows().items()}
+    workflow_targets = registry.workflows()
 
     with ui.column().classes("vmi-agent-composer w-full") as composer:
         ui.button("Latest messages", icon="arrow_downward").props(
@@ -220,9 +216,13 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
 
     rendered = []
     rendered_session = None
+    saved_revision = None
     diagnostics_cursor = 0
     empty_state = None
     approval = None
+    approval_view = None
+    approval_slots = {}
+    running_views = {}
     view_context = None
     active_review = None
     attached_paths = []
@@ -414,6 +414,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         kind, query, request_id = payload.get("kind"), payload.get("query"), payload.get("id")
         if type(request_id) is not int or not isinstance(query, str) or len(query) > 256:
             return
+
         if kind == "@":
             try:
                 roots = completion_roots()
@@ -440,8 +441,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         connection_settings.open()
         settings_dialog.open()
 
-    def open_view_context(view: PanelView | PanelInspection | RunCapture):
+    def open_view_context(view: PanelView | PanelInspection | RunCapture | SkillLaunch):
         nonlocal view_context, linked_run
+        if isinstance(view, SkillLaunch):
+            return launch_skill(view)
         if active_review is not None:
             ui.notify("Approve or decline the existing Agent draft first.", type="warning")
             return
@@ -472,6 +475,32 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             active_review.clear()
         active_review = None
 
+    def clear_approval():
+        nonlocal approval, approval_view
+        if approval_view is not None:
+            notice, controls = approval_view
+            if not controls.is_deleted:
+                controls.clear()
+                controls.visible = False
+                notice.visible = True
+        approval = None
+        approval_view = None
+        clear_review()
+
+    def open_approval(session, key, label):
+        nonlocal approval, approval_view
+        entry_id = session.record_approval(key, label)
+        if entry_id is None:
+            return None
+        snapshot = session.snapshot()
+        sync_transcript(snapshot["transcript_id"], snapshot["entries"])
+        approval = (session.id, key)
+        approval_view = approval_slots[entry_id]
+        notice, controls = approval_view
+        notice.visible = False
+        controls.visible = True
+        return controls
+
     async def answer(session, key, value):
         try:
             await asyncio.to_thread(session.answer_panel_request, key, value)
@@ -479,59 +508,74 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             show_error(exc)
 
     async def decide(session, key, job, approved, *, rebuild=None, interactive=None):
-        nonlocal approval, view_context
-        with approval_view:
-            if approved and rebuild is not None:
-                try:
-                    job, _ = rebuild()
-                except (OSError, TypeError, ValueError) as exc:
-                    ui.notify(str(exc), type="warning")
-                    return
-            if visible_session() is not session or not session.take_panel_request(key):
-                show_error("This approval request is no longer pending.")
-                return
-            approval = None
-            approval_view.clear()
-            if active_review is not None:
-                view_context = None
-                context_note.text = ""
-                context_note.visible = False
-            clear_review()
-            if not approved:
-                await answer(session, key, {"status": "declined"})
-                return
+        nonlocal view_context
+        if approved and rebuild is not None:
             try:
-                if interactive is not None:
-                    await answer(session, key, await interactive())
-                    return
-                submitted = jobs.submit(job)
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                show_error(exc)
-                await answer(session, key, {"error": str(exc)})
+                job, _ = rebuild()
+            except (OSError, TypeError, ValueError) as exc:
+                ui.notify(str(exc), type="warning")
                 return
-            if submitted.name in workflow_views:
-                view, refresh = workflow_views[submitted.name]
-                view.attach(submitted)
-                refresh()
-            ui.notify(f"{submitted.name} submitted · {submitted.id}", type="positive")
-            await answer(session, key, {"job_id": submitted.id, "panel": submitted.name, "status": submitted.status})
+        if visible_session() is not session or not session.take_panel_request(key):
+            ui.notify("This approval request is no longer pending.", type="warning")
+            return
+        label = job.name if job is not None else "Agent draft"
+        if job is None and view_context is not None:
+            label = view_context[1].panel
+        if active_review is not None:
+            view_context = None
+            context_note.text = ""
+            context_note.visible = False
+        clear_approval()
+        session.record_timeline("approval_decision", f"{'Approved' if approved else 'Declined'} · {label}")
+        if not approved:
+            await answer(session, key, {"status": "declined"})
+            return
+        try:
+            if interactive is not None:
+                await answer(session, key, await interactive())
+                return
+            track_run(session, job)
+            submitted = jobs.submit(job)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            session.record_timeline("approval_decision", "Could not start the approved run", str(exc))
+            await answer(session, key, {"error": str(exc)})
+            return
+        await answer(session, key, {"job_id": submitted.id, "panel": submitted.name, "status": submitted.status})
+
+    def track_run(session, job):
+        on_admit, on_terminal = job.on_admit, job.on_terminal
+
+        def admit(run):
+            if on_admit is not None:
+                on_admit(run)
+            session.record_timeline("run", run.name, job_id=run.id)
+
+        def finish(run, status):
+            run.on_admit, run.on_terminal = on_admit, on_terminal
+            label = run.stages[0].name if run.stages and len(run.stages) == 1 else run.name
+            try:
+                if on_terminal is not None:
+                    on_terminal(run, status)
+            except Exception:
+                AGENTS.record_run_result(session, run.id, label, "failed", [])
+                raise
+            images = registry.timeline_images(run) if status == "done" else []
+            AGENTS.record_run_result(session, run.id, label, status, images)
+
+        job.on_admit, job.on_terminal = admit, finish
 
     async def refresh_panel():
-        nonlocal approval, active_review
+        nonlocal active_review
         session = visible_session()
         pending = session.panel_request() if session else None
         if pending is None:
             if approval is not None:
-                approval = None
-                approval_view.clear()
-                clear_review()
+                clear_approval()
             return
         key, request = pending
         if approval == (session.id, key):
             return
-        approval = None
-        approval_view.clear()
-        clear_review()
+        clear_approval()
         view_id = request.get("view_id")
         if view_id is not None and (view_context is None or view_context[0] != view_id):
             return
@@ -562,8 +606,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                             raise ValueError(f"Use {view.operation} with this view.")
                         parameters = view.bind(parameters)
                     interactive = view.run_interactive if view is not None else None
-                    job, inputs = (None, parameters) if interactive is not None else registry.prepare(
+                    job, inputs = (None, parameters) if interactive is not None else await registry.prepare_proposal(
                         jobs, operation, parameters)
+                    if visible_session() is not session:
+                        return
                     if view is not None:
                         async def approve(edits):
                             if interactive is not None:
@@ -579,10 +625,12 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                         async def decline():
                             await decide(session, key, job, False)
 
+                        controls = open_approval(session, key, f"Review requested · {view.panel}")
+                        if controls is None:
+                            return
                         view.render_review(job, inputs, approve, decline)
-                        approval = (session.id, key)
                         active_review = view.review_container
-                        with approval_view:
+                        with controls:
                             ui.label(f"The Agent draft is ready to review in {view.panel}.")
                             with ui.row():
                                 ui.button(f"Review on {view.panel}",
@@ -590,8 +638,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                                 ui.button("Decline draft", on_click=decline).props("flat")
                         navigate(view.panel)
                         return
-                    approval = (session.id, key)
-                    with approval_view, theme.panel_card().classes("vmi-agent-approval-card"):
+                    controls = open_approval(session, key, f"Review requested · {job.name}")
+                    if controls is None:
+                        return
+                    with controls, theme.panel_card().classes("vmi-agent-approval-card"):
                         theme.form_section(f"Review {job.name} run")
                         _render_review_details({label: value for label, value in inputs.items() if value is not None})
                         registry.render_review(job)
@@ -619,9 +669,13 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         error_label.visible = False
 
     def reset_transcript(session_id):
-        nonlocal rendered, rendered_session, diagnostics_cursor, empty_state
+        nonlocal rendered, rendered_session, saved_revision, diagnostics_cursor, empty_state
+        clear_approval()
         rendered = []
         rendered_session = session_id
+        saved_revision = None
+        approval_slots.clear()
+        running_views.clear()
         diagnostics_cursor = 0
         diagnostics_log.clear()
         entries_column.clear()
@@ -632,12 +686,39 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             empty_state = empty
 
     def add_entry(entry):
-        with entries_column, ui.column().classes(f"vmi-agent-entry vmi-agent-entry-{entry['kind']} w-full"):
-            if entry["kind"] == "user":
+        kind = entry["kind"]
+        with entries_column, ui.column().classes(f"vmi-agent-entry vmi-agent-entry-{kind} w-full") as row:
+            element = row
+            if kind == "approval":
+                notice = ui.label(entry["text"]).classes("vmi-caption")
+                controls = ui.column().classes("vmi-agent-approval w-full gap-2")
+                controls.visible = False
+                approval_slots[entry["approval_id"]] = (notice, controls)
+            elif kind == "run":
+                job = jobs.get(entry["job_id"])
+                if job is None:
+                    ui.label(f"Submitted · {entry['text']} · {entry['job_id']}").classes("vmi-caption")
+                else:
+                    running_views[job.id] = _workflow_card(jobs, job, workflow_targets.get(job.name, ()), navigate)
+            elif kind == "run_result":
+                with theme.panel_card().classes("vmi-agent-workflow"):
+                    status = {"done": "Finished", "failed": "Failed", "cancelled": "Cancelled"}.get(entry["status"], entry["status"])
+                    theme.form_section(f"{entry['text']} · {status}")
+                    ui.label(f"Run {entry['job_id']}").classes("vmi-caption")
+                    for image in entry.get("images", ()):
+                        try:
+                            path = shared.checked_path(image["path"])
+                            if not path.is_file():
+                                ui.label(f"{image['label']} is no longer available.").classes("vmi-caption")
+                                continue
+                            ui.image(file_url(path)).props(f'alt={json.dumps(image["label"])}').classes("w-full")
+                        except (OSError, ValueError):
+                            ui.label("The plot is no longer available in this workspace.").classes("vmi-caption")
+            elif kind == "user":
                 ui.label("You").classes("vmi-overline")
                 element = ui.label(entry["text"]).classes("vmi-agent-message vmi-agent-user")
-                if entry["detail"]:
-                    ui.label(entry["detail"]).classes("vmi-agent-tool-detail")
+                if detail := entry.get("detail"):
+                    ui.label(detail).classes("vmi-agent-tool-detail")
             elif entry["kind"] == "assistant":
                 ui.label("Agent").classes("vmi-overline")
                 element = ui.markdown(entry["text"]).classes("vmi-agent-message")
@@ -645,13 +726,35 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 with ui.row().classes("vmi-agent-tool items-center gap-2"):
                     ui.icon("construction").props('aria-hidden="true"')
                     element = ui.label(entry["text"]).classes("vmi-caption")
-                if entry["detail"]:
-                    ui.label(entry["detail"]).classes("vmi-agent-tool-detail")
+                if detail := entry.get("detail"):
+                    ui.label(detail).classes("vmi-agent-tool-detail")
             elif entry["kind"] == "error":
                 element = ui.label(entry["text"]).classes("vmi-agent-error").props('role="alert"')
             else:
                 element = ui.label(entry["text"]).classes("vmi-caption")
-        rendered.append((entry["kind"], element))
+                if entry.get("detail"):
+                    ui.label(entry["detail"]).classes("vmi-agent-tool-detail")
+        rendered.append((kind, element))
+
+    def refresh_running_views():
+        for job_id, refresh_view in tuple(running_views.items()):
+            if not refresh_view():
+                del running_views[job_id]
+
+    def sync_transcript(transcript_id, entries):
+        if transcript_id != rendered_session or len(entries) < len(rendered):
+            reset_transcript(transcript_id)
+        empty_state.visible = not entries
+        for index, entry in enumerate(entries):
+            if index >= len(rendered):
+                add_entry(entry)
+            elif entry["kind"] in ("assistant", "user"):
+                kind, element = rendered[index]
+                if kind == "assistant" and element.content != entry["text"]:
+                    element.content = entry["text"]
+                elif kind == "user" and element.text != entry["text"]:
+                    element.text = entry["text"]
+        refresh_running_views()
 
     def select_conversation(chat=None, project=None):
         nonlocal selected_chat, selected_project, follow_current, view_context, linked_run
@@ -890,7 +993,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                     .classes("vmi-agent-history-label")
 
     def refresh():
-        nonlocal diagnostics_cursor, stop_visible
+        nonlocal diagnostics_cursor, stop_visible, saved_revision
         session = AGENTS.current(owner)
         provider = AGENTS.connection(owner)
         visible = visible_session()
@@ -942,19 +1045,17 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                                 and (ready or can_open_chat))
         if snapshot is None and selected_chat is not None:
             archive_id = f"saved:{selected_chat.id}"
-            if rendered_session != archive_id:
-                reset_transcript(archive_id)
-                try:
+            try:
+                revision = history.entries_revision(selected_chat)
+                if rendered_session != archive_id or revision != saved_revision:
                     selected = history.chat(selected_chat.id)
-                    entries = history.entries(selected)
-                except (OSError, ValueError) as exc:
-                    show_error(exc)
-                    entries = []
-                    selected = selected_chat
-                title.text = selected.title
-                empty_state.visible = not entries
-                for entry in entries:
-                    add_entry(entry)
+                    sync_transcript(archive_id, history.entries(selected))
+                    title.text = selected.title
+                    saved_revision = revision
+                else:
+                    refresh_running_views()
+            except (OSError, ValueError) as exc:
+                show_error(exc)
             return
         if snapshot is None:
             title.text = selected_project.name if selected_project is not None else _conversation_title(())
@@ -962,23 +1063,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 reset_transcript(None)
             return
         transcript_id = snapshot.get("transcript_id", snapshot["id"])
-        if transcript_id != rendered_session:
-            reset_transcript(transcript_id)
         chat = visible.chat
         title.text = (chat.title if chat is not None and chat.title != "New chat" else
                       _conversation_title(snapshot["entries"]))
-        empty_state.visible = not snapshot["entries"]
-        for index, entry in enumerate(snapshot["entries"]):
-            if index >= len(rendered):
-                add_entry(entry)
-            elif entry["kind"] in ("assistant", "user"):
-                kind, element = rendered[index]
-                content = element.content if kind == "assistant" else element.text
-                if kind == entry["kind"] and content != entry["text"]:
-                    if kind == "assistant":
-                        element.content = entry["text"]
-                    else:
-                        element.text = entry["text"]
+        sync_transcript(transcript_id, snapshot["entries"])
         diagnostics = snapshot["diagnostics"]
         if diagnostics_cursor > len(diagnostics):
             diagnostics_log.clear()
@@ -1067,8 +1155,49 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             return True
         return False
 
+    async def submit_prompt(session, message, **options):
+        nonlocal selected_chat, follow_current
+        if session is not None and session.active:
+            await asyncio.to_thread(session.prompt, message, **options)
+            return
+        resume = selected_chat or (session.chat if session is not None else None)
+        refresh()
+        started = await asyncio.to_thread(
+            AGENTS.prompt_chat, owner, message,
+            chat_id=resume.id if resume is not None else None,
+            project_id=selected_project.id if selected_project is not None else None,
+            model=model_select.value, **options)
+        selected_chat = started.chat
+        follow_current = False
+        refresh_history()
+
+    async def launch_skill(launch):
+        nonlocal sending
+        session = visible_session()
+        if (sending or connecting or archiving or approval is not None
+                or (session is not None and session.running)):
+            ui.notify("Finish the current Agent interaction before starting a skill.", type="warning")
+            return
+        navigate("Agent")
+        clear_error()
+        if (session is None or not session.active) and AGENTS.connection(owner) is None:
+            open_connection_settings()
+            return
+        sending = True
+        try:
+            references = tuple(_attachment_reference(path, container=container_mode()) for path in launch.paths)
+            await submit_prompt(
+                session, f"/skill:{launch.name} {launch.instruction}", attachments=references,
+                model_context=f"\n\n[{launch.panel} form settings]\n" + json.dumps(launch.settings),
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            show_error(exc)
+        finally:
+            sending = False
+            refresh()
+
     async def send():
-        nonlocal linked_run, selected_chat, follow_current, sending
+        nonlocal linked_run, sending
         if sending or connecting or archiving:
             return
         clear_error()
@@ -1132,19 +1261,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             if run:
                 prompt_options["linked_run"] = f"Linked run · {run.name} · {run.id}"
             prompt_options.update(model_context=model_context, attachments=references)
-            if use_live:
-                await asyncio.to_thread(session.prompt, message, **prompt_options)
-            else:
-                resume = selected_chat or (session.chat if session is not None else None)
-                refresh()
-                started = await asyncio.to_thread(
-                    AGENTS.prompt_chat, owner, message,
-                    chat_id=resume.id if resume is not None else None,
-                    project_id=selected_project.id if selected_project is not None else None,
-                    model=model_select.value, **prompt_options)
-                selected_chat = started.chat
-                follow_current = False
-                refresh_history()
+            await submit_prompt(session, message, **prompt_options)
             if prompt.value == message:
                 prompt.value = ""
             for path in paths:

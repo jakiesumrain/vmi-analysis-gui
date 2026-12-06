@@ -1,5 +1,6 @@
 """Registration and dispatch for embedded Agent panel operations."""
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
@@ -22,6 +23,8 @@ class PanelOperation:
     render_review: Callable[[Job], None] | None = None
     # Additional proposal schemas can share an existing job's status and review.
     proposal_job_names: tuple[str, ...] = ()
+    result_images: tuple[tuple[str, str], ...] = ()
+    prepare_in_thread: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,17 @@ class PanelInspection:
 class RunCapture:
     job_id: str
     paths: list[str]
+
+
+@dataclass(frozen=True)
+class SkillLaunch:
+    """Start a bundled skill with inputs selected in a Workbench panel."""
+
+    name: str
+    panel: str
+    instruction: str
+    paths: tuple[Path, ...]
+    settings: dict
 
 
 class PanelRegistry:
@@ -108,8 +122,18 @@ class PanelRegistry:
         return {name: operation.workflow_panels for name, operation in self._job_operations.items()
                 if operation.workflow_panels}
 
+    def timeline_images(self, job):
+        return [{"path": str(job.extra[key]), "label": label}
+                for key, label in self._job_operations[job.name].result_images if key in job.extra]
+
     def prepare(self, jobs, operation, params):
         return self.prepare_stage(jobs, operation, params)
+
+    async def prepare_proposal(self, jobs, operation, params):
+        spec = self._operations.get(operation) if isinstance(operation, str) else None
+        if spec is not None and spec.prepare_in_thread:
+            return await asyncio.to_thread(self.prepare, jobs, operation, params)
+        return self.prepare(jobs, operation, params)
 
     def prepare_stage(self, jobs, operation, params, **options):
         """Trusted workflows can pass builder options for inputs produced by earlier stages."""
@@ -138,6 +162,8 @@ class PanelRegistry:
                   "progress": job.progress, "note": job.wait_reason,
                   "log_tail": [line[:500] for line in tuple(job.log.copy())[-15:]]}
         if spec.workflow_panels:
+            if skipped := job.extra.get("skipped_recordings"):
+                result["skipped_recordings"] = skipped
             if (checkpoint := job.checkpoint) is not None and job.status == "waiting":
                 result["checkpoint"] = checkpoint.summary
             result["steps"] = []

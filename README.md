@@ -15,10 +15,10 @@ Open [localhost:13517](http://localhost:13517). See the [Windows installation gu
 
 ## Documentation
 
-- [User manual](docs/manual.pdf)
+- [User manual](docs/manual.pdf) and [Workbench panel index](docs/manual.pdf#nameddest=section.5)
 - [Circularize checkpoint export](docs/manual.pdf#nameddest=subsection.5.8) and [Julia pBASEX setup, fitting, and uncertainties](docs/manual.pdf#nameddest=subsubsection.5.9.2)
 - [Timepix3 timewalk calibration and correction](docs/manual.pdf#nameddest=subsubsection.5.10.1)
-- [Run a panel with the Agent](docs/manual.pdf#nameddest=subsection.3.9) and [supported Agent operations](docs/agent-first-design.md#agent-capabilities)
+- [Run a panel with the Agent](docs/manual.pdf#nameddest=subsection.3.9), [supported operations](docs/agent-first-design.md#agent-capabilities), and [bundled skills](docs/agent-first-design.md#bundled-skills)
 - [Architecture](docs/architecture.md), [panel development](docs/panel-development.md), and [contributing](CONTRIBUTING.md)
 
 ## License

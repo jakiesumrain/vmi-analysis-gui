@@ -218,6 +218,12 @@ with the account's provider connection. If a reply is running in another
 chat, finish or stop that reply first. Reconnect the provider after a server
 restart.
 
+The Agent includes the TPX3 clustering and timewalk calibration skills.
+Open **TPX3 Dump** and choose **Ask Agent to tune clustering**, or send
+`/skill:calibrate-tpx3-timewalk` with your request in Agent chat. Both use the
+normal panel approvals. Use `/datasets` paths for raw inputs and `/workspace`
+paths for writable outputs you specify in chat.
+
 Use the actions menu on a chat or project to archive it. Open **Archive** in
 the sidebar to restore it. Archiving a project hides all of its chats and
 preserves its workspace folder and conversation history.
@@ -255,8 +261,9 @@ modes count and normalize using the GMD2-gated frames.
 
 To run the first two panels together, ask the Agent to dump a TPX3 input
 and plot its unfiltered TOF. The approval shows both stages and the
-output passed between them. After approval, the workflow console shows
-each stage and offers **Stop workflow** while it is active. Reopen
+output passed between them. After approval, expand **Workflow console**
+to see each stage. Choose **Stop workflow** while it is active. Intermediate
+plots and earlier results stay in the chat as later approvals arrive. Reopen
 **Agent** after a browser reload to follow the workflow on the running
 server. The completed stages also appear in **TPX3 Dump** and **Ion TOF**.
 

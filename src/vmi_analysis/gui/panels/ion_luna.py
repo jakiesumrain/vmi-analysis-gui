@@ -7,13 +7,15 @@ import sys
 
 from nicegui import ui
 
-from vmi_analysis.ion_luna import LUNA_COMMAND_PREFIX, PROCESS_OPTIONS, input_files, process_arguments
+from vmi_analysis.agent_backend import CLUSTERING_SKILL
+from vmi_analysis.ion_luna import (LUNA_COMMAND_PREFIX, PROCESS_OPTIONS, calibration_segment_count,
+                                   frame_order, input_files, process_arguments)
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.ion_acquisition import manifest_path, segment_files
 
 from ..shared import checked_path, workspace_root
 from .. import shared, theme
-from ..agent_panels import PanelOperation, boolean, resolve_path
+from ..agent_panels import PanelOperation, SkillLaunch, boolean, resolve_path
 from ..jobs import Job, JobManager, Stage
 from ..resources import command_access, overlaps
 from .common import (REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid, field_grid, num_input,
@@ -23,7 +25,6 @@ from .hdf5_details import file_details
 JOB_NAME = "TPX3 Dump"
 TIMEWALK_WORKFLOW = "TPX3 Timewalk Calibration"
 DUMP = "Dump TPX3"
-CALIBRATE = "Build timewalk calibration"
 CORRECT = "Apply timewalk correction"
 HDF5_TYPES = [".h5", ".hdf5"]
 OPTIONS = {option.flag: option for option in PROCESS_OPTIONS}
@@ -207,13 +208,15 @@ def _prepare_dump(_jobs, params, *, calibration=False, pending_seed=False):
 def timewalk_workflow_operation(registry):
     description = {
         "panel": TIMEWALK_WORKFLOW,
-        "summary": "Build a master LUNA timewalk LUT from ordered uninterrupted TPX3 recordings, "
+        "summary": "Build a master LUNA timewalk LUT through TPX3 Dump from ordered uninterrupted recordings, "
                    "using each accumulated HDF5 file as the next seed. Optionally dump a separate target "
                    "with the master seed and apply its updated LUT.",
         "parameters": {
             "recordings": {"type": "array", "description": "Ordered list of distinct TPX3 files or directories."},
             "output": {"type": "path", "description": "Workspace path for the final master HDF5."},
             "prefixed": {"type": "boolean", "default": True, "description": "Whether inputs have the 32-byte acquisition prefix."},
+            "skip_segmented": {"type": "boolean", "default": False,
+                               "description": "Check prefixed calibration inputs and skip recordings with restarts."},
             "options": {"type": "object", "description": "Common tpx3_dump options for all dumps. Keep clustering "
                                                          "and timewalk statistics enabled."},
             "target": {"type": "object", "description": "Optional separate recording. Provide input, dump_output "
@@ -222,7 +225,8 @@ def timewalk_workflow_operation(registry):
         },
     }
     return PanelOperation("tpx3_timewalk_calibration", description, partial(_prepare_timewalk_workflow, registry),
-                          (TIMEWALK_WORKFLOW,), outputs=("master_calibration",), workflow_panels=(JOB_NAME,))
+                          (TIMEWALK_WORKFLOW,), outputs=("master_calibration",), workflow_panels=(JOB_NAME,),
+                          prepare_in_thread=True)
 
 
 def _prepare_timewalk_workflow(registry, jobs, params):
@@ -233,21 +237,43 @@ def _prepare_timewalk_workflow(registry, jobs, params):
     if "target" in params and (not isinstance(target, dict) or not {"input", "dump_output"} <= target.keys()
                                or target.keys() - {"input", "dump_output", "output"}):
         raise ValueError("Provide target input and dump_output, with an optional corrected output.")
+    prefixed = boolean(params.get("prefixed", True))
+    skip_segmented = boolean(params.get("skip_segmented", False))
+    master = resolve_path(params.get("output"), write=True)
 
     # Reject the same raw frames even if a file is also specified via its parent directory.
     selected_files = set()
+    inputs = {}
     for entry in [*recordings, *([target["input"]] if target else [])]:
         source = resolve_path(entry)
-        files = {checked_path(path) for path in input_files(source)}
+        paths = input_files(source)
+        files = {checked_path(path) for path in paths}
         if files & selected_files:
             raise ValueError("A TPX3 file is selected more than once. Use disjoint calibration and target inputs.")
         selected_files.update(files)
+        inputs[entry] = (source, paths)
 
-    master = resolve_path(params.get("output"), write=True)
-    common = {"prefixed": params.get("prefixed", True), "options": params.get("options", {})}
+    skipped = []
+    if prefixed and skip_segmented:
+        included = []
+        for entry in recordings:
+            source, paths = inputs[entry]
+            with jobs.preview_read_access([source]) as stopping:
+                segments = calibration_segment_count(paths, frame_order(paths), stopping=stopping)
+            if segments > 1:
+                skipped.append({"input": entry, "segments": segments})
+            else:
+                included.append(entry)
+        if not included:
+            choices = ", ".join(f"{item['input']} ({item['segments']} segments)" for item in skipped)
+            raise ValueError(f"Skipped all calibration recordings with restarts ({choices}). "
+                             "Choose at least one uninterrupted recording.")
+        recordings = included
+
+    common = {"prefixed": prefixed, "options": params.get("options", {})}
     stages = []
     reserved_outputs = set()
-    summary = {}
+    summary = {"Skipped recordings": skipped} if skipped else {}
 
     def add_stage(label, step):
         access = command_access(step.cmd, step.cwd, prior_outputs=reserved_outputs)
@@ -294,7 +320,8 @@ def _prepare_timewalk_workflow(registry, jobs, params):
                                         "output": corrected.extra.get("collection", corrected.extra["output"]),
                                         "LUT": "Includes the target recording's statistics."}
 
-    return Job(TIMEWALK_WORKFLOW, cwd=stages[0].cwd, stages=stages, extra={"master_calibration": str(master)}), summary
+    extra = {"master_calibration": str(master), "skipped_recordings": skipped}
+    return Job(TIMEWALK_WORKFLOW, cwd=stages[0].cwd, stages=stages, extra=extra), summary
 
 
 def wsl_settings():
@@ -350,7 +377,7 @@ def dump_job(source, output, *, prefixed=True, options=None, timewalk=None, wsl=
     return Job(JOB_NAME, cmd=[*cmd, *wsl], cwd=str(cwd), extra=extra, consume_output=capture_command)
 
 
-def build(jobs: JobManager):
+def build(jobs: JobManager, *, ask_agent=None):
     def results(job):
         if job.status == "done":
             collection = job.extra.get("collection")
@@ -391,10 +418,7 @@ def build(jobs: JobManager):
         form = adopt_agent_form(job, "ion_luna")
         if not form:
             return
-        if job.extra.get("timewalk_calibration"):
-            stage.value = CALIBRATE
-        else:
-            stage.value = CORRECT if job.extra.get("corrected") else DUMP
+        stage.value = CORRECT if job.extra.get("corrected") else DUMP
         for key, widget in (("input_mode", file_mode), ("input", source), ("output", output),
                             ("acquisition_prefix", prefixed), ("timewalk_file", timewalk),
                             ("correction_input", correction_input),
@@ -467,7 +491,6 @@ def build(jobs: JobManager):
             arguments = _active_dump_options(option_value)
             job = dump_job(source.value.strip(), output.value.strip(), prefixed=prefixed.value,
                            options=arguments, wsl=wsl_options(),
-                           calibration=stage.value == CALIBRATE,
                            timewalk=timewalk.value.strip() if arguments.get("calculate-timewalk-statistics") else None)
             view.attach(jobs.submit(job))
         except (OSError, TypeError, ValueError) as exc:
@@ -483,8 +506,22 @@ def build(jobs: JobManager):
         if chosen:
             source.value = chosen
 
+    async def tune_clustering():
+        try:
+            selected = source.value.strip()
+            paths = (checked_path(selected, cwd=workspace_root(REPO_ROOT)),) if selected else ()
+            await ask_agent(SkillLaunch(
+                name=CLUSTERING_SKILL.name, panel=JOB_NAME,
+                instruction="Tune ion clustering. Ask me for any missing inputs or decisions.",
+                paths=paths,
+                settings={"layout": fields["layout"].value, "tof-tdc-reference": fields["tof-tdc-reference"].value,
+                          "prefixed": prefixed.value},
+            ))
+        except (OSError, ValueError) as exc:
+            ui.notify(str(exc), type="warning")
+
     with theme.panel_card():
-        stage = ui.toggle([DUMP, CALIBRATE, CORRECT], value=DUMP)
+        stage = ui.toggle([DUMP, CORRECT], value=DUMP)
         with ui.column().classes("w-full").bind_visibility_from(stage, "value", lambda value: value != CORRECT):
             theme.form_section("Input and output")
             file_mode = save(ui.toggle(["File", "Folder"], value="File"), "input_mode")
@@ -505,9 +542,6 @@ def build(jobs: JobManager):
                 "Each segment is saved as a separate HDF5 with matching metadata. Open the saved "
                 ".segments.json collection in Ion TOF, or use its latest-dump button."
             ).classes("vmi-subtitle")
-            ui.label("Use one uninterrupted recording. Enable clustering and timewalk statistics to write "
-                     "a single calibration HDF5.").classes("vmi-subtitle").bind_visibility_from(
-                         stage, "value", lambda value: value == CALIBRATE)
             theme.form_section("Detector and timing")
             with field_grid():
                 option_field("layout")
@@ -561,6 +595,8 @@ def build(jobs: JobManager):
                         for (key, label), fallback in zip(WSL_FIELDS.items(), ("default", "PATH"), strict=True)
                     }
         with action_bar(view, on_click=run):
-            pass
+            if ask_agent is not None:
+                ui.button("Ask Agent to tune clustering", icon="smart_toy", on_click=tune_clustering).props("flat") \
+                    .bind_visibility_from(stage, "value", lambda value: value == DUMP)
     view.place_console()
     inspect_output = file_details(jobs, get_cutoff=lambda: fields["ctot-cut"].value)

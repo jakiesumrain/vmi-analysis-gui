@@ -9,7 +9,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from vmi_analysis.gmd2_shot_counts import CSV_NAME, LABELS, SOURCES, validate_tof_range
+from vmi_analysis.gmd2_shot_counts import CSV_NAME, LABELS, SOURCES, log_power_fit, validate_tof_range
 from vmi_analysis.shot_pairing import REPORT_NAME
 
 from .. import shared, theme
@@ -57,14 +57,14 @@ def counts_job(pairing, ion_dump, ion_metadata, electron_checkpoint, ion_source,
 
 
 def _power_fit(gmd2, counts, *, log_log):
-    log_x = np.log(gmd2)
-    if not log_x.size or log_x.min() == log_x.max():
+    try:
+        amplitude, exponent = log_power_fit(gmd2, counts)
+    except ValueError:
         return [], [], "Fit needs two distinct positive GMD2 readings with positive counts"
-    exponent, log_amplitude = np.polyfit(log_x, np.log(counts), 1)
     fit_x = np.geomspace(min(gmd2), max(gmd2), num=2 if log_log else 100)
-    fit_y = np.exp(log_amplitude + exponent * np.log(fit_x))
+    fit_y = amplitude * fit_x**exponent
     equation = "log(yield) = log(a) + b × log(GMD2)" if log_log else "yield = a × GMD2<sup>b</sup>"
-    label = f"{equation}<br>a = {np.exp(log_amplitude):.4g} · b = {exponent:.4g}"
+    label = f"{equation}<br>a = {amplitude:.4g} · b = {exponent:.4g}"
     return fit_x.tolist(), fit_y.tolist(), label
 
 
