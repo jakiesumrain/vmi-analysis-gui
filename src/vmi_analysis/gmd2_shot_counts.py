@@ -153,12 +153,19 @@ def count_triples(pairing, dump, metadata, checkpoint, source, *, tof_min=None, 
 
 
 def log_power_fit(gmd2, count):
-    """Fit positive populations selected by the caller. Return the scale and exponent."""
+    """Fit positive populations and return the log amplitude and exponent."""
     log_x = np.log(gmd2)
     if log_x.size < 2 or log_x.min() == log_x.max():
         raise ValueError("Fit needs two distinct positive GMD2 readings with positive counts.")
     exponent, log_amplitude = np.polyfit(log_x, np.log(count), 1)
-    return float(np.exp(log_amplitude)), float(exponent)
+    return float(log_amplitude), float(exponent)
+
+
+def power_amplitude(log_amplitude):
+    """Return the amplitude when it can be represented as a positive finite float."""
+    with np.errstate(over="ignore", under="ignore"):
+        amplitude = float(np.exp(log_amplitude))
+    return amplitude if 0 < amplitude < np.inf else None
 
 
 def main():

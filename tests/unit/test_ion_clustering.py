@@ -115,3 +115,35 @@ class IonClusteringTests(unittest.TestCase):
         self.assertEqual((result["available_paired_shots"], result["paired_shots"], result["common_fit_shots"]), (3, 2, 1))
         self.assertEqual([arm["mean"] for arm in result["arms"]], [0.5, 0.5])
         self.assertEqual([arm["zero_ion_shots"] for arm in result["arms"]], [1, 1])
+
+    def test_yield_saves_log_amplitudes_for_a_narrow_gmd2_range(self):
+        gmd2 = (6.0, 6.001, 8.0)
+        rows = [dict(ion=101 + i, file="camera.h5", row=i, counter=i, source=101 + i, gmd=value)
+                for i, value in enumerate(gmd2)]
+        pairing = self.root / "pairing.json"
+        pairing.write_text(json.dumps(dict(summary=dict(complete_triples=3), timelines=[dict(rows=rows)])),
+                           encoding="utf-8")
+        arms = []
+        for space, timestamps in enumerate(((1_300_000, 1_320_000, 2_300_000),
+                                           (1_300_000, 2_300_000, 2_320_000)), 1):
+            collection, data, metadata = self.dump(f"narrow-{space}", [0, 0, 1, 1, 2])
+            with h5py.File(data, "r+") as file:
+                del file["Clusters"]
+                file["Clusters"] = np.array([(stamp,) for stamp in timestamps], dtype=[("ctoa", "u8")])
+            with h5py.File(metadata, "r+") as file:
+                frames = file["frames"][:]
+                frames["gmd2"] = np.asarray(gmd2) * 1e-9
+                file["frames"][:] = frames
+            arms.append(dict(dump=str(collection), time_ns=200, space_px=space))
+
+        output = self.root / "narrow-yield"
+        result = run("yield", dict(pairing=str(pairing), reference="TDC1Rising", gate_ns=[25, 45],
+                                   gmd2_range_na=[5.9999, 6.0011], arms=arms), output)
+
+        self.assertEqual(result["common_fit_shots"], 2)
+        self.assertTrue((output / "yield.png").is_file())
+        saved = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["arms"], result["arms"])
+        for arm, counts in zip(saved["arms"], ([2, 1], [1, 2]), strict=True):
+            self.assertIsNone(arm["a"])
+            np.testing.assert_allclose(np.exp(arm["log_a"] + arm["b"] * np.log(gmd2[:2])), counts)

@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 import h5py
 import numpy as np
 
-from .gmd2_shot_counts import count_paired_ions, log_power_fit, validate_tof_range
+from .gmd2_shot_counts import count_paired_ions, log_power_fit, power_amplitude, validate_tof_range
 from .ion_acquisition import segment_files
 from .ion_luna import FRAME_SUFFIX
 from .ion_tof import DEFAULT_REFERENCE, _table, _trigger_times, assigned_arrival_blocks
@@ -320,14 +320,15 @@ def yield_comparison(settings, output):
         label = f"{arm['time_ns']} ns, {arm['space_px']} px"
         color = means.plot(centers, [counts[indices].mean() for indices in bins], "o-", label=label)[0].get_color()
         if fit_allowed:
-            a, b = log_power_fit(x[common], counts[common])
+            log_a, b = log_power_fit(x[common], counts[common])
+            a = power_amplitude(log_a)
             grid = np.geomspace(x[common].min(), x[common].max(), 100)
             fits.scatter(x[common], counts[common], s=5, alpha=0.15, color=color)
-            fits.plot(grid, a * grid**b, color=color, label=f"{label}, b = {b:.3f}")
+            fits.plot(grid, np.exp(log_a + b * np.log(grid)), color=color, label=f"{label}, b = {b:.3f}")
         else:
-            a = b = None
+            a = log_a = b = None
         results.append(dict(time_ns=arm["time_ns"], space_px=arm["space_px"], total=int(counts.sum()),
-                            zero_ion_shots=int((counts == 0).sum()), mean=float(counts.mean()), a=a, b=b))
+                             zero_ion_shots=int((counts == 0).sum()), mean=float(counts.mean()), a=a, log_a=log_a, b=b))
     means.set(title="Mean yield includes zero-ion shots", xlabel="GMD2 (nA)", ylabel="Ion clusters per shot")
     means.legend()
     fits.set(title=f"Common per-shot log fit · {common.sum():,} shots", xlabel="GMD2 (nA)", ylabel="Ion clusters per shot")

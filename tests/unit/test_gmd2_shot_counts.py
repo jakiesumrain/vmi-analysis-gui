@@ -45,6 +45,20 @@ class Gmd2ShotCountsTests(unittest.TestCase):
         same_x = count_figure([rows[0], rows[0], rows[3]], "both", log_log=True)
         self.assertEqual([trace.mode for trace in same_x.data], ["markers"] * 3)
 
+    def test_power_law_curves_remain_finite_over_a_narrow_gmd2_range(self):
+        rows = [dict(gmd2_na=gmd2, pixels=i + 1, electrons=2 - i,
+                     ion_frame=i, camera_file="camera.h5", camera_row=i)
+                for i, gmd2 in enumerate((6.0, 6.001))]
+
+        for log_log in (False, True):
+            with self.subTest(log_log=log_log):
+                figure = count_figure(rows, "pixels", log_log=log_log)
+                for trace, endpoints in zip(figure.data[1::2], ([1, 2], [2, 1]), strict=True):
+                    self.assertTrue(np.isfinite(trace.y).all())
+                    np.testing.assert_allclose(np.asarray(trace.y)[[0, -1]], endpoints)
+                for annotation in figure.layout.annotations:
+                    self.assertIn("log(a) =", annotation.text)
+
     def test_saved_pairing_joins_shifted_gmd2_and_preserves_zero_counts(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
