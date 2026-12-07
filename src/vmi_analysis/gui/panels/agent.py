@@ -22,6 +22,7 @@ from ..agent_attachments import (IMAGE_SUFFIXES, MAX_ATTACHMENT_BYTES, MAX_ATTAC
 from ..agent_completion import path_completions
 from ..agent_panels import PanelInspection, PanelView, RunCapture, SkillLaunch
 from ..jobs import ACTIVE
+from .agent_markdown import AgentMarkdown
 from .common import JobView, checkpoint_view, field_grid, file_url
 from .picker import LocalFilePicker
 
@@ -721,7 +722,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                     ui.label(detail).classes("vmi-agent-tool-detail")
             elif entry["kind"] == "assistant":
                 ui.label("Agent").classes("vmi-overline")
-                element = ui.markdown(entry["text"]).classes("vmi-agent-message")
+                element = AgentMarkdown(entry["text"]).classes("vmi-agent-message")
             elif entry["kind"] == "tool":
                 with ui.row().classes("vmi-agent-tool items-center gap-2"):
                     ui.icon("construction").props('aria-hidden="true"')
