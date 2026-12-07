@@ -25,6 +25,7 @@ from .hdf5_details import file_details
 
 JOB_NAME = "TPX3 Dump"
 TIMEWALK_WORKFLOW = "TPX3 Timewalk Calibration"
+TIMEWALK_OPERATION = "tpx3_timewalk_calibration"
 DUMP = "Dump TPX3"
 CORRECT = "Apply timewalk correction"
 HDF5_TYPES = [".h5", ".hdf5"]
@@ -227,7 +228,7 @@ def timewalk_workflow_operation(registry):
                                                         "(corrected .h5 path, defaults to an _corrected name)."},
         },
     }
-    return PanelOperation("tpx3_timewalk_calibration", description, partial(_prepare_timewalk_workflow, registry),
+    return PanelOperation(TIMEWALK_OPERATION, description, partial(_prepare_timewalk_workflow, registry),
                           (TIMEWALK_WORKFLOW,), outputs=("master_calibration",), workflow_panels=(JOB_NAME,),
                           prepare_in_thread=True)
 
@@ -400,6 +401,20 @@ def dump_job(source, output, *, prefixed=True, options=None, timewalk=None, wsl=
     return Job(JOB_NAME, cmd=[*cmd, *wsl], cwd=str(cwd), extra=extra, consume_output=capture_command)
 
 
+def dump_option_input(flag, value):
+    option = OPTIONS[flag]
+    if option.choices:
+        choices = list(option.choices) if option.default is not None else {"": "None", **{
+            choice: choice for choice in option.choices
+        }}
+        return ui.select(choices, value=value, label=option.label).props("outlined dense")
+    if isinstance(value, bool):
+        return ui.checkbox(option.label, value=value)
+    if type(value) is int:
+        return num_input(option.label, value, step=1, min=1 if flag == "kuttruff-buffer-size" else 0)
+    return ui.input(option.label, value=value).props("outlined dense")
+
+
 def build(jobs: JobManager, *, ask_agent=None):
     def results(job):
         if job.status == "done":
@@ -461,19 +476,7 @@ def build(jobs: JobManager, *, ask_agent=None):
         return persist(widget, f"ion_luna.{key}")
 
     def option_field(flag):
-        option = OPTIONS[flag]
-        default = PANEL_DEFAULTS.get(flag, option.default)
-        if option.choices:
-            choices = list(option.choices) if option.default is not None else {"": "None", **{
-                choice: choice for choice in option.choices
-            }}
-            widget = ui.select(choices, value=default, label=option.label).props("outlined dense")
-        elif isinstance(default, bool):
-            widget = ui.checkbox(option.label, value=default)
-        elif type(default) is int:
-            widget = num_input(option.label, default, step=1, min=1 if flag == "kuttruff-buffer-size" else 0)
-        else:
-            widget = ui.input(option.label, value=default).props("outlined dense")
+        widget = dump_option_input(flag, PANEL_DEFAULTS.get(flag, OPTIONS[flag].default))
         fields[flag] = save(widget, flag)
         return widget
 

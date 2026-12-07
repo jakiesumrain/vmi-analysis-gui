@@ -79,6 +79,15 @@ their output. Segmented targets are corrected one segment at a time. The
 **Use latest dump from TPX3 Dump** shortcuts select science dumps or corrected
 targets.
 
+To authorize one seeded calibration in advance, choose **Run after preflight**
+in Agent chat. Supply the recording roots, seed, and master output. Check the
+calibration settings and select **Authorize and send**. The workbench queues a
+matching proposal after preflight and reports skipped recordings. Replacing
+existing files in the batch requires the replacement option. A proposal outside
+the authorized scope opens the ordinary review.
+
+![Run after preflight dialog with example recording folders, master paths, and calibration settings](assets/agent-timewalk-authorization.png)
+
 ## Review and inspect a run
 
 The Agent presents an Ion TOF proposal. The user can check the input, trigger, bin width, and output before submitting.

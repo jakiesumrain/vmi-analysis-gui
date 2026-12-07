@@ -470,6 +470,14 @@ ridge and residuals, then choose \emph{Accept ring} to append the fit to the
 selected extracted \code{.txt} calibration file. TPX3 Dump supports reviewed
 timewalk correction of an HDF5 file or acquisition collection.
 
+For one seeded timewalk calibration, choose \emph{Run after preflight} in
+Agent chat. Enter the recording folders in processing order, the seed HDF5,
+and the master output. Check the calibration settings, then choose
+\emph{Authorize and send}. The workbench queues a matching batch after
+preflight and lists skipped recordings in chat. Select the replacement option
+to allow replacement of existing outputs for this batch. A proposal outside
+the authorized scope opens the usual review.
+
 Agent chat shows messages, approvals, and workflow results in time order.
 Earlier results stay in the chat when you approve a later step. Expand
 \emph{Workflow console} to read its log. It starts collapsed in Agent chat.
