@@ -69,8 +69,9 @@ cluster ToT cutoff.
 
 The skill uses `tpx3_timewalk_calibration` to process the recordings in the
 requested order and write the master HDF5 to the chosen path. Before approval,
-it checks prefixed calibration recordings and lists any multi-segment inputs
-it skips. At least one uninterrupted recording must remain. It uses the same
+it checks prefixed calibration recordings for restarts. If skipping is on, it
+lists skipped recordings and requires at least one uninterrupted recording.
+If skipping is off, any restart stops preflight. It uses the same
 dump options for each recording. The review shows the seed and output for each
 stage. An optional target is dumped with the master as its seed and corrected
 using the LUT in that target dump, which includes the target's statistics.
@@ -81,8 +82,9 @@ targets.
 
 To authorize one seeded calibration in advance, choose **Run after preflight**
 in Agent chat. Supply the recording roots, seed, and master output. Check the
-calibration settings and select **Authorize and send**. The workbench queues a
-matching proposal after preflight and reports skipped recordings. Replacing
+calibration settings and select **Authorize and send**. The proposal must cover
+every TPX3 recording in the selected folders and their subfolders. The workbench
+queues a complete, matching proposal after preflight and reports skipped recordings. Replacing
 existing files in the batch requires the replacement option. A proposal outside
 the authorized scope opens the ordinary review.
 

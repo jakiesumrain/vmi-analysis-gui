@@ -1,6 +1,7 @@
 """One-run authorization for an Agent timewalk calibration."""
 
 from dataclasses import dataclass
+from fnmatch import filter as match_names
 from functools import partial
 from itertools import groupby
 import json
@@ -25,6 +26,27 @@ def _check_outputs(paths, *, seed, replace):
             raise ValueError(f"The authorization does not cover replacing {path}.")
 
 
+class IncompleteTimewalkBatch(ValueError):
+    """A proposal must be corrected before it can use a batch authorization."""
+
+
+def _recordings_in(root):
+    if root.is_file():
+        return {root}
+
+    def fail_scan(error):
+        raise IncompleteTimewalkBatch(f"Could not scan authorized recording folder {root}: {error}") from error
+
+    recordings = set()
+    for directory, subfolders, filenames in root.walk(on_error=fail_scan):
+        subfolders[:] = [name for name in subfolders if not (directory / name).is_junction()]
+        if any((directory / name).is_file() for name in match_names(filenames, "*.tpx3")):
+            recordings.add(directory)
+    if not recordings:
+        raise IncompleteTimewalkBatch(f"No TPX3 recordings in the authorized folder {root}.")
+    return recordings
+
+
 @dataclass(frozen=True)
 class TimewalkAuthorization:
     roots: tuple[Path, ...]
@@ -41,8 +63,9 @@ class TimewalkAuthorization:
             "seed": _container_path(str(self.seed)), "output": _container_path(str(self.output)),
             "prefixed": self.prefixed, "skip_segmented": self.skip_segmented, "options": dict(self.options),
         }
-        return ("\n\n[The user authorized one timewalk calibration batch after preflight. Find recordings in every "
-                "listed root in the supplied order. Use vmi_panel propose with operation " + TIMEWALK_OPERATION
+        return ("\n\n[The user authorized one timewalk calibration batch after preflight. Include every recording in "
+                "the listed roots in the supplied order. Use each directory containing TPX3 frames as a recording. "
+                "Use vmi_panel propose with operation " + TIMEWALK_OPERATION
                 + ", the resulting ordered recordings list, and the settings below. Keep the seed and output paths "
                 "as supplied. The workbench checks the scope and queues a match. Report skipped recordings and follow "
                 "the returned job. Use the workbench to run this calibration.]\n" + json.dumps(scope, ensure_ascii=False))
@@ -59,6 +82,7 @@ class TimewalkAuthorization:
             raise ValueError("The proposed seed, output, or settings differ from the authorization.")
 
         # Check the actual files, including recordings that preflight skipped.
+        proposed = set()
         matched_roots = []
         for entry in params["recordings"]:
             source = resolve_path(entry)
@@ -67,7 +91,15 @@ class TimewalkAuthorization:
                          and all(path.is_relative_to(root) for path in files)), None)
             if root is None:
                 raise ValueError(f"The recording {entry} is outside the authorized folders and files.")
+            proposed.add(source)
             matched_roots.append(root)
+
+        expected_recordings = set().union(*(_recordings_in(root) for root in self.roots))
+        if missing := sorted(expected_recordings - proposed):
+            paths = ", ".join(_container_path(str(path)) for path in missing)
+            raise IncompleteTimewalkBatch(f"Include every authorized recording. Missing: {paths}")
+        if proposed - expected_recordings:
+            raise IncompleteTimewalkBatch("Propose each authorized recording once using its folder or selected file.")
         if tuple(root for root, _ in groupby(matched_roots)) != self.roots:
             raise ValueError("The proposal must use all authorized recording roots in the supplied order.")
 

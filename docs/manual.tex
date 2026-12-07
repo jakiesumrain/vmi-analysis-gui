@@ -473,8 +473,9 @@ timewalk correction of an HDF5 file or acquisition collection.
 For one seeded timewalk calibration, choose \emph{Run after preflight} in
 Agent chat. Enter the recording folders in processing order, the seed HDF5,
 and the master output. Check the calibration settings, then choose
-\emph{Authorize and send}. The workbench queues a matching batch after
-preflight and lists skipped recordings in chat. Select the replacement option
+\emph{Authorize and send}. Preflight checks that the batch covers every TPX3
+recording in the selected folders and their subfolders. The workbench queues a
+matching batch and lists skipped recordings in chat. Select the replacement option
 to allow replacement of existing outputs for this batch. A proposal outside
 the authorized scope opens the usual review.
 
@@ -2541,9 +2542,10 @@ recording folder must contain the TPX3 files directly. To extend a master,
 provide its HDF5 as the seed, list only new recordings, and choose a separate
 output. Use the seed's statistics cutoff for comparable recordings.
 Review each stage's input, seed, and output before approving. TPX3 Dump keeps
-intermediate HDF5 files and reports the master. With prefixed input, the skill
-lists and skips recordings with multiple segments. The remaining recordings
-keep their original order. For Serval input, select uninterrupted recordings.
+intermediate HDF5 files and reports the master. With prefixed input, preflight
+checks for restarts. When skipping is on, preflight lists recordings with
+multiple segments and keeps the remaining recordings in order. When skipping
+is off, a restart stops preflight. For Serval input, select uninterrupted recordings.
 To correct a separate target in the same workflow, also give the Agent
 the target input and an uncorrected dump path. The Agent presents the
 corrected output path for review. The target's LUT includes its own statistics.

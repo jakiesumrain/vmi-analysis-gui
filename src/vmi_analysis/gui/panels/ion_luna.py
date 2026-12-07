@@ -271,13 +271,16 @@ def _prepare_timewalk_workflow(registry, jobs, params):
         inputs[entry] = (source, paths)
 
     skipped = []
-    if prefixed and skip_segmented:
+    if prefixed:
         included = []
         for entry in recordings:
             source, paths = inputs[entry]
             with jobs.preview_read_access([source]) as stopping:
                 segments = calibration_segment_count(paths, frame_order(paths), stopping=stopping)
             if segments > 1:
+                if not skip_segmented:
+                    raise ValueError(f"Calibration recording {entry} has an acquisition restart ({segments} segments). "
+                                     "Enable Skip recordings with restarts or select uninterrupted recordings.")
                 skipped.append({"input": entry, "segments": segments})
             else:
                 included.append(entry)

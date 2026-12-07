@@ -24,7 +24,7 @@ from ..agent_panels import PanelInspection, PanelView, RunCapture, SkillLaunch
 from ..jobs import ACTIVE
 from .common import JobView, checkpoint_view, field_grid, file_url
 from .picker import LocalFilePicker
-from .agent_timewalk import open_timewalk_authorization
+from .agent_timewalk import IncompleteTimewalkBatch, open_timewalk_authorization
 
 
 MODEL_SETTINGS = "\0model-settings"
@@ -629,8 +629,12 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                         try:
                             if view is not None:
                                 raise ValueError("The authorization covers a timewalk batch from Agent chat.")
-                            authorization.prepare_submission(operation, parameters, job)
+                            await asyncio.to_thread(authorization.prepare_submission, operation, parameters, job)
+                        except IncompleteTimewalkBatch:
+                            raise
                         except (OSError, ValueError) as exc:
+                            if visible_session() is not session:
+                                return
                             session.discard_run_authorization(authorization)
                             inputs = {"Approval required": str(exc), **inputs}
                         else:

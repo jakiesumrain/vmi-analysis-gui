@@ -31,6 +31,11 @@ from vmi_analysis.gui.panels.common import adopt_agent_form
 from vmi_analysis.gui.panels.agent_timewalk import TimewalkAuthorization
 
 
+def _write_prefixed_frame(path, frame=1, clock=100):
+    trigger = (0x6F << 56) | (clock << 12) | (1 << 5)
+    path.write_bytes(struct.pack("<qqddQ", frame, 0, 1, 2, trigger))
+
+
 class AgentPanelTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -526,7 +531,7 @@ class AgentPanelTests(unittest.TestCase):
 
     def test_calibration_stage_opens_in_dump_and_stays_out_of_science_handoffs(self):
         raw = self.datasets / "calibration.tpx3"
-        raw.touch()
+        _write_prefixed_frame(raw)
         workflow, _ = self.registry.prepare(self.jobs, "tpx3_timewalk_calibration", {
             "recordings": ["/datasets/calibration.tpx3"], "output": "/workspace/master.h5",
         })
@@ -1182,7 +1187,7 @@ class AgentPanelTests(unittest.TestCase):
 
     def test_timewalk_workflow_chains_calibration_seeds_and_reserves_target_collections(self):
         for name in ("first", "second", "target"):
-            (self.datasets / f"{name}.tpx3").touch()
+            _write_prefixed_frame(self.datasets / f"{name}.tpx3")
         params = {
             "recordings": ["/datasets/first.tpx3", "/datasets/second.tpx3"],
             "output": "/workspace/master.h5",
@@ -1249,7 +1254,7 @@ class AgentPanelTests(unittest.TestCase):
 
     def test_timewalk_workflow_can_extend_a_master_without_overwriting_it(self):
         for name in ("first", "second"):
-            (self.datasets / f"{name}.tpx3").touch()
+            _write_prefixed_frame(self.datasets / f"{name}.tpx3")
         seed = self.workspace / "existing.h5"
         with h5py.File(seed, "w") as file:
             file["TimewalkMatrix"] = np.ones((1, 7))
@@ -1294,8 +1299,7 @@ class AgentPanelTests(unittest.TestCase):
             recording = self.datasets / name
             recording.mkdir()
             for frame, clock in enumerate(clocks, 1):
-                trigger = (0x6F << 56) | (clock << 12) | (1 << 5)
-                (recording / f"frame_{frame}.tpx3").write_bytes(struct.pack("<qqddQ", frame, 0, 1, 2, trigger))
+                _write_prefixed_frame(recording / f"frame_{frame}.tpx3", frame, clock)
 
         params = {
             "recordings": [f"/datasets/{name}" for name in ("first", "middle_restart", "last_valid", "last_restart")],
@@ -1320,6 +1324,10 @@ class AgentPanelTests(unittest.TestCase):
         self.assertTrue({self.datasets / name for name in ("first", "last_valid", "target_restart")} <= reads)
         self.assertTrue(reads.isdisjoint(self.datasets / name for name in ("middle_restart", "last_restart")))
         self.assertEqual(self.jobs.jobs(), [])
+        with self.assertRaisesRegex(ValueError, r"middle_restart has an acquisition restart \(2 segments\)"):
+            self.registry.prepare(self.jobs, operation, params | {"skip_segmented": False})
+        self.assertEqual(self.jobs.jobs(), [])
+        self.assertFalse((self.workspace / "master_step_001.h5").exists())
         workflow.owner = self.account.name
         self.jobs._jobs[workflow.id] = workflow
         self.assertEqual(self.registry.status(self.jobs, workflow.id)["skipped_recordings"], skipped)
@@ -1328,15 +1336,16 @@ class AgentPanelTests(unittest.TestCase):
             self.registry.prepare(self.jobs, operation, params | {"recordings": [item["input"] for item in skipped]})
 
     def test_agent_authorizes_one_timewalk_batch_before_preflight(self):
-        for name, clocks in (("scan11", (100, 200)), ("scan12", (200, 100))):
+        for name, clocks in (("scan11/first", (100, 200)), ("scan11/nested/second", (200, 300)),
+                             ("scan12", (200, 100))):
             recording = self.datasets / name
-            recording.mkdir()
+            recording.mkdir(parents=True)
             for frame, clock in enumerate(clocks, 1):
-                trigger = (0x6F << 56) | (clock << 12) | (1 << 5)
-                (recording / f"frame_{frame}.tpx3").write_bytes(struct.pack("<qqddQ", frame, 0, 1, 2, trigger))
+                _write_prefixed_frame(recording / f"frame_{frame}.tpx3", frame, clock)
         with h5py.File(self.workspace / "seed.h5", "w") as file:
             file["TimewalkMatrix"] = np.ones((1, 7))
-        params = {"recordings": ["/datasets/scan11", "/datasets/scan12"], "skip_segmented": True,
+        params = {"recordings": ["/datasets/scan11/first", "/datasets/scan11/nested/second", "/datasets/scan12"],
+                  "skip_segmented": True,
                   "seed": "/workspace/seed.h5", "output": "/workspace/master.h5", "options": {"ctot-cut": 50}}
         request = AgentRequest(self.account.name, self.workspace, self.root / "config", "https://example.org",
                                "model", "unused")
@@ -1347,11 +1356,11 @@ class AgentPanelTests(unittest.TestCase):
         client = Client(ui.page("/_test_agent_timewalk_authorization"))
         self.addCleanup(client.delete)
 
-        def proposal(key):
+        def proposal(key, proposed=params):
             session.handle_record({"type": "extension_ui_request", "id": key, "method": "input",
                                    "title": PANEL_REQUEST_TITLE, "placeholder": json.dumps({
                                        "action": "propose", "operation": ion_luna.TIMEWALK_OPERATION,
-                                       "parameters": params,
+                                       "parameters": proposed,
                                    })})
 
         real_button = ui.button
@@ -1379,11 +1388,20 @@ class AgentPanelTests(unittest.TestCase):
             self.assertIn('"ctot-cut": 50', session.send.call_args.args[0]["message"])
 
             refresh_panel = timers.call_args_list[1].args[1]
+            proposal("incomplete", params | {"recordings": params["recordings"][::2]})
+            asyncio.run(refresh_panel())
+            submit.assert_not_called()
+            self.assertEqual(session.answer_panel_request.call_args.args, (
+                "incomplete", {"error": "Include every authorized recording. Missing: /datasets/scan11/nested/second"},
+            ))
+            self.assertNotIn("Approve and run", clicks)
+            self.assertIsInstance(session.run_authorization, TimewalkAuthorization)
+
             proposal("authorized")
             asyncio.run(refresh_panel())
             submit.assert_called_once()
             job = submit.call_args.args[0]
-            self.assertEqual(len(job.stages), 1)
+            self.assertEqual(len(job.stages), 2)
             self.assertEqual(session.answer_panel_request.call_args.args[1]["skipped_recordings"],
                              [{"input": "/datasets/scan12", "segments": 2}])
             self.assertNotIn("Approve and run", clicks)
@@ -1396,7 +1414,7 @@ class AgentPanelTests(unittest.TestCase):
 
     def test_timewalk_authorization_checks_settings_paths_and_replacement(self):
         for name in ("inside", "outside"):
-            (self.datasets / f"{name}.tpx3").touch()
+            _write_prefixed_frame(self.datasets / f"{name}.tpx3")
         seed = self.workspace / "seed.h5"
         with h5py.File(seed, "w") as file:
             file["TimewalkMatrix"] = np.ones((1, 7))
