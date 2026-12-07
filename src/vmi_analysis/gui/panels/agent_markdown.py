@@ -23,7 +23,7 @@ def _local_image_url(path):
                                max_cache_age=0)
 
 
-def _image_url(src):
+def _image_url(src, cwd):
     value = unquote(src).replace("\\", "/")
     if value.startswith(("//", "/files/", "/workspace-file/", "/_nicegui/")):
         return None
@@ -34,7 +34,7 @@ def _image_url(src):
     if shared.SERVER and shared.current_account() is None:
         return None
     try:
-        path = resolve_path(value)
+        path = resolve_path(value, cwd=cwd)
         if not shared.SERVER and not Path(value).is_absolute() and not path.is_relative_to(shared.workspace_root()):
             return None
         if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file():
@@ -45,8 +45,9 @@ def _image_url(src):
 
 
 class _ImageTags(HTMLParser):
-    def __init__(self, html):
+    def __init__(self, html, cwd):
         super().__init__()
+        self.cwd = cwd
         self.offsets = [0, *(match.end() for match in re.finditer("\n", html))]
         self.replacements = []
 
@@ -54,7 +55,7 @@ class _ImageTags(HTMLParser):
         if tag != "img":
             return
         src = next((value for name, value in attrs if name == "src"), None)
-        if not src or not (url := _image_url(src)):
+        if not src or not (url := _image_url(src, self.cwd)):
             return
         markup = " ".join(name if value is None else f'{name}="{escape(url if name == "src" else value)}"'
                           for name, value in attrs)
@@ -66,12 +67,16 @@ class _ImageTags(HTMLParser):
 class AgentMarkdown(ui.markdown):
     """Resolve image paths after Markdown parsing and keep client sanitization."""
 
+    def __init__(self, content: str, *, cwd: Path | None = None):
+        self._cwd = cwd
+        super().__init__(content)
+
     def _handle_content_change(self, content):
         super()._handle_content_change(content)
         html = self._props["innerHTML"]
         if "<img" not in html.lower():
             return
-        images = _ImageTags(html)
+        images = _ImageTags(html, self._cwd)
         try:
             images.feed(html)
             images.close()

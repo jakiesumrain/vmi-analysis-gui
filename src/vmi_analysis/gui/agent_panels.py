@@ -205,19 +205,19 @@ def boolean(value):
     return value
 
 
-def resolve_path(value, *, write=False):
+def resolve_path(value, *, write=False, cwd=None):
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise ValueError("Enter a file or directory path.")
-    cwd = shared.workspace_root()
+    workspace = shared.workspace_root()
     if shared.SERVER:
         parts = PurePosixPath(value).parts
         if parts[:2] == ("/", "workspace"):
-            value = cwd.joinpath(*parts[2:])
+            value = workspace.joinpath(*parts[2:])
         elif parts[:2] == ("/", "datasets"):
             value = shared.SERVER.datasets.joinpath(*parts[2:])
         elif parts[:2] == ("/", "analysis"):
             value = shared.analysis_root(shared.current_account()).joinpath(*parts[2:])
-    return shared.checked_path(value, write=write, cwd=cwd)
+    return shared.checked_path(value, write=write, cwd=cwd or workspace)
 
 
 def _container_path(value):
