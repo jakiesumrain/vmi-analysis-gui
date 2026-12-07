@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 import sys
 
+import h5py
 from nicegui import ui
 
 from vmi_analysis.agent_backend import CLUSTERING_SKILL
@@ -214,6 +215,8 @@ def timewalk_workflow_operation(registry):
         "parameters": {
             "recordings": {"type": "array", "description": "Ordered list of distinct TPX3 files or directories."},
             "output": {"type": "path", "description": "Workspace path for the final master HDF5."},
+            "seed": {"type": "path", "description": "Optional existing master HDF5 for stage one. "
+                                                     "List only new recordings and choose a separate output."},
             "prefixed": {"type": "boolean", "default": True, "description": "Whether inputs have the 32-byte acquisition prefix."},
             "skip_segmented": {"type": "boolean", "default": False,
                                "description": "Check prefixed calibration inputs and skip recordings with restarts."},
@@ -240,6 +243,19 @@ def _prepare_timewalk_workflow(registry, jobs, params):
     prefixed = boolean(params.get("prefixed", True))
     skip_segmented = boolean(params.get("skip_segmented", False))
     master = resolve_path(params.get("output"), write=True)
+    initial_seed = None
+    if "seed" in params:
+        initial_seed = resolve_path(params["seed"])
+        if initial_seed.suffix.lower() not in HDF5_TYPES or not initial_seed.is_file():
+            raise ValueError("Choose an existing timewalk seed HDF5 file.")
+        with jobs.preview_read_access([initial_seed]):
+            try:
+                with h5py.File(initial_seed, "r") as file:
+                    matrix = file.get("TimewalkMatrix")
+                    if not isinstance(matrix, h5py.Dataset) or not matrix.size:
+                        raise ValueError("The timewalk seed needs a nonempty /TimewalkMatrix dataset.")
+            except OSError as exc:
+                raise ValueError("Could not read the timewalk seed HDF5 file.") from exc
 
     # Reject the same raw frames even if a file is also specified via its parent directory.
     selected_files = set()
@@ -277,17 +293,24 @@ def _prepare_timewalk_workflow(registry, jobs, params):
 
     def add_stage(label, step):
         access = command_access(step.cmd, step.cwd, prior_outputs=reserved_outputs)
+        if initial_seed is not None:
+            for output in access.writes:
+                if overlaps(output, initial_seed):
+                    raise ValueError("Choose workflow outputs that preserve the initial timewalk seed.")
+                if not output.is_dir():
+                    validate_distinct_output(output, [("initial timewalk seed", initial_seed)],
+                                             output_label="workflow output")
         if any(overlaps(path, earlier) for path in access.writes for earlier in reserved_outputs):
             raise ValueError("Choose distinct output paths for all workflow stages, including generated sidecars.")
         reserved_outputs.update(access.writes)
         stages.append(Stage(label, step.cmd, step.cwd, result=step))
 
-    seed = None
+    seed = str(initial_seed) if initial_seed is not None else None
     for index, entry in enumerate(recordings, 1):
         output = master if index == len(recordings) else master.with_name(f"{master.stem}_step_{index:03d}{master.suffix}")
         step, settings = registry.prepare_stage(
             jobs, "tpx3_dump", {**common, "input": entry, "output": str(output), "timewalk": seed},
-            calibration=True, pending_seed=seed is not None,
+            calibration=True, pending_seed=index > 1,
         )
         label = f"Calibration {index}"
         add_stage(label, step)

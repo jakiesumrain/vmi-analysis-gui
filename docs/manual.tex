@@ -2527,16 +2527,15 @@ pairs, and change the ion yield fit against paired GMD2 readings.
 \label{sec:timewalk-accumulation}
 
 \paragraph{Use the Agent.}
-Send \code{/skill:calibrate-tpx3-timewalk} in Agent chat to build a master
-timewalk calibration. Give the recordings in order, a destination HDF5,
-the input format, and any shared dump options. You can give one folder per
-recording. Place its TPX3 files directly in that folder. Review the input, seed,
-and output for each stage before approving. The workflow runs in TPX3 Dump,
-keeps the intermediate HDF5 files, and reports the master when complete.
-For prefixed input, the skill skips recordings with multiple segments and
-lists them with their segment counts in the review. The master uses the
-remaining recordings in their original order.
-For Serval input, select uninterrupted recordings yourself.
+Send \code{/skill:calibrate-tpx3-timewalk} in Agent chat. Give the recordings
+in order, a destination HDF5, the input format, and shared dump options. Each
+recording folder must contain the TPX3 files directly. To extend a master,
+provide its HDF5 as the seed, list only new recordings, and choose a separate
+output. Use the seed's statistics cutoff for comparable recordings.
+Review each stage's input, seed, and output before approving. TPX3 Dump keeps
+intermediate HDF5 files and reports the master. With prefixed input, the skill
+lists and skips recordings with multiple segments. The remaining recordings
+keep their original order. For Serval input, select uninterrupted recordings.
 To correct a separate target in the same workflow, also give the Agent
 the target input and an uncorrected dump path. The Agent presents the
 corrected output path for review. The target's LUT includes its own statistics.

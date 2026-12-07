@@ -1246,6 +1246,46 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(failed.status, "failed")
         self.assertEqual([stage.status for stage in failed.stages], ["done", "failed", "cancelled", "cancelled"])
 
+    def test_timewalk_workflow_can_extend_a_master_without_overwriting_it(self):
+        for name in ("first", "second"):
+            (self.datasets / f"{name}.tpx3").touch()
+        seed = self.workspace / "existing.h5"
+        with h5py.File(seed, "w") as file:
+            file["TimewalkMatrix"] = np.ones((1, 7))
+        params = {
+            "recordings": ["/datasets/first.tpx3", "/datasets/second.tpx3"],
+            "seed": "/workspace/existing.h5",
+            "output": "/workspace/extended.h5",
+        }
+        operation = "tpx3_timewalk_calibration"
+        job, summary = self.registry.prepare(self.jobs, operation, params)
+        first, final = job.stages
+        self.assertEqual(first.cmd[first.cmd.index("--timewalk-file") + 1], str(seed))
+        self.assertEqual(summary["Calibration 1"]["seed"], str(seed))
+        self.assertEqual(first.result.extra["panel_form"]["timewalk_file"], str(seed))
+        self.assertEqual(final.cmd[final.cmd.index("--timewalk-file") + 1], first.result.extra["output"])
+        self.assertIn(seed, job_access(job).reads)
+        self.assertNotIn(seed, job_access(job).writes)
+        self.assertEqual(self.jobs.jobs(), [])
+
+        invalid = self.workspace / "invalid.h5"
+        invalid.touch()
+        empty = self.workspace / "empty.h5"
+        with h5py.File(empty, "w") as file:
+            file["TimewalkMatrix"] = np.empty((0, 7))
+        sidecar = self.workspace / "extended_step_001_metadata.h5"
+        with h5py.File(sidecar, "w") as file:
+            file["TimewalkMatrix"] = np.ones((1, 7))
+        for change, error in (
+            ({"seed": "/workspace/missing.h5"}, "existing timewalk seed"),
+            ({"seed": "/workspace/invalid.h5"}, "Could not read"),
+            ({"seed": "/workspace/empty.h5"}, "nonempty /TimewalkMatrix"),
+            ({"output": "/workspace/existing.h5"}, "preserve the initial timewalk seed"),
+            ({"seed": "/workspace/extended_step_001_metadata.h5"}, "preserve the initial timewalk seed"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                self.registry.prepare(self.jobs, operation, params | change)
+
     def test_timewalk_skill_skips_recordings_with_restarts_and_keeps_the_seed_chain(self):
         for name, clocks in (("first", (100, 200)), ("middle_restart", (100, 50)),
                              ("last_valid", (200, 300)), ("last_restart", (300, 200, 100)),
