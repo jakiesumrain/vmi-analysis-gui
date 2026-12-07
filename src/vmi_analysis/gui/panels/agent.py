@@ -22,6 +22,7 @@ from ..agent_attachments import (IMAGE_SUFFIXES, MAX_ATTACHMENT_BYTES, MAX_ATTAC
 from ..agent_completion import path_completions
 from ..agent_panels import PanelInspection, PanelView, RunCapture, SkillLaunch
 from ..jobs import ACTIVE
+from .agent_markdown import AgentMarkdown
 from .common import JobView, checkpoint_view, field_grid, file_url
 from .picker import LocalFilePicker
 
@@ -492,8 +493,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         entry_id = session.record_approval(key, label)
         if entry_id is None:
             return None
-        snapshot = session.snapshot()
-        sync_transcript(snapshot["transcript_id"], snapshot["entries"])
+        sync_live_transcript(session, session.snapshot())
         approval = (session.id, key)
         approval_view = approval_slots[entry_id]
         notice, controls = approval_view
@@ -685,7 +685,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 ui.label("What would you like to analyze?")
             empty_state = empty
 
-    def add_entry(entry):
+    def add_entry(entry, *, cwd):
         kind = entry["kind"]
         with entries_column, ui.column().classes(f"vmi-agent-entry vmi-agent-entry-{kind} w-full") as row:
             element = row
@@ -721,7 +721,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                     ui.label(detail).classes("vmi-agent-tool-detail")
             elif entry["kind"] == "assistant":
                 ui.label("Agent").classes("vmi-overline")
-                element = ui.markdown(entry["text"]).classes("vmi-agent-message")
+                element = AgentMarkdown(entry["text"], cwd=cwd).classes("vmi-agent-message")
             elif entry["kind"] == "tool":
                 with ui.row().classes("vmi-agent-tool items-center gap-2"):
                     ui.icon("construction").props('aria-hidden="true"')
@@ -741,13 +741,13 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             if not refresh_view():
                 del running_views[job_id]
 
-    def sync_transcript(transcript_id, entries):
+    def sync_transcript(transcript_id, entries, *, cwd):
         if transcript_id != rendered_session or len(entries) < len(rendered):
             reset_transcript(transcript_id)
         empty_state.visible = not entries
         for index, entry in enumerate(entries):
             if index >= len(rendered):
-                add_entry(entry)
+                add_entry(entry, cwd=cwd)
             elif entry["kind"] in ("assistant", "user"):
                 kind, element = rendered[index]
                 if kind == "assistant" and element.content != entry["text"]:
@@ -755,6 +755,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 elif kind == "user" and element.text != entry["text"]:
                     element.text = entry["text"]
         refresh_running_views()
+
+    def sync_live_transcript(session, snapshot):
+        cwd = session.request.working_directory or session.request.workspace
+        sync_transcript(snapshot.get("transcript_id", snapshot["id"]), snapshot["entries"], cwd=cwd)
 
     def select_conversation(chat=None, project=None):
         nonlocal selected_chat, selected_project, follow_current, view_context, linked_run
@@ -1049,7 +1053,8 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 revision = history.entries_revision(selected_chat)
                 if rendered_session != archive_id or revision != saved_revision:
                     selected = history.chat(selected_chat.id)
-                    sync_transcript(archive_id, history.entries(selected))
+                    cwd = history.workspace / selected_project.folder if selected_project else history.workspace
+                    sync_transcript(archive_id, history.entries(selected), cwd=cwd)
                     title.text = selected.title
                     saved_revision = revision
                 else:
@@ -1062,11 +1067,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             if rendered_session is not None:
                 reset_transcript(None)
             return
-        transcript_id = snapshot.get("transcript_id", snapshot["id"])
         chat = visible.chat
         title.text = (chat.title if chat is not None and chat.title != "New chat" else
                       _conversation_title(snapshot["entries"]))
-        sync_transcript(transcript_id, snapshot["entries"])
+        sync_live_transcript(visible, snapshot)
         diagnostics = snapshot["diagnostics"]
         if diagnostics_cursor > len(diagnostics):
             diagnostics_log.clear()

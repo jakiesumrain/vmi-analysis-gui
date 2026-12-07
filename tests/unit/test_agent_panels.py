@@ -27,6 +27,7 @@ from vmi_analysis.ion_acquisition import SCHEMA
 from vmi_analysis.gui.resources import job_access
 from vmi_analysis.gui.panels import (accumulate, agent, binning, calibration, centroid, circularize, dark, gmd_map,
                                     ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof, movie, pes, shot_pairing)
+from vmi_analysis.gui.panels import agent_markdown
 from vmi_analysis.gui.panels.common import adopt_agent_form
 
 
@@ -1442,6 +1443,85 @@ class AgentPanelTests(unittest.TestCase):
         session.handle_record(record)
         clock[0] = 301
         self.assertFalse(session.take_panel_request("test-id"))
+
+    def test_agent_markdown_serves_shared_images_through_authorized_routes(self):
+        client = Client(ui.page("/_test_agent_markdown_shared"))
+        self.addCleanup(client.delete)
+        (self.workspace / "cutoff review.png").touch()
+        (self.datasets / "public.png").touch()
+        outside = self.root / "private.png"
+        outside.touch()
+        with client, patch.object(agent_markdown.app, "add_static_file") as static_file:
+            element = agent_markdown.AgentMarkdown(
+                f"![plot](</workspace/cutoff review.png>)\n\n![data](/datasets/public.png)\n\n"
+                f"![outside]({outside.as_posix()})\n\n![remote](https://example.org/plot.png)"
+            )
+            html = element._props["innerHTML"]
+            self.assertTrue(element._props["sanitize"])
+            self.assertIn('src="/workspace-file/private/cutoff%20review.png?t=', html)
+            self.assertIn('src="/workspace-file/datasets/public.png?t=', html)
+            self.assertEqual(html.count("/workspace-file/"), 2)
+            self.assertIn('src="https://example.org/plot.png"', html)
+            static_file.assert_not_called()
+
+    def test_agent_markdown_updates_local_images_without_rewriting_code(self):
+        client = Client(ui.page("/_test_agent_markdown_local"))
+        self.addCleanup(client.delete)
+        image = self.workspace / "cutoff review.png"
+        image.touch()
+        self.addCleanup(agent_markdown._local_image_url.cache_clear)
+        with client, patch.object(shared, "SERVER", None), patch.object(shared, "current_account", return_value=None), \
+                patch.object(shared, "workspace_root", return_value=self.workspace), \
+                patch.object(agent_markdown.app, "add_static_file", return_value="/agent-image/test") as static_file:
+            element = agent_markdown.AgentMarkdown("Thinking…")
+            element.content = (f"![cutoff](<{image.as_posix()}>)\n\n"
+                               "![relative](cutoff%20review.png)\n\n"
+                               f"```markdown\n![example](<{image.as_posix()}>)\n```")
+            html = element._props["innerHTML"]
+            self.assertEqual(html.count('src="/agent-image/test"'), 2)
+            self.assertIn("codehilite", html)
+            self.assertNotIn('alt="example"', html)
+            self.assertTrue(element._props["sanitize"])
+            self.assertEqual(static_file.call_count, 1)
+            self.assertEqual(static_file.call_args.kwargs["local_file"], image.resolve())
+
+    def test_agent_panel_uses_the_rendered_chats_project_for_relative_images(self):
+        history = shared.agent_history(self.account)
+        live_folder = self.workspace / "live"
+        saved_folder = self.workspace / "saved"
+        for folder in (self.workspace, live_folder, saved_folder):
+            (folder / "output").mkdir(parents=True)
+            (folder / "output" / "plot.png").touch()
+        live_project = history.create_project("Live project", live_folder)
+        saved_project = history.create_project("Saved project", saved_folder)
+        live_chat = history.create_chat(live_project.id)
+        saved_chat = history.save_entries(history.create_chat(saved_project.id), [
+            {"kind": "user", "text": "Saved analysis"},
+            {"kind": "assistant", "text": "![plot](output/plot.png)"},
+        ])
+        request = AgentRequest(self.account.name, self.workspace, self.root / "config", "https://example.org",
+                               "model", "unused", working_directory=live_folder)
+        session = AgentSession(request, None, history=history, chat=live_chat)
+        session._append_assistant("Working…")
+        client = Client(ui.page("/_test_agent_panel_project_images"))
+        self.addCleanup(client.delete)
+
+        with client, patch.object(agent.AGENTS, "current", return_value=session), \
+                patch.object(shared, "workspace_timer") as timers:
+            agent.build(self.jobs, registry=self.registry, navigate=Mock(), settings_dialog=ui.dialog(),
+                        connection_settings=ui.column(), history_navigation=ui.column())
+            live_message = next(e for e in client.elements.values() if isinstance(e, agent_markdown.AgentMarkdown))
+            session._append_assistant("\n\n![plot](output/plot.png)\n\n![root](/workspace/output/plot.png)")
+            timers.call_args_list[0].args[1]()
+            self.assertIn('src="/workspace-file/private/live/output/plot.png?t=', live_message._props["innerHTML"])
+            self.assertIn('src="/workspace-file/private/output/plot.png?t=', live_message._props["innerHTML"])
+
+            saved_button = next(e for e in client.elements.values() if isinstance(e, ui.button)
+                                and e.text == saved_chat.title)
+            listener = next(iter(saved_button._event_listeners))
+            client.handle_event({"id": saved_button.id, "listener_id": listener})
+            saved_message = next(e for e in client.elements.values() if isinstance(e, agent_markdown.AgentMarkdown))
+            self.assertIn('src="/workspace-file/private/saved/output/plot.png?t=', saved_message._props["innerHTML"])
 
     def test_approval_details_render_paths_and_nested_settings_as_plain_text(self):
         client = Client(ui.page("/_test_agent_approval_details"))
