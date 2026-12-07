@@ -21,8 +21,7 @@ from .panel_operations import build_registry
 from .startup import startup_port
 from .panels import (accumulate, agent, binning, calibration, centroid, circularize,
                      dark, delay_feature_covariance, electron_delay_scan, gmd2_shot_counts, gmd_map,
-                     ion_clustering_checklist, ion_delay_scan, ion_gated_electron_spectra,
-                     ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
+                     ion_delay_scan, ion_gated_electron_spectra, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
                      ion_tof_fallback, ion_unpack, movie, pes, pes_julia, shot_covariance, shot_pairing,
                      tof_energy_covariance)
 from .panels.common import file_url, init_zoom_overlay
@@ -131,7 +130,6 @@ TABS = [
     (ion_delay_scan.JOB_NAME, ion_delay_scan),
     (electron_delay_scan.JOB_NAME, electron_delay_scan),
     (gmd2_shot_counts.JOB_NAME, gmd2_shot_counts),
-    (ion_clustering_checklist.PANEL_NAME, ion_clustering_checklist),
     (shot_covariance.JOB_NAME, shot_covariance),
     (ion_gated_electron_spectra.JOB_NAME, ion_gated_electron_spectra),
     (delay_feature_covariance.JOB_NAME, delay_feature_covariance),
@@ -157,7 +155,6 @@ TAB_ICONS = {
     ion_delay_scan.JOB_NAME: "show_chart",
     electron_delay_scan.JOB_NAME: "multiline_chart",
     gmd2_shot_counts.JOB_NAME: "scatter_plot",
-    ion_clustering_checklist.PANEL_NAME: "checklist",
     shot_pairing.PANEL_NAME: "link",
     shot_covariance.JOB_NAME: "scatter_plot",
     tof_energy_covariance.JOB_NAME: "grid_on",
@@ -177,7 +174,7 @@ SIDEBAR_GROUPS = (
     ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, shot_pairing.PANEL_NAME,
                     tof_energy_covariance.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
     ("Experimental", ((None, (ion_delay_scan.JOB_NAME, electron_delay_scan.JOB_NAME,
-                              gmd2_shot_counts.JOB_NAME, ion_clustering_checklist.PANEL_NAME, shot_covariance.JOB_NAME,
+                              gmd2_shot_counts.JOB_NAME, shot_covariance.JOB_NAME,
                               ion_gated_electron_spectra.JOB_NAME, delay_feature_covariance.JOB_NAME)),)),
 )
 SIDEBAR_JS = files("vmi_analysis.gui.assets") / "sidebar.js"
@@ -503,8 +500,6 @@ def index(panel: str | None = None, pes_tab: str | None = None) -> None:
                                                          settings_dialog=settings_dialog,
                                                          connection_settings=connection_settings,
                                                          history_navigation=history_navigation)
-                            elif module is ion_clustering_checklist:
-                                module.build(navigate=navigate)
                             elif module in (ion_luna, ion_tof, ion_momenta, ion_live):
                                 module.build(MANAGER, ask_agent=handoff_to_agent)
                             else:
