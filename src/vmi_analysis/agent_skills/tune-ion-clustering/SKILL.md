@@ -16,6 +16,11 @@ The goal is to find well-separated raw flash candidates in the target TOF gate, 
 5. Prepare a controlled pair replay from the verified candidates. Use phase `prepare_replay` with a compatible whole-shot sample. For a local sample, use a reviewed analysis that preserves the exact candidate hits and their original cluster memberships. Run the replay at both space gaps with the chosen time and verify the single-flash controls before scoring merges. Show the merge maps. If validation fails, report it before changing the settings or sample.
 6. Use phase `yield` on normal-rate data with the same paired shots and verified TOF gate. Show the mean counts and common-sample power-law fits. Give the supported recommendation, its limits, and the links or paths to the intermediate and final results. If a meaningful choice still depends on experimental tolerances or a density scan, explain the trade-off and ask the user.
 
-After each diagnostic call `vmi_panel wait`, then `status` and `measure` on the returned job ID. The workbench shows the completed plots in the Agent workflow card. Point the user to the plot and give its result in words. Pause for requested review or an unresolved decision. If a job fails or is declined, stop the dependent work and explain its status.
+Use `vmi_panel wait` with each job ID. Use `vmi_panel status` when the job completes.
+
+- For `ion_clustering_diagnostics`, use `vmi_panel measure` to read the results. Show the plots from the Agent workflow card.
+- For `analysis_python`, make the script save PNG plots and a CSV or JSON table. Read the table from the output path in `status.files`. Show the plots in chat with the PNG paths from `status.files`. Use Markdown image syntax with the path in angle brackets, such as `![Flash overlay](<path from status>)`.
+
+Explain each result in words. Pause for requested review or an unresolved decision. If a job fails or the user declines it, stop the dependent work. Explain the job status.
 
 Offer settings as a recommendation. Ask separately if the user wants to apply them to a future dump.

@@ -7,6 +7,11 @@
 - For GMD2, check that the pairing report refers to the same acquisition and that the shift and shift method are known. Follow `shot_pairing` or the alignment review in `ion_dump_to_tof` if the user needs a report. A saved report can be used for ion yield without an electron centroid checkpoint. The report still fixes the complete shot triples.
 - If the TOF gate is missing, use `ion_tof` on the matching dump and show the raw-hit spectrum through the Ion TOF result. Ask before using a candidate gate. Two overlapping or weak peaks require review even when the spectrum has an obvious global maximum.
 
+## Input files for reviewed Python
+
+- In local mode, pass files inside the workbench workspace to `analysis_python`. When creating a dump or pairing report for reviewed Python, select an output path inside the workspace. If input files are outside the workspace, copy the required files into a new workspace folder. Use the copy paths in `inputs`.
+- For a standalone dump, keep the HDF5 file with its matching metadata sidecar. For a segmented dump, keep the `.segments.json` index with its data and metadata files. Preserve the relative paths in the index. Use the pairing report for the same acquisition.
+
 ## Sample and sweep
 
 - Start with a sparse recording when available. Otherwise use the lowest quarter of paired GMD2 as a starting sample. Check the raw hits in the TOF gate before choosing a selector. Use all shots when the recording is sparse or the user requests a broader sample.
