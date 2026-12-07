@@ -25,6 +25,7 @@ from ..jobs import ACTIVE
 from .agent_markdown import AgentMarkdown
 from .common import JobView, checkpoint_view, field_grid, file_url
 from .picker import LocalFilePicker
+from .agent_timewalk import IncompleteTimewalkBatch, open_timewalk_authorization
 
 
 MODEL_SETTINGS = "\0model-settings"
@@ -208,6 +209,8 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                     attach_folder = ui.menu_item("Attach folder")
             model_select = ui.select({}, label="Model").props(
                 'borderless dense hide-dropdown-icon aria-label="Model"').classes("vmi-agent-model")
+            authorize_button = ui.button("Run after preflight", on_click=lambda: open_timewalk_authorization(jobs, send)) \
+                .props("flat dense no-caps").tooltip("Authorize one TPX3 timewalk batch")
             with ui.button(icon="arrow_upward").props(
                     'round color=primary unelevated aria-label="Send"').classes("vmi-agent-send") as send_button:
                 send_tooltip = ui.tooltip("Send (Enter)")
@@ -507,7 +510,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         except RuntimeError as exc:
             show_error(exc)
 
-    async def decide(session, key, job, approved, *, rebuild=None, interactive=None):
+    async def decide(session, key, job, approved, *, rebuild=None, interactive=None, authorization=None):
         nonlocal view_context
         if approved and rebuild is not None:
             try:
@@ -515,7 +518,8 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             except (OSError, TypeError, ValueError) as exc:
                 ui.notify(str(exc), type="warning")
                 return
-        if visible_session() is not session or not session.take_panel_request(key):
+        claim = {"authorization": authorization} if authorization is not None else {}
+        if visible_session() is not session or not session.take_panel_request(key, **claim):
             ui.notify("This approval request is no longer pending.", type="warning")
             return
         label = job.name if job is not None else "Agent draft"
@@ -526,7 +530,14 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             context_note.text = ""
             context_note.visible = False
         clear_approval()
-        session.record_timeline("approval_decision", f"{'Approved' if approved else 'Declined'} · {label}")
+        if authorization is not None:
+            skipped = job.extra["skipped_recordings"]
+            detail = f"{len(job.stages)} stages · {job.extra['master_calibration']}\nSeed {authorization.seed}"
+            if skipped:
+                detail += "\nSkipped recordings: " + ", ".join(item["input"] for item in skipped)
+            session.record_timeline("approval_decision", f"Authorized before preflight · {label}", detail)
+        else:
+            session.record_timeline("approval_decision", f"{'Approved' if approved else 'Declined'} · {label}")
         if not approved:
             await answer(session, key, {"status": "declined"})
             return
@@ -540,7 +551,10 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             session.record_timeline("approval_decision", "Could not start the approved run", str(exc))
             await answer(session, key, {"error": str(exc)})
             return
-        await answer(session, key, {"job_id": submitted.id, "panel": submitted.name, "status": submitted.status})
+        result = {"job_id": submitted.id, "panel": submitted.name, "status": submitted.status}
+        if authorization is not None:
+            result["skipped_recordings"] = skipped
+        await answer(session, key, result)
 
     def track_run(session, job):
         on_admit, on_terminal = job.on_admit, job.on_terminal
@@ -598,6 +612,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                 case "propose":
                     operation = request.get("operation")
                     parameters = request.get("parameters", {})
+                    authorization = session.run_authorization
                     view = view_context[1] if view_id is not None else None
                     if isinstance(view, PanelInspection):
                         raise ValueError("Use inspect to read this panel's preview.")
@@ -610,6 +625,21 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                         jobs, operation, parameters)
                     if visible_session() is not session:
                         return
+                    if authorization is not None:
+                        try:
+                            if view is not None:
+                                raise ValueError("The authorization covers a timewalk batch from Agent chat.")
+                            await asyncio.to_thread(authorization.prepare_submission, operation, parameters, job)
+                        except IncompleteTimewalkBatch:
+                            raise
+                        except (OSError, ValueError) as exc:
+                            if visible_session() is not session:
+                                return
+                            session.discard_run_authorization(authorization)
+                            inputs = {"Approval required": str(exc), **inputs}
+                        else:
+                            await decide(session, key, job, True, authorization=authorization)
+                            return
                     if view is not None:
                         async def approve(edits):
                             if interactive is not None:
@@ -1047,6 +1077,8 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
         can_open_chat = connected and (visible is None or not visible.active)
         send_button.set_enabled(stop_visible or not connecting and not sending and not uploading and not archiving
                                 and (ready or can_open_chat))
+        authorize_button.set_enabled(not connecting and not sending and not uploading and not archiving
+                                     and view_context is None and (ready or can_open_chat))
         if snapshot is None and selected_chat is not None:
             archive_id = f"saved:{selected_chat.id}"
             try:
@@ -1200,7 +1232,7 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             sending = False
             refresh()
 
-    async def send():
+    async def send(*, run_authorization=None):
         nonlocal linked_run, sending
         if sending or connecting or archiving:
             return
@@ -1211,7 +1243,11 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             if uploading:
                 raise RuntimeError("Wait for the attachments to finish uploading.")
             message = prompt.value or ""
-            if await run_slash(message, session):
+            if run_authorization is not None:
+                if view_context is not None or (session is not None and session.running):
+                    raise RuntimeError("Use an idle Agent chat to authorize a timewalk batch.")
+                message = message.strip() or "Extend the timewalk master with the authorized recordings."
+            elif await run_slash(message, session):
                 if prompt.value == message:
                     prompt.value = ""
                 refresh()
@@ -1256,6 +1292,9 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
                                   "Report the measurement method returned by the tool.]\n"
                                   + json.dumps(registry.measurement_context(run)))
             prompt_options = {}
+            if run_authorization is not None:
+                model_context += run_authorization.model_context()
+                prompt_options["run_authorization"] = run_authorization
             if image_paths:
                 account = shared.current_account()
                 roots = (account.root, shared.SERVER.datasets, shared.analysis_root(account)) if account else ()
@@ -1265,8 +1304,9 @@ def _build_page(jobs, *, registry, navigate, settings_dialog, connection_setting
             if run:
                 prompt_options["linked_run"] = f"Linked run · {run.name} · {run.id}"
             prompt_options.update(model_context=model_context, attachments=references)
+            draft = prompt.value
             await submit_prompt(session, message, **prompt_options)
-            if prompt.value == message:
+            if prompt.value == draft:
                 prompt.value = ""
             for path in paths:
                 if path in attached_paths:

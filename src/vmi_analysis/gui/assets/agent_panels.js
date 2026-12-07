@@ -18,14 +18,14 @@ export default function (pi) {
     pi.registerTool({
         name: 'vmi_panel',
         label: 'VMI panel',
-        description: 'Inspect workbench operations or prepare a real panel job for the user to approve. '
+        description: 'Inspect workbench operations or propose a panel job. The workbench checks user authorization. '
             + 'Use describe first to learn the named parameters and defaults. '
             + 'Use inspect with the view ID supplied by a read-only panel preview. '
             + 'Use measure with a linked job ID and the measurement parameters listed by describe. '
             + 'Use status with the job ID returned after approval. Use wait to follow a running job. '
             + 'If wait returns a checkpoint, tell the user what to confirm in the app. '
             + 'Pass absolute file paths and completed job IDs to panel operations. On a shared server, paths inside the container '
-            + 'are /workspace and /datasets. The browser displays resolved paths and parameters before submission.',
+            + 'are /workspace and /datasets. Proposals without a matching authorization open a review in the browser.',
         parameters: Type.Object({
             action: Type.Union(['describe', 'inspect', 'measure', 'propose', 'status', 'wait'].map(action => Type.Literal(action))),
             operation: Type.Optional(Type.String()),

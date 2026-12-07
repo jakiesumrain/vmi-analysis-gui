@@ -35,8 +35,8 @@ VMI_SYSTEM_PROMPT = (
     "You are the VMI Analysis Agent, embedded in the VMI Analysis workbench. "
     "Help users run and interpret velocity-map imaging analyses. "
     "Introduce yourself as the VMI Analysis Agent. If asked what powers you, explain that you run on the Pi agent runtime. "
-    "Use vmi_panel to discover supported workbench operations, propose runs for user approval, "
-    "and inspect available results. Follow the workbench approval flow for panel runs."
+    "Use vmi_panel to discover supported workbench operations, propose runs, and inspect available results. "
+    "The workbench checks each proposal for user approval or a matching authorization given before preflight."
 )
 SLASH_CONTROLS = {
     "new": ("new_session", "Start a new conversation"),
@@ -373,6 +373,7 @@ class AgentSession:
         self._stop_thread: threading.Thread | None = None
         self._command_counter = 0
         self._panel_requests = {}
+        self._run_authorization = None
         self._activity = ""
         self._model = request.model
         self._pending_model: tuple[str, str] | None = None
@@ -497,7 +498,7 @@ class AgentSession:
                 self._pending_model = (request_id, model)
 
     def prompt(self, message: str, *, model_context: str = "", attachments: tuple[str, ...] = (),
-               images: tuple[dict, ...] = (), linked_run: str = "") -> None:
+               images: tuple[dict, ...] = (), linked_run: str = "", run_authorization=None) -> None:
         if not message.strip():
             raise ValueError("Enter an instruction first.")
         if len(message) > 100_000:
@@ -518,6 +519,9 @@ class AgentSession:
                 raise RuntimeError("Wait for the current command to finish.")
             if images and self._model not in self.request.image_models:
                 raise ValueError("This model is configured for text only. Select an image-capable model or remove the images.")
+            if run_authorization is not None and self.status != "ready":
+                raise RuntimeError("Wait for the current reply before authorizing a batch.")
+            self._run_authorization = run_authorization
             self._append("user", message, "\n".join(filter(None, (*attachments, linked_run))))
             follow_up = self.status == "running"
             if follow_up:
@@ -529,6 +533,7 @@ class AgentSession:
             self.send(command)
         except RuntimeError:
             with self._lock:
+                self._run_authorization = None
                 if not follow_up and not self._run_started and self.status == "running":
                     self.status = "ready"
             raise
@@ -538,6 +543,7 @@ class AgentSession:
             if self.status != "running":
                 return
             self._panel_requests.clear()
+            self._run_authorization = None
             self._activity = "Stopping the reply…"
         self.send({"type": "abort"})
         self._append("status", "Abort requested; waiting for the current run to stop.")
@@ -577,11 +583,26 @@ class AgentSession:
                 return key, self._panel_requests[key][0]
             return None
 
-    def take_panel_request(self, key):
+    @property
+    def run_authorization(self):
         with self._lock:
+            return self._run_authorization
+
+    def discard_run_authorization(self, authorization):
+        with self._lock:
+            if self._run_authorization is authorization:
+                self._run_authorization = None
+
+    def take_panel_request(self, key, *, authorization=None):
+        with self._lock:
+            if authorization is not None and self._run_authorization is not authorization:
+                return False
             request = self._panel_requests.pop(key, None)
-            return (request is not None and self.running and request[1] > self.clock()
-                    and not self._stop_requested.is_set())
+            if request is None or not self.running or request[1] <= self.clock() or self._stop_requested.is_set():
+                return False
+            if authorization is not None:
+                self._run_authorization = None
+            return True
 
     def record_approval(self, key, title):
         with self._lock:
@@ -670,6 +691,7 @@ class AgentSession:
             with self._lock:
                 self._run_started = False
                 self._panel_requests.clear()
+                self._run_authorization = None
                 self._active_tools.clear()
                 self._activity = ""
                 self._save_transcript()
@@ -781,6 +803,7 @@ class AgentSession:
             self._command_catalog_ready.set()
             self.status = status
             self._panel_requests.clear()
+            self._run_authorization = None
             self.error = self._redact(error)
             self._assistant_index = None
             self._save_transcript()

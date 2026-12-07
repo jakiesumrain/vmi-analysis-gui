@@ -27,7 +27,7 @@ The table describes the registered actions in the current application. The Agent
 | Circularize | `circularize`, `circularize_checkpoint` | Correct an image, or export measured or circularized centroids with a shot roster and an integer histogram. |
 | PES (PyAbel) | `pes`, `pes_fit`, `pes_shot_bootstrap` | Generate spectra and anisotropy from VMI images or a corrected checkpoint. Measure a uniform-grid bin, review a peak fit from **Ask Agent**, or bootstrap a completed checkpoint spectrum and optional fixed peak windows. |
 | PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks, estimate yield and β errors, and check how those errors change with the shot-bootstrap block length. Uncertainties and diagnostics inherit the fit's quadrant selection. Requires a local Julia environment. |
-| TPX3 Dump | `tpx3_dump`, `tpx3_timewalk`, `tpx3_timewalk_calibration` | Prepare a LUNA dump, correct a dump or collection, or build a master timewalk calibration from ordered recordings and optionally correct a separate target. |
+| TPX3 Dump | `tpx3_dump`, `tpx3_timewalk`, `tpx3_timewalk_calibration` | Prepare a LUNA dump, correct a dump or collection, or build or extend a master timewalk calibration from ordered recordings and optionally correct a separate target. |
 | TPX3 Dump (tune ion clustering) | `ion_clustering_sweep`, `ion_clustering_diagnostics` | Review a raw TOF gate and flash sample, run LUNA at several gaps, score pair replays, and compare paired-shot yield. Each diagnostic plot appears in its Agent workflow card. |
 | Ion TOF | `ion_tof`, `ion_tof_gate`, `ion_tof_fit` | Prepare spectra, GMD2 gating with optional per-shot weighting, and Gaussian fits. Inspect linked completed spectra and saved fits through registered measurements. |
 | Ion–Electron Shot Pairing | `shot_pairing` | Match ion and electron timestamps for one delay. Set `gmd_shift` and optionally `gmd_shift_by`, which defaults to ion frame numbers. Use `tof_gate_job_id` to reuse a shift from the same acquisition and count by saved ion row, as Ion TOF does. Read the counts, shift, and counting method with `measure` and empty parameters. |
@@ -69,8 +69,9 @@ cluster ToT cutoff.
 
 The skill uses `tpx3_timewalk_calibration` to process the recordings in the
 requested order and write the master HDF5 to the chosen path. Before approval,
-it checks prefixed calibration recordings and lists any multi-segment inputs
-it skips. At least one uninterrupted recording must remain. It uses the same
+it checks prefixed calibration recordings for restarts. If skipping is on, it
+lists skipped recordings and requires at least one uninterrupted recording.
+If skipping is off, any restart stops preflight. It uses the same
 dump options for each recording. The review shows the seed and output for each
 stage. An optional target is dumped with the master as its seed and corrected
 using the LUT in that target dump, which includes the target's statistics.
@@ -78,6 +79,16 @@ Individual calibration stages reopen in **Dump TPX3**, where you can inspect
 their output. Segmented targets are corrected one segment at a time. The
 **Use latest dump from TPX3 Dump** shortcuts select science dumps or corrected
 targets.
+
+To authorize one seeded calibration in advance, choose **Run after preflight**
+in Agent chat. Supply the recording roots, seed, and master output. Check the
+calibration settings and select **Authorize and send**. The proposal must cover
+every TPX3 recording in the selected folders and their subfolders. The workbench
+queues a complete, matching proposal after preflight and reports skipped recordings. Replacing
+existing files in the batch requires the replacement option. A proposal outside
+the authorized scope opens the ordinary review.
+
+![Run after preflight dialog with example recording folders, master paths, and calibration settings](assets/agent-timewalk-authorization.png)
 
 ## Review and inspect a run
 

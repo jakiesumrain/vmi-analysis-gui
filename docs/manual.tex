@@ -470,6 +470,15 @@ ridge and residuals, then choose \emph{Accept ring} to append the fit to the
 selected extracted \code{.txt} calibration file. TPX3 Dump supports reviewed
 timewalk correction of an HDF5 file or acquisition collection.
 
+For one seeded timewalk calibration, choose \emph{Run after preflight} in
+Agent chat. Enter the recording folders in processing order, the seed HDF5,
+and the master output. Check the calibration settings, then choose
+\emph{Authorize and send}. Preflight checks that the batch covers every TPX3
+recording in the selected folders and their subfolders. The workbench queues a
+matching batch and lists skipped recordings in chat. Select the replacement option
+to allow replacement of existing outputs for this batch. A proposal outside
+the authorized scope opens the usual review.
+
 Agent chat shows messages, approvals, and workflow results in time order.
 Earlier results stay in the chat when you approve a later step. Expand
 \emph{Workflow console} to read its log. It starts collapsed in Agent chat.
@@ -2527,16 +2536,16 @@ pairs, and change the ion yield fit against paired GMD2 readings.
 \label{sec:timewalk-accumulation}
 
 \paragraph{Use the Agent.}
-Send \code{/skill:calibrate-tpx3-timewalk} in Agent chat to build a master
-timewalk calibration. Give the recordings in order, a destination HDF5,
-the input format, and any shared dump options. You can give one folder per
-recording. Place its TPX3 files directly in that folder. Review the input, seed,
-and output for each stage before approving. The workflow runs in TPX3 Dump,
-keeps the intermediate HDF5 files, and reports the master when complete.
-For prefixed input, the skill skips recordings with multiple segments and
-lists them with their segment counts in the review. The master uses the
-remaining recordings in their original order.
-For Serval input, select uninterrupted recordings yourself.
+Send \code{/skill:calibrate-tpx3-timewalk} in Agent chat. Give the recordings
+in order, a destination HDF5, the input format, and shared dump options. Each
+recording folder must contain the TPX3 files directly. To extend a master,
+provide its HDF5 as the seed, list only new recordings, and choose a separate
+output. Use the seed's statistics cutoff for comparable recordings.
+Review each stage's input, seed, and output before approving. TPX3 Dump keeps
+intermediate HDF5 files and reports the master. With prefixed input, preflight
+checks for restarts. When skipping is on, preflight lists recordings with
+multiple segments and keeps the remaining recordings in order. When skipping
+is off, a restart stops preflight. For Serval input, select uninterrupted recordings.
 To correct a separate target in the same workflow, also give the Agent
 the target input and an uncorrected dump path. The Agent presents the
 corrected output path for review. The target's LUT includes its own statistics.
