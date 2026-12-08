@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from ipaddress import ip_address
+from math import isfinite, log10
 from secrets import token_urlsafe
 from subprocess import SubprocessError
 
@@ -16,7 +17,7 @@ from vmi_analysis.live_electron import FrameResult, FrameSettings, LiveFrameWork
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
-from ..centroid_plots import _style, plot_options
+from ..centroid_plots import _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
 from .common import field_grid, num_input, path_input, persist
 
 
@@ -44,6 +45,15 @@ class FrameFeed:
             density += result.density
         self.latest = result
         self.frames += 1
+
+
+@dataclass(frozen=True)
+class PlotDisplay:
+    detector_x_min: float | None = None
+    detector_y_min: float | None = None
+    spectrum_x_min: float | None = None
+    spectrum_y_min: float | None = None
+    log_counts: bool = False
 
 
 _feeds: dict[str, FrameFeed] = {}
@@ -118,25 +128,51 @@ async def receive_frame(request: Request):
         feed.busy = False
 
 
-def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False):
+def _spectrum_axis(minimum, values):
+    if minimum is not None and minimum >= values.max():
+        maximum = minimum + max(abs(minimum) * 0.05, 1.0)
+        if isfinite(maximum):
+            return linear_axis_limits(minimum, maximum)
+        minimum = None
+    return linear_axis_limits(minimum, None)
+
+
+def _centroid_heatmap(counts, edges, log_counts):
+    hover = "X %{x:.1f}<br>Y %{y:.1f}<br>"
+    if not log_counts:
+        return go.Heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale="Viridis",
+                          colorbar={"title": "Counts", "thickness": 12},
+                          hovertemplate=hover + "%{z} counts<extra></extra>")
+    trace = _heatmap(counts, logarithmic=True)
+    high = max(float(trace.zmax), log10(2))
+    ticks, labels = _log_colorbar_ticks(0, high, include_endpoints=True)
+    return trace.update(x=edges, y=edges, zmin=0, zmax=high, colorscale="Viridis",
+                        colorbar={"title": "Counts<br>(log)", "thickness": 12, "tickvals": ticks, "ticktext": labels},
+                        hovertemplate=hover + "%{customdata} counts<extra></extra>")
+
+
+def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False, display=PlotDisplay()):
     histogram = _style(go.Figure(), "Accumulated 2D centroid histogram" if accumulated else "2D centroid histogram")
     spectrum = _style(go.Figure(), "Accumulated energy spectrum" if accumulated else "Energy spectrum")
     for chart in (histogram, spectrum):
-        chart.update_layout(height=660, margin={"t": 60}, uirevision=revision)
+        chart.update_layout(height=660, margin={"t": 60})
+    histogram.update_layout(uirevision=f"{revision}:{display.detector_x_min}:{display.detector_y_min}")
+    spectrum.update_layout(uirevision=f"{revision}:{display.spectrum_x_min}:{display.spectrum_y_min}")
     histogram.update_xaxes(title="Detector X (pixels)", constrain="domain")
     histogram.update_yaxes(title="Detector Y (pixels)", scaleanchor="x", scaleratio=1, constrain="domain")
     calibrated = settings is not None and settings.alpha is not None
     spectrum.update_xaxes(title="Electron kinetic energy (eV)" if calibrated else "Radius squared (px²)")
     spectrum.update_yaxes(title="Electron yield (electrons/eV)" if calibrated else "Electron yield (electrons/px²)")
     if settings is not None:
-        histogram.update_xaxes(range=[0.5, settings.side + 0.5])
-        histogram.update_yaxes(range=[0.5, settings.side + 0.5])
+        maximum = settings.side + 0.5
+        for axis, minimum in ((histogram.update_xaxes, display.detector_x_min),
+                              (histogram.update_yaxes, display.detector_y_min)):
+            axis(range=[0.5 if minimum is None else minimum, maximum])
     if data is not None:
         counts, density = data
-        edges = settings.histogram_edges
-        histogram.add_heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale="Viridis",
-                              colorbar={"title": "Counts", "thickness": 12},
-                              hovertemplate="X %{x:.1f}<br>Y %{y:.1f}<br>%{z} counts<extra></extra>")
+        histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts))
+        spectrum.update_xaxes(**_spectrum_axis(display.spectrum_x_min, energy))
+        spectrum.update_yaxes(**_spectrum_axis(display.spectrum_y_min, density))
         spectrum.add_scatter(x=energy, y=density, mode="lines",
                              hovertemplate="%{x:.5g}<br>%{y:.5g}<extra></extra>")
     return histogram, spectrum
@@ -153,6 +189,7 @@ def build(_jobs):
     sibling = shared.workspace_root().parent
     token = None
     feed = None
+    shown_feed = None
     displayed = 0
 
     def field(key, widget):
@@ -194,6 +231,18 @@ def build(_jobs):
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
 
+    with theme.panel_card():
+        theme.form_section("Plot display")
+        with field_grid():
+            detector_x_min = number("detector_x_min", "Detector X min (pixels)").props('placeholder="Auto"')
+            detector_y_min = number("detector_y_min", "Detector Y min (pixels)").props('placeholder="Auto"')
+            spectrum_x_min = number("spectrum_x_min", "Spectrum X min").props('placeholder="Auto"')
+            spectrum_y_min = number("spectrum_y_min", "Spectrum Y min").props('placeholder="Auto"')
+        log_counts = field("log_counts", ui.checkbox("Log color scale for both 2D histograms", value=False))
+        detector_warning = ui.label("Detector minimums must be below the upper frame edge.") \
+            .classes("vmi-caption text-negative").props("role=status")
+        detector_warning.set_visibility(False)
+
     def plot_pair(*, accumulated=False):
         with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
             return [ui.plotly(plot_options(figure)).classes("w-full min-w-0")
@@ -206,22 +255,31 @@ def build(_jobs):
     controls = (basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
                 threshold, min_area, overlap_area, merge_radius)
 
-    def draw(settings, energy=None, latest=None, totals=None):
+    def draw():
+        nonlocal displayed
+        settings = shown_feed.worker.settings if shown_feed is not None else None
+        energy = shown_feed.worker.energy if shown_feed is not None else None
+        latest = shown_feed.latest if shown_feed is not None else None
+        totals = shown_feed.totals if shown_feed is not None else None
+        detector_max = settings.side + 0.5 if settings is not None else float("inf")
+        values = (detector_x_min.value, detector_y_min.value, spectrum_x_min.value, spectrum_y_min.value)
+        det_x, det_y, spec_x, spec_y = (value if value is not None and isfinite(value) else None for value in values)
+        valid_x = det_x if det_x is None or det_x < detector_max else None
+        valid_y = det_y if det_y is None or det_y < detector_max else None
+        detector_warning.set_visibility((valid_x, valid_y) != (det_x, det_y))
+        display = PlotDisplay(valid_x, valid_y, spec_x, spec_y, log_counts.value)
         latest_data = (latest.histogram, latest.density) if latest is not None else None
-        figures = (*_figures(settings, energy, latest_data, revision=token),
-                   *_figures(settings, energy, totals, revision=token, accumulated=True))
+        figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display),
+                   *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True))
         for plot, figure in zip(plots, figures, strict=True):
             plot.update_figure(plot_options(figure))
+        if latest is not None:
+            displayed = shown_feed.frames
+            counters.set_text(f"Frame {displayed:,} · {int(latest.histogram.sum()):,} detections · {latest.elapsed_ms:.1f} ms")
+            total_counters.set_text(f"Frames accumulated {displayed:,} · {int(totals[0].sum()):,} detections")
 
-    def show_frames(active_feed):
-        nonlocal displayed
-        if active_feed.frames == displayed:
-            return
-        displayed = active_feed.frames
-        result = active_feed.latest
-        draw(active_feed.worker.settings, active_feed.worker.energy, result, active_feed.totals)
-        counters.set_text(f"Frame {displayed:,} · {int(result.histogram.sum()):,} detections · {result.elapsed_ms:.1f} ms")
-        total_counters.set_text(f"Frames accumulated {displayed:,} · {int(active_feed.totals[0].sum()):,} detections")
+    for widget in (detector_x_min, detector_y_min, spectrum_x_min, spectrum_y_min, log_counts):
+        widget.on_value_change(draw)
 
     async def stop(message="Stopped", *, update_ui=True):
         nonlocal token, feed
@@ -230,7 +288,8 @@ def build(_jobs):
         active_token, active_feed = token, feed
         if update_ui:
             button.disable()
-            show_frames(active_feed)
+            if active_feed.frames != displayed:
+                draw()
         try:
             await _close_feed(active_token, active_feed)
         except (OSError, SubprocessError) as exc:
@@ -251,13 +310,13 @@ def build(_jobs):
             return
         if feed.error or feed.worker.process.poll() is not None:
             await stop(feed.error or str(feed.worker._failure()))
-        else:
-            show_frames(feed)
+        elif feed.frames != displayed:
+            draw()
 
     timer = ui.timer(0.25, refresh, active=False)
 
     async def start_or_stop():
-        nonlocal token, feed, displayed
+        nonlocal token, feed, shown_feed, displayed
         if feed is not None:
             await stop()
             return
@@ -271,10 +330,11 @@ def build(_jobs):
             return
         token = token_urlsafe(24)
         _feeds[token] = active
+        shown_feed = active
         displayed = 0
         counters.set_text("")
         total_counters.set_text("0 frames accumulated")
-        draw(settings)
+        draw()
         status.set_text("Preparing Julia and the pBASEX response…")
         button.text = "Stop receiving"
         for control in controls:

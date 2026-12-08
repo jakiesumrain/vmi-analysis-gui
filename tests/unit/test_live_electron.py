@@ -43,6 +43,26 @@ class FrameWorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(config.histogram_edges[-2:], [513.5, 514.5])
 
 
+class FramePlotTests(unittest.TestCase):
+    def test_shared_display_minimums_and_log_colors_keep_original_counts(self):
+        counts = np.array([[0, 1, 10], [0, 0, 0], [0, 0, 0]], dtype="<u4")
+        energy = np.array([0, 2.5, 10])
+        density = np.array([-2., 1., 3.])
+        display = electron_live.PlotDisplay(1.5, 2.0, 2.0, -1.0, True)
+
+        for accumulated in (False, True):
+            with self.subTest(accumulated=accumulated):
+                histogram, spectrum = electron_live._figures(settings(), energy, (counts, density),
+                                                               display=display, accumulated=accumulated)
+                self.assertEqual(histogram.layout.xaxis.range, (1.5, 3.5))
+                self.assertEqual(histogram.layout.yaxis.range, (2., 3.5))
+                self.assertEqual(spectrum.layout.xaxis.autorangeoptions.minallowed, 2.)
+                self.assertEqual(spectrum.layout.yaxis.autorangeoptions.minallowed, -1.)
+                np.testing.assert_array_equal(histogram.data[0].z[0], [np.nan, 0., 1.])
+                np.testing.assert_array_equal(histogram.data[0].customdata, counts)
+                np.testing.assert_array_equal(spectrum.data[0].y, density)
+
+
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.config = settings()
