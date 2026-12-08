@@ -45,7 +45,7 @@ include = ["vmi_analysis*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"vmi_analysis" = ["pes_julia_bridge.jl", "shot_yields.jl", "agent_skills/*/SKILL.md", "agent_skills/*/references/*.md", "agent_skills/*/scripts/*.py"]
+"vmi_analysis" = ["pes_julia_bridge.jl", "live_electron_bridge.jl", "shot_yields.jl", "agent_skills/*/SKILL.md", "agent_skills/*/references/*.md", "agent_skills/*/scripts/*.py"]
 "vmi_analysis.gui.assets" = ["*.css", "*.html", "*.js", "*.svg"]
 
 [[tool.uv.index]]

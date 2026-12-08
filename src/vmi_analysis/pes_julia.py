@@ -181,7 +181,7 @@ def _julia_environment():
     return {**os.environ, "JULIA_LOAD_PATH": os.pathsep.join(("@", "@stdlib"))}
 
 
-def julia_runtime(repo=None):
+def julia_runtime(repo=None, *, setup_output=None):
     binary = julia_executable()
     legacy = GENERATED_DIR / "pbasex-julia"
     repo = pbasex_repo_path(repo if repo is not None else _linked_repo(legacy))
@@ -195,13 +195,14 @@ def julia_runtime(repo=None):
     ready = parent / key
     if not ready.exists():
         parent.mkdir(parents=True, exist_ok=True)
-        print(f"Preparing a Julia environment for {repo}", flush=True)
+        print(f"Preparing a Julia environment for {repo}", file=setup_output, flush=True)
         with tempfile.TemporaryDirectory(prefix=".setup-", dir=parent) as temporary:
             staged = Path(temporary) / "project"
             staged.mkdir()
+            setup_streams = {"stdout": setup_output} if setup_output is not None else {}
             subprocess.run([binary, "--startup-file=no", f"--project={staged}", "-e",
                             "using Pkg; Pkg.develop(path=ARGS[1]); Pkg.instantiate()",
-                            str(repo)], env=_julia_environment(), check=True)
+                            str(repo)], env=_julia_environment(), check=True, **setup_streams)
             if _linked_repo(staged) != repo:
                 raise ValueError("Julia did not link the selected PBASEX-Julia checkout.")
             if dependency_file.read_bytes() != dependency_declarations:

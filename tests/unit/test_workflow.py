@@ -67,6 +67,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "ion_live.gmd2_min": 1,
             "ion_live.gmd2_max": 10,
             "ion_live.gmd2_bin_width": 0.5,
+            "electron_live.side": 512,
+            "electron_live.alpha": 0.012,
             "shot_pairing.ion": "data/ions",
             "shot_pairing.electron": "data/electrons",
             "shot_pairing.gmd_shift": 0,
@@ -128,7 +130,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
                                       "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback", "electron_delay_scan",
                                       "shot_pairing", "shot_covariance", "tof_energy_covariance",
-                                      "ion_gated_electron_spectra", "delay_feature_covariance", "gmd2_shot_counts"})
+                                      "ion_gated_electron_spectra", "delay_feature_covariance", "gmd2_shot_counts",
+                                      "electron_live"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")
@@ -139,7 +142,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["centroid.tuning_colormap"], "Gray")
                     self.assertEqual(values["centroid.spectrum_plot.x_max"], 90)
                     for key in store:
-                        if key.startswith(("ion_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
+                        if key.startswith(("ion_live.", "electron_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
                                            "ion_gated_electron_spectra.")):
                             self.assertEqual(values[key], store[key])
                     self.assertEqual(values["pes_julia.mode"], "shots")
