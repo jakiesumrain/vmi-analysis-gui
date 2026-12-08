@@ -111,7 +111,7 @@ def _figures(settings=None, energy=None, result=None, *, revision="live"):
     histogram = _style(go.Figure(), "2D centroid histogram")
     spectrum = _style(go.Figure(), "Energy spectrum")
     for chart in (histogram, spectrum):
-        chart.update_layout(height=420, uirevision=revision)
+        chart.update_layout(height=660, margin={"t": 60}, uirevision=revision)
     histogram.update_xaxes(title="Detector X (pixels)", constrain="domain")
     histogram.update_yaxes(title="Detector Y (pixels)", scaleanchor="x", scaleratio=1, constrain="domain")
     calibrated = settings is not None and settings.alpha is not None
@@ -182,7 +182,7 @@ def build(_jobs):
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
 
-    with field_grid():
+    with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
         plots = [ui.plotly(plot_options(figure)).classes("w-full min-w-0") for figure in _figures()]
     counters = ui.label().classes("vmi-caption")
     controls = (basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
