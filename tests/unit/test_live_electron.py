@@ -48,7 +48,7 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         self.config = settings()
         self.raw = np.arange(9, dtype="<u2").tobytes()
         self.worker = Mock(settings=self.config)
-        self.worker.process_frame.return_value = FrameResult(np.ones((3, 3)), np.zeros(2), 1.0)
+        self.worker.process_frame.return_value = FrameResult(np.ones((3, 3), dtype="<u4"), np.zeros(2), 1.0)
         self.feed = electron_live.FrameFeed(self.worker, ready=True)
         self.enterContext(patch.dict(electron_live._feeds, {"test-token": self.feed}, clear=True))
         self.enterContext(patch.object(electron_live.shared, "SERVER", None))
@@ -67,6 +67,23 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.feed.latest, self.worker.process_frame.return_value)
         self.assertFalse(self.feed.busy)
 
+    async def test_accumulates_every_received_frame_without_mutating_individual_results(self):
+        counts = np.array([[2**32 - 1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype="<u4")
+        first = FrameResult(counts, np.array([-2., 3.]), 1.)
+        last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1.)
+        self.worker.process_frame.side_effect = [first, last, last]
+
+        for number in range(1, 4):
+            self.assertEqual((await electron_live.receive_frame(self.request()))["frame"], number)
+
+        histogram, spectrum = self.feed.totals
+        np.testing.assert_array_equal(histogram, counts.astype(np.uint64) + 2)
+        np.testing.assert_array_equal(spectrum, [0., 7.])
+        self.assertIs(self.feed.latest, last)
+        self.assertEqual(counts[0, 0], 2**32 - 1)
+        np.testing.assert_array_equal(first.density, [-2., 3.])
+        np.testing.assert_array_equal(last.histogram, np.ones((3, 3)))
+
     async def test_invalid_and_excess_frames_do_not_enter_the_worker(self):
         for request, status in ((self.request(token="wrong"), 404), (self.request(host="192.0.2.1"), 404),
                                 (self.request(self.raw[:-1]), 400), (self.request(self.raw + b"x"), 413)):
@@ -79,3 +96,4 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status_code, 429)
         self.worker.process_frame.assert_not_called()
         self.assertEqual(self.feed.frames, 0)
+        self.assertIsNone(self.feed.totals)

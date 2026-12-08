@@ -1,4 +1,4 @@
-"""Experimental local preview of one electron frame at a time."""
+"""Experimental local preview and accumulation of electron frames."""
 
 import asyncio
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ from subprocess import SubprocessError
 
 from fastapi import HTTPException, Request
 from nicegui import app, ui
+import numpy as np
 import plotly.graph_objects as go
 from starlette.requests import ClientDisconnect
 
@@ -31,7 +32,18 @@ class FrameFeed:
     busy: bool = False
     frames: int = 0
     latest: FrameResult | None = None
+    totals: tuple[np.ndarray, np.ndarray] | None = None
     error: str = ""
+
+    def add_frame(self, result: FrameResult):
+        if self.totals is None:
+            self.totals = result.histogram.astype(np.uint64), result.density.copy()
+        else:
+            counts, density = self.totals
+            counts += result.histogram
+            density += result.density
+        self.latest = result
+        self.frames += 1
 
 
 _feeds: dict[str, FrameFeed] = {}
@@ -93,8 +105,7 @@ async def receive_frame(request: Request):
             raise
         if feed.stopping:
             raise HTTPException(409, "The frame receiver stopped.")
-        feed.latest = result
-        feed.frames += 1
+        feed.add_frame(result)
         return {"frame": feed.frames, "detections": int(result.histogram.sum())}
     except ClientDisconnect as exc:
         raise HTTPException(400, "The sender disconnected before the frame arrived.") from exc
@@ -107,9 +118,9 @@ async def receive_frame(request: Request):
         feed.busy = False
 
 
-def _figures(settings=None, energy=None, result=None, *, revision="live"):
-    histogram = _style(go.Figure(), "2D centroid histogram")
-    spectrum = _style(go.Figure(), "Energy spectrum")
+def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False):
+    histogram = _style(go.Figure(), "Accumulated 2D centroid histogram" if accumulated else "2D centroid histogram")
+    spectrum = _style(go.Figure(), "Accumulated energy spectrum" if accumulated else "Energy spectrum")
     for chart in (histogram, spectrum):
         chart.update_layout(height=660, margin={"t": 60}, uirevision=revision)
     histogram.update_xaxes(title="Detector X (pixels)", constrain="domain")
@@ -120,18 +131,19 @@ def _figures(settings=None, energy=None, result=None, *, revision="live"):
     if settings is not None:
         histogram.update_xaxes(range=[0.5, settings.side + 0.5])
         histogram.update_yaxes(range=[0.5, settings.side + 0.5])
-    if result is not None:
+    if data is not None:
+        counts, density = data
         edges = settings.histogram_edges
-        histogram.add_heatmap(x=edges, y=edges, z=result.histogram, zmin=0, colorscale="Viridis",
+        histogram.add_heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale="Viridis",
                               colorbar={"title": "Counts", "thickness": 12},
                               hovertemplate="X %{x:.1f}<br>Y %{y:.1f}<br>%{z} counts<extra></extra>")
-        spectrum.add_scatter(x=energy, y=result.density, mode="lines",
+        spectrum.add_scatter(x=energy, y=density, mode="lines",
                              hovertemplate="%{x:.5g}<br>%{y:.5g}<extra></extra>")
     return histogram, spectrum
 
 
 def build(_jobs):
-    theme.panel_header(PANEL_NAME, "Centroid an incoming electron frame and display its histogram and spectrum.")
+    theme.panel_header(PANEL_NAME, "View the histogram and spectrum of each electron frame and the running totals.")
     if shared.SERVER:
         ui.label("Available in the local workbench.").classes("vmi-subtitle")
         return
@@ -182,15 +194,34 @@ def build(_jobs):
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
 
-    with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
-        plots = [ui.plotly(plot_options(figure)).classes("w-full min-w-0") for figure in _figures()]
+    def plot_pair(*, accumulated=False):
+        with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
+            return [ui.plotly(plot_options(figure)).classes("w-full min-w-0")
+                    for figure in _figures(accumulated=accumulated)]
+
+    plots = plot_pair()
     counters = ui.label().classes("vmi-caption")
+    total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
+    plots.extend(plot_pair(accumulated=True))
     controls = (basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
                 threshold, min_area, overlap_area, merge_radius)
 
-    def draw(settings=None, energy=None, result=None):
-        for plot, figure in zip(plots, _figures(settings, energy, result, revision=token), strict=True):
+    def draw(settings, energy=None, latest=None, totals=None):
+        latest_data = (latest.histogram, latest.density) if latest is not None else None
+        figures = (*_figures(settings, energy, latest_data, revision=token),
+                   *_figures(settings, energy, totals, revision=token, accumulated=True))
+        for plot, figure in zip(plots, figures, strict=True):
             plot.update_figure(plot_options(figure))
+
+    def show_frames(active_feed):
+        nonlocal displayed
+        if active_feed.frames == displayed:
+            return
+        displayed = active_feed.frames
+        result = active_feed.latest
+        draw(active_feed.worker.settings, active_feed.worker.energy, result, active_feed.totals)
+        counters.set_text(f"Frame {displayed:,} · {int(result.histogram.sum()):,} detections · {result.elapsed_ms:.1f} ms")
+        total_counters.set_text(f"Frames accumulated {displayed:,} · {int(active_feed.totals[0].sum()):,} detections")
 
     async def stop(message="Stopped", *, update_ui=True):
         nonlocal token, feed
@@ -199,6 +230,7 @@ def build(_jobs):
         active_token, active_feed = token, feed
         if update_ui:
             button.disable()
+            show_frames(active_feed)
         try:
             await _close_feed(active_token, active_feed)
         except (OSError, SubprocessError) as exc:
@@ -215,16 +247,12 @@ def build(_jobs):
                     control.enable()
 
     async def refresh():
-        nonlocal displayed
         if feed is None or feed.stopping:
             return
         if feed.error or feed.worker.process.poll() is not None:
             await stop(feed.error or str(feed.worker._failure()))
-        elif feed.frames != displayed:
-            displayed = feed.frames
-            result = feed.latest
-            draw(feed.worker.settings, feed.worker.energy, result)
-            counters.set_text(f"Frame {displayed:,} · {int(result.histogram.sum()):,} detections · {result.elapsed_ms:.1f} ms")
+        else:
+            show_frames(feed)
 
     timer = ui.timer(0.25, refresh, active=False)
 
@@ -245,6 +273,7 @@ def build(_jobs):
         _feeds[token] = active
         displayed = 0
         counters.set_text("")
+        total_counters.set_text("0 frames accumulated")
         draw(settings)
         status.set_text("Preparing Julia and the pBASEX response…")
         button.text = "Stop receiving"
