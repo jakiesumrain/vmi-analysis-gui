@@ -48,19 +48,25 @@ class FramePlotTests(unittest.TestCase):
         counts = np.array([[0, 1, 10], [0, 0, 0], [0, 0, 0]], dtype="<u4")
         energy = np.array([0, 2.5, 10])
         density = np.array([-2., 1., 3.])
-        display = electron_live.PlotDisplay(1.5, 2.0, 2.0, -1.0, True)
+        display = electron_live.PlotDisplay((1.5, 3.0), (2.0, None), (2.0, 9.0), (-1.0, None), True)
 
         for accumulated in (False, True):
             with self.subTest(accumulated=accumulated):
                 histogram, spectrum = electron_live._figures(settings(), energy, (counts, density),
                                                                display=display, accumulated=accumulated)
-                self.assertEqual(histogram.layout.xaxis.range, (1.5, 3.5))
+                self.assertEqual(histogram.layout.xaxis.range, (1.5, 3.0))
                 self.assertEqual(histogram.layout.yaxis.range, (2., 3.5))
-                self.assertEqual(spectrum.layout.xaxis.autorangeoptions.minallowed, 2.)
+                self.assertEqual(spectrum.layout.xaxis.range, (2., 9.))
                 self.assertEqual(spectrum.layout.yaxis.autorangeoptions.minallowed, -1.)
                 np.testing.assert_array_equal(histogram.data[0].z[0], [np.nan, 0., 1.])
                 np.testing.assert_array_equal(histogram.data[0].customdata, counts)
                 np.testing.assert_array_equal(spectrum.data[0].y, density)
+
+    def test_spectrum_upper_limit_can_be_entered_on_its_own(self):
+        samples = np.array([1., 2., 3.])
+        options = electron_live._spectrum_axis((None, 2.5), samples)
+        self.assertEqual(options["autorangeoptions"]["maxallowed"], 2.5)
+        self.assertEqual(electron_live._spectrum_axis((None, 0.), samples)["range"], [-1., 0.])
 
 
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):

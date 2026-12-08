@@ -49,10 +49,10 @@ class FrameFeed:
 
 @dataclass(frozen=True)
 class PlotDisplay:
-    detector_x_min: float | None = None
-    detector_y_min: float | None = None
-    spectrum_x_min: float | None = None
-    spectrum_y_min: float | None = None
+    detector_x: tuple[float | None, float | None] = (None, None)
+    detector_y: tuple[float | None, float | None] = (None, None)
+    spectrum_x: tuple[float | None, float | None] = (None, None)
+    spectrum_y: tuple[float | None, float | None] = (None, None)
     log_counts: bool = False
 
 
@@ -128,13 +128,17 @@ async def receive_frame(request: Request):
         feed.busy = False
 
 
-def _spectrum_axis(minimum, values):
-    if minimum is not None and minimum >= values.max():
+def _spectrum_axis(bounds, values):
+    minimum, maximum = bounds
+    if maximum is None and minimum is not None and minimum >= values.max():
         maximum = minimum + max(abs(minimum) * 0.05, 1.0)
-        if isfinite(maximum):
-            return linear_axis_limits(minimum, maximum)
-        minimum = None
-    return linear_axis_limits(minimum, None)
+        if not isfinite(maximum):
+            minimum = maximum = None
+    elif minimum is None and maximum is not None and maximum <= values.min():
+        minimum = maximum - max(abs(maximum) * 0.05, 1.0)
+        if not isfinite(minimum):
+            minimum = maximum = None
+    return linear_axis_limits(minimum, maximum)
 
 
 def _centroid_heatmap(counts, edges, log_counts):
@@ -156,8 +160,8 @@ def _figures(settings=None, energy=None, data=None, *, revision="live", accumula
     spectrum = _style(go.Figure(), "Accumulated energy spectrum" if accumulated else "Energy spectrum")
     for chart in (histogram, spectrum):
         chart.update_layout(height=660, margin={"t": 60})
-    histogram.update_layout(uirevision=f"{revision}:{display.detector_x_min}:{display.detector_y_min}")
-    spectrum.update_layout(uirevision=f"{revision}:{display.spectrum_x_min}:{display.spectrum_y_min}")
+    histogram.update_layout(uirevision=f"{revision}:{display.detector_x}:{display.detector_y}")
+    spectrum.update_layout(uirevision=f"{revision}:{display.spectrum_x}:{display.spectrum_y}")
     histogram.update_xaxes(title="Detector X (pixels)", constrain="domain")
     histogram.update_yaxes(title="Detector Y (pixels)", scaleanchor="x", scaleratio=1, constrain="domain")
     calibrated = settings is not None and settings.alpha is not None
@@ -165,14 +169,14 @@ def _figures(settings=None, energy=None, data=None, *, revision="live", accumula
     spectrum.update_yaxes(title="Electron yield (electrons/eV)" if calibrated else "Electron yield (electrons/px²)")
     if settings is not None:
         maximum = settings.side + 0.5
-        for axis, minimum in ((histogram.update_xaxes, display.detector_x_min),
-                              (histogram.update_yaxes, display.detector_y_min)):
-            axis(range=[0.5 if minimum is None else minimum, maximum])
+        for axis, (minimum, upper) in ((histogram.update_xaxes, display.detector_x),
+                                       (histogram.update_yaxes, display.detector_y)):
+            axis(range=[0.5 if minimum is None else minimum, maximum if upper is None else upper])
     if data is not None:
         counts, density = data
         histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts))
-        spectrum.update_xaxes(**_spectrum_axis(display.spectrum_x_min, energy))
-        spectrum.update_yaxes(**_spectrum_axis(display.spectrum_y_min, density))
+        spectrum.update_xaxes(**_spectrum_axis(display.spectrum_x, energy))
+        spectrum.update_yaxes(**_spectrum_axis(display.spectrum_y, density))
         spectrum.add_scatter(x=energy, y=density, mode="lines",
                              hovertemplate="%{x:.5g}<br>%{y:.5g}<extra></extra>")
     return histogram, spectrum
@@ -234,14 +238,17 @@ def build(_jobs):
     with theme.panel_card():
         theme.form_section("Plot display")
         with field_grid():
-            detector_x_min = number("detector_x_min", "Detector X min (pixels)").props('placeholder="Auto"')
-            detector_y_min = number("detector_y_min", "Detector Y min (pixels)").props('placeholder="Auto"')
-            spectrum_x_min = number("spectrum_x_min", "Spectrum X min").props('placeholder="Auto"')
-            spectrum_y_min = number("spectrum_y_min", "Spectrum Y min").props('placeholder="Auto"')
+            limit_fields = [
+                tuple(number(f"{key}_{bound}", f"{label} {bound}{unit}").props('placeholder="Auto"')
+                      for bound in ("min", "max"))
+                for key, label, unit in (("detector_x", "Detector X", " (pixels)"),
+                                         ("detector_y", "Detector Y", " (pixels)"),
+                                         ("spectrum_x", "Spectrum X", ""), ("spectrum_y", "Spectrum Y", ""))
+            ]
         log_counts = field("log_counts", ui.checkbox("Log color scale for both 2D histograms", value=False))
-        detector_warning = ui.label("Detector minimums must be below the upper frame edge.") \
+        limit_warning = ui.label("Enter finite limits with each minimum below its maximum.") \
             .classes("vmi-caption text-negative").props("role=status")
-        detector_warning.set_visibility(False)
+        limit_warning.set_visibility(False)
 
     def plot_pair(*, accumulated=False):
         with ui.element("div").classes("grid grid-cols-1 xl:grid-cols-2 gap-4 w-full"):
@@ -262,12 +269,20 @@ def build(_jobs):
         latest = shown_feed.latest if shown_feed is not None else None
         totals = shown_feed.totals if shown_feed is not None else None
         detector_max = settings.side + 0.5 if settings is not None else float("inf")
-        values = (detector_x_min.value, detector_y_min.value, spectrum_x_min.value, spectrum_y_min.value)
-        det_x, det_y, spec_x, spec_y = (value if value is not None and isfinite(value) else None for value in values)
-        valid_x = det_x if det_x is None or det_x < detector_max else None
-        valid_y = det_y if det_y is None or det_y < detector_max else None
-        detector_warning.set_visibility((valid_x, valid_y) != (det_x, det_y))
-        display = PlotDisplay(valid_x, valid_y, spec_x, spec_y, log_counts.value)
+        bounds = []
+        invalid = False
+        for index, (lower, upper) in enumerate(limit_fields):
+            low, high = lower.value, upper.value
+            effective_low = 0.5 if low is None and index < 2 else low
+            effective_high = detector_max if high is None and index < 2 and settings is not None else high
+            try:
+                linear_axis_limits(effective_low, effective_high)
+            except ValueError:
+                invalid = True
+                low = high = None
+            bounds.append((low, high))
+        limit_warning.set_visibility(invalid)
+        display = PlotDisplay(*bounds, log_counts.value)
         latest_data = (latest.histogram, latest.density) if latest is not None else None
         figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display),
                    *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True))
@@ -278,8 +293,10 @@ def build(_jobs):
             counters.set_text(f"Frame {displayed:,} · {int(latest.histogram.sum()):,} detections · {latest.elapsed_ms:.1f} ms")
             total_counters.set_text(f"Frames accumulated {displayed:,} · {int(totals[0].sum()):,} detections")
 
-    for widget in (detector_x_min, detector_y_min, spectrum_x_min, spectrum_y_min, log_counts):
-        widget.on_value_change(draw)
+    for pair in limit_fields:
+        for widget in pair:
+            widget.on_value_change(draw)
+    log_counts.on_value_change(draw)
 
     async def stop(message="Stopped", *, update_ui=True):
         nonlocal token, feed
