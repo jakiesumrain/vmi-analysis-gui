@@ -1,14 +1,15 @@
 """Check the live electron frame boundary and the binary frame orientation."""
 
+import asyncio
+from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-from fastapi import HTTPException, Request
 import h5py
 import numpy as np
 
@@ -92,56 +93,44 @@ class FramePlotTests(unittest.TestCase):
 
 
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.config = settings()
-        self.raw = np.arange(9, dtype="<u2").tobytes()
-        self.worker = Mock(settings=self.config)
-        self.worker.process_frame.return_value = FrameResult(np.ones((3, 3), dtype="<u4"), np.zeros(2), 1.0)
-        self.feed = electron_live.FrameFeed(self.worker, ready=True)
-        self.enterContext(patch.dict(electron_live._feeds, {"test-token": self.feed}, clear=True))
-        self.enterContext(patch.object(electron_live.shared, "SERVER", None))
+    @unittest.skipUnless(find_spec("zmq"), "Requires the live ZeroMQ extra")
+    async def test_queues_valid_frames_and_rejects_invalid_messages(self):
+        import zmq
 
-    def request(self, body=None, *, token="test-token", host="127.0.0.1"):
-        async def receive():
-            return {"type": "http.request", "body": self.raw if body is None else body, "more_body": False}
-
-        return Request({"type": "http", "client": (host, 1234), "headers": [
-            (b"content-type", b"application/octet-stream"), (b"authorization", f"Bearer {token}".encode()),
-        ]}, receive)
-
-    async def test_dispatches_one_frame_and_publishes_its_result(self):
-        self.assertEqual(await electron_live.receive_frame(self.request()), {"frame": 1, "detections": 9})
-        self.worker.process_frame.assert_called_once_with(self.raw)
-        self.assertIs(self.feed.latest, self.worker.process_frame.return_value)
-        self.assertFalse(self.feed.busy)
-
-    async def test_accumulates_every_received_frame_without_mutating_individual_results(self):
+        config = settings()
+        raw = np.arange(9, dtype="<u2").tobytes()
+        prefix = b"test-token"
+        worker = Mock(settings=config)
         counts = np.array([[2**32 - 1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype="<u4")
         first = FrameResult(counts, np.array([-2., 3.]), 1.)
         last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1.)
-        self.worker.process_frame.side_effect = [first, last, last]
+        worker.process_frame.side_effect = [first, last, last]
+        feed = electron_live.FrameFeed(worker)
+        address = await electron_live._bind_receiver(feed, prefix)
+        self.addAsyncCleanup(electron_live._close_feed, prefix, feed)
 
-        for number in range(1, 4):
-            self.assertEqual((await electron_live.receive_frame(self.request()))["frame"], number)
+        def send():
+            with zmq.Context.instance().socket(zmq.PUSH) as sender:
+                sender.linger = 1000
+                sender.sndtimeo = 1000
+                sender.connect(address)
+                sender.send(b"bad-token!" + raw)
+                sender.send(prefix + raw[:-1])
+                sender.send_multipart([prefix + raw, b"second part"])
+                for _ in range(3):
+                    sender.send(prefix + raw)
 
-        histogram, spectrum = self.feed.totals
+        await asyncio.to_thread(send)
+        async with asyncio.timeout(5):
+            while feed.frames < 3 and not feed.error:
+                await asyncio.sleep(0.01)
+        self.assertEqual(feed.error, "")
+        self.assertEqual(feed.frames, 3)
+        self.assertEqual(worker.process_frame.call_count, 3)
+        worker.process_frame.assert_called_with(raw)
+        histogram, spectrum = feed.totals
         np.testing.assert_array_equal(histogram, counts.astype(np.uint64) + 2)
         np.testing.assert_array_equal(spectrum, [0., 7.])
-        self.assertIs(self.feed.latest, last)
+        self.assertIs(feed.latest, last)
         self.assertEqual(counts[0, 0], 2**32 - 1)
         np.testing.assert_array_equal(first.density, [-2., 3.])
-        np.testing.assert_array_equal(last.histogram, np.ones((3, 3)))
-
-    async def test_invalid_and_excess_frames_do_not_enter_the_worker(self):
-        for request, status in ((self.request(token="wrong"), 404), (self.request(host="192.0.2.1"), 404),
-                                (self.request(self.raw[:-1]), 400), (self.request(self.raw + b"x"), 413)):
-            with self.subTest(status=status), self.assertRaises(HTTPException) as error:
-                await electron_live.receive_frame(request)
-            self.assertEqual(error.exception.status_code, status)
-        self.feed.busy = True
-        with self.assertRaises(HTTPException) as error:
-            await electron_live.receive_frame(self.request())
-        self.assertEqual(error.exception.status_code, 429)
-        self.worker.process_frame.assert_not_called()
-        self.assertEqual(self.feed.frames, 0)
-        self.assertIsNone(self.feed.totals)

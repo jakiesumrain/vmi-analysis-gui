@@ -2,16 +2,14 @@
 
 import asyncio
 from dataclasses import dataclass
-from ipaddress import ip_address
+from importlib.util import find_spec
 from math import isfinite, log10
 from secrets import token_urlsafe
 from subprocess import SubprocessError
 
-from fastapi import HTTPException, Request
 from nicegui import app, ui
 import numpy as np
 import plotly.graph_objects as go
-from starlette.requests import ClientDisconnect
 
 from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
@@ -22,15 +20,14 @@ from .common import field_grid, num_input, path_input, persist
 
 
 PANEL_NAME = "Live Electron Frame"
-FRAME_ROUTE = "/live-electron/frame"
+FRAME_QUEUE = 8
 
 
 @dataclass
 class FrameFeed:
     worker: LiveFrameWorker
-    ready: bool = False
     stopping: bool = False
-    busy: bool = False
+    receiver: asyncio.Task | None = None
     frames: int = 0
     latest: FrameResult | None = None
     totals: tuple[np.ndarray, np.ndarray] | None = None
@@ -64,6 +61,8 @@ async def _close_feed(token, feed):
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
+        if feed.receiver is not None:
+            await asyncio.gather(feed.receiver, return_exceptions=True)
         _feeds.pop(token, None)
 
 
@@ -72,60 +71,51 @@ async def _close_feeds():
     await asyncio.gather(*(_close_feed(token, feed) for token, feed in tuple(_feeds.items())))
 
 
-@app.post(FRAME_ROUTE)
-async def receive_frame(request: Request):
-    host = request.client.host if request.client else ""
-    try:
-        local = ip_address(host).is_loopback
-    except ValueError:
-        local = False
-    auth = request.headers.get("authorization", "")
-    feed = _feeds.get(auth.removeprefix("Bearer ")) if auth.startswith("Bearer ") else None
-    if shared.SERVER or not local or feed is None or feed.stopping:
-        raise HTTPException(404, "No local frame receiver for this token.")
-    if feed.error or not feed.ready:
-        raise HTTPException(409, feed.error or "Wait for Julia to prepare the live fit.")
-    if feed.busy:
-        raise HTTPException(429, "Wait for the current frame to finish before sending another.")
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
-        raise HTTPException(415, "Send one raw UInt16 frame as application/octet-stream.")
-    expected = feed.worker.settings.frame_bytes
-    length = request.headers.get("content-length")
-    if length is not None and length != str(expected):
-        raise HTTPException(400, f"Expected {expected} bytes for one frame.")
+def _receive_frames(feed, prefix, loop, ready):
+    import zmq
 
-    feed.busy = True
+    expected = len(prefix) + feed.worker.settings.frame_bytes
+
+    async def publish(result):
+        if not feed.stopping:
+            feed.add_frame(result)
+
     try:
-        data = bytearray()
-        async with asyncio.timeout(15):
-            async for chunk in request.stream():
-                if len(data) + len(chunk) > expected:
-                    raise HTTPException(413, f"Expected {expected} bytes for one frame.")
-                data.extend(chunk)
-        if len(data) != expected:
-            raise HTTPException(400, f"Expected {expected} bytes for one frame.")
-        if feed.stopping:
-            raise HTTPException(409, "The frame receiver stopped.")
-        processing = asyncio.create_task(asyncio.to_thread(feed.worker.process_frame, data))
-        try:
-            result = await asyncio.shield(processing)
-        except asyncio.CancelledError:
-            # Keep the pipes reserved until the in-flight frame returns or Stop closes them.
-            await processing
-            raise
-        if feed.stopping:
-            raise HTTPException(409, "The frame receiver stopped.")
-        feed.add_frame(result)
-        return {"frame": feed.frames, "detections": int(result.histogram.sum())}
-    except ClientDisconnect as exc:
-        raise HTTPException(400, "The sender disconnected before the frame arrived.") from exc
-    except TimeoutError as exc:
-        raise HTTPException(408, "The frame did not arrive in time.") from exc
-    except (OSError, RuntimeError, ValueError) as exc:
-        feed.error = str(exc)
-        raise HTTPException(503, feed.error) from exc
-    finally:
-        feed.busy = False
+        with zmq.Context.instance().socket(zmq.PULL) as socket:
+            socket.linger = 0
+            socket.rcvtimeo = 100
+            socket.rcvhwm = FRAME_QUEUE
+            socket.maxmsgsize = expected
+            port = socket.bind_to_random_port("tcp://127.0.0.1")
+            loop.call_soon_threadsafe(ready.set_result, f"tcp://127.0.0.1:{port}")
+            while not feed.stopping:
+                try:
+                    message = socket.recv(copy=False)
+                except zmq.Again:
+                    continue
+                # Drain extra parts without accumulating them. Each frame is one message part.
+                if socket.getsockopt(zmq.RCVMORE):
+                    while socket.getsockopt(zmq.RCVMORE):
+                        socket.recv(copy=False)
+                    continue
+                data = message.buffer
+                if not feed.stopping and len(data) == expected and data[:len(prefix)] == prefix:
+                    result = feed.worker.process_frame(data[len(prefix):])
+                    asyncio.run_coroutine_threadsafe(publish(result), loop).result()
+    except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
+        def report(error):
+            if not ready.done():
+                ready.set_exception(error)
+            elif not feed.stopping:
+                feed.error = str(error)
+        loop.call_soon_threadsafe(report, exc)
+
+
+async def _bind_receiver(feed, prefix):
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    feed.receiver = asyncio.create_task(asyncio.to_thread(_receive_frames, feed, prefix, loop, ready))
+    return await asyncio.shield(ready)
 
 
 def _spectrum_axis(bounds, values):
@@ -255,7 +245,7 @@ def build(_jobs):
             button = theme.run_button("Start receiving")
             status = ui.label("Stopped").classes("vmi-caption").props('role="status"')
         with ui.expansion("Send a frame").classes("w-full") as sender:
-            ui.label("Send one little-endian UInt16 frame in row-major (Y, X) order. Wait for each response before sending another.") \
+            ui.label("Send one little-endian UInt16 frame per ZeroMQ message. Wait for the accumulated frame count before stopping.") \
                 .classes("vmi-caption")
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
@@ -363,6 +353,11 @@ def build(_jobs):
         if feed is not None:
             await stop()
             return
+        if find_spec("zmq") is None:
+            status.set_text("Install live monitoring with uv sync --extra live, then restart the server.")
+            return
+        import zmq
+
         try:
             flash = None
             if overlap_method.value == "profile":
@@ -395,16 +390,22 @@ def build(_jobs):
             return
         if feed is not active or active.stopping:
             return
-        active.ready = True
+        try:
+            endpoint = await _bind_receiver(active, token.encode("ascii"))
+        except zmq.ZMQError as exc:
+            await stop(str(exc))
+            return
+        if feed is not active or active.stopping:
+            return
         status.set_text("Waiting for frames")
-        port = client.request.url.port or (443 if client.request.url.scheme == "https" else 80)
         example.content = (
-            'import numpy as np\nfrom urllib.request import Request, urlopen\n\n'
-            'data = np.ascontiguousarray(frame, dtype="<u2").tobytes()\n'
-            f'request = Request("http://127.0.0.1:{port}{FRAME_ROUTE}", data=data, headers={{\n'
-            f'    "Authorization": "Bearer {token}",\n'
-            '    "Content-Type": "application/octet-stream",\n})\n'
-            'with urlopen(request) as response:\n    print(response.read().decode())'
+            'import numpy as np\nimport zmq\n\n'
+            'with zmq.Context() as context, context.socket(zmq.PUSH) as socket:\n'
+            f'    socket.sndhwm = {FRAME_QUEUE}\n'
+            '    socket.immediate = 1\n    socket.sndtimeo = 5000\n    socket.linger = 5000\n'
+            f'    socket.connect("{endpoint}")\n'
+            '    data = np.ascontiguousarray(frame, dtype="<u2").tobytes()\n'
+            f'    socket.send(b"{token}" + data)'
         )
         sender.visible = True
         timer.activate()
