@@ -1,16 +1,19 @@
 """Check the live electron frame boundary and the binary frame orientation."""
 
 from io import BytesIO
+from pathlib import Path
 from struct import pack
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, Request
+import h5py
 import numpy as np
 
 from vmi_analysis.gui.panels import electron_live
-from vmi_analysis.live_electron import FrameResult, FrameSettings, LiveFrameWorker
+from vmi_analysis.live_electron import FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 
 
 def settings(side=3):
@@ -22,6 +25,7 @@ class FrameWorkerTests(unittest.TestCase):
         worker = LiveFrameWorker.__new__(LiveFrameWorker)
         worker.settings = settings()
         worker.energy = None
+        worker._profile = b""
         histogram = np.array([[0, 0, 0], [0, 0, 2], [1, 0, 0]], dtype="<u4")
         reply = pack("<Idddd", 2, 0, 0.4, 1.5, -0.25)
         worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply[:20] + histogram.tobytes() + reply[20:]))
@@ -41,6 +45,20 @@ class FrameWorkerTests(unittest.TestCase):
         self.assertEqual(config.histogram_edges[-1], 513.5)
         config = settings(514)
         np.testing.assert_array_equal(config.histogram_edges[-2:], [513.5, 514.5])
+
+    def test_measured_profile_is_sent_once_in_detector_order(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "template.h5"
+            pixels = np.arange(15, dtype="<f8").reshape(3, 5)
+            with h5py.File(path, "w") as output:
+                output["flash/profile"] = pixels
+            flash = FlashSettings.validated(path, "flash/profile", 60, 2, 3, None, 4)
+            worker = LiveFrameWorker.__new__(LiveFrameWorker)
+            worker._profile = flash.payload()
+            worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.)))
+            worker.wait_ready()
+            self.assertEqual(worker.process.stdin.getvalue(), pack("<II", 5, 3) + pixels.tobytes())
+            self.assertEqual(worker._profile, b"")
 
 
 class FramePlotTests(unittest.TestCase):

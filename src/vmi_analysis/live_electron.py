@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from struct import unpack
+from struct import pack, unpack
 import subprocess
 import sys
 from tempfile import TemporaryFile
@@ -11,6 +11,7 @@ from threading import Lock
 from time import perf_counter
 import tomllib
 
+import h5py
 import numpy as np
 
 from .agent_backend import process_options, terminate_process_tree
@@ -35,6 +36,41 @@ def hgcm_repo_path(value):
 
 
 @dataclass(frozen=True)
+class FlashSettings:
+    template: Path
+    dataset: str
+    min_amplitude: float
+    min_separation: float
+    passes: int
+    saturation: float | None
+    subpixels: int
+
+    @classmethod
+    def validated(cls, template, dataset, min_amplitude, min_separation, passes, saturation, subpixels):
+        dataset = (dataset or "").strip()
+        if not dataset:
+            raise ValueError("Enter the flash profile dataset in the HDF5 template.")
+        return cls(input_file(template, HDF5_SUFFIXES, "flash profile template"), dataset,
+                   _number(min_amplitude, "Minimum fitted amplitude", strict=True),
+                   _number(min_separation, "Minimum fitted separation", strict=True),
+                   _number(passes, "Fit passes", minimum=1, integer=True),
+                   None if saturation is None else _number(saturation, "Saturation level", strict=True),
+                   _number(subpixels, "Subpixel subdivisions", minimum=1, integer=True))
+
+    def payload(self):
+        with h5py.File(self.template, "r") as source:
+            dataset = source.get(self.dataset)
+            if (not isinstance(dataset, h5py.Dataset) or dataset.ndim != 2 or dataset.dtype.kind not in "iuf"
+                    or any(size < 3 or size % 2 == 0 for size in dataset.shape)):
+                raise ValueError("The flash profile must be a numeric 2D HDF5 dataset with odd dimensions of at least three.")
+            pixels = np.asarray(dataset, dtype="<f8", order="C")
+        if not np.isfinite(pixels).all() or pixels.min() < 0 or pixels.max() <= 0:
+            raise ValueError("The flash profile must contain finite, nonnegative values and a positive peak.")
+        rows, columns = pixels.shape
+        return pack("<II", columns, rows) + pixels.tobytes()
+
+
+@dataclass(frozen=True)
 class FrameSettings:
     side: int
     center: tuple[int, int]
@@ -45,10 +81,13 @@ class FrameSettings:
     min_area: int
     overlap_area: int
     merge_radius: float
+    flash: FlashSettings | None
+    workers: int | None
+    tiles: int
 
     @classmethod
     def validated(cls, side, center_x, center_y, rotation, alpha, regularization,
-                  threshold, min_area, overlap_area, merge_radius):
+                  threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=8):
         side = _number(side, "Frame side", minimum=2, integer=True)
         if side > MAX_SIDE:
             raise ValueError(f"Frame side must be at most {MAX_SIDE} pixels.")
@@ -62,7 +101,9 @@ class FrameSettings:
         return cls(side, center, int(rotation), None if alpha is None else _number(alpha, "Energy calibration", strict=True),
                    _number(regularization, "Regularization"), _number(threshold, "HGCM threshold", strict=True),
                    min_area, _number(overlap_area, "Overlap area", minimum=min_area, integer=True),
-                   _number(merge_radius, "Merge radius"))
+                   _number(merge_radius, "Merge radius"), flash,
+                   None if workers is None else _number(workers, "Workers", minimum=1, integer=True),
+                   _number(tiles, "Labeling strips", minimum=1, integer=True))
 
     @property
     def frame_bytes(self):
@@ -77,8 +118,13 @@ class FrameSettings:
         return np.r_[np.arange(0, self.side, self.bin_width), self.side] + 0.5
 
     def bridge_args(self):
-        return list(map(str, (self.side, self.bin_width, *self.center, self.rotation, self.alpha or 1.0,
-                              self.regularization, self.threshold, self.min_area, self.overlap_area, self.merge_radius)))
+        args = (self.workers or "auto", self.side, self.bin_width, *self.center, self.rotation, self.alpha or 1.0,
+                self.regularization, self.threshold, self.min_area, self.overlap_area, self.merge_radius, self.tiles)
+        if self.flash is None:
+            return list(map(str, (*args, "gradient")))
+        flash = self.flash
+        return list(map(str, (*args, "profile", flash.min_amplitude, flash.min_separation, flash.passes,
+                              flash.saturation if flash.saturation is not None else "Inf", flash.subpixels)))
 
 
 @dataclass(frozen=True)
@@ -94,6 +140,7 @@ class LiveFrameWorker:
     def __init__(self, pbasex, hgcm, basis, settings):
         self.settings = settings
         self.energy = None
+        self._profile = settings.flash.payload() if settings.flash is not None else b""
         self._close_lock = Lock()
         GENERATED_DIR.mkdir(parents=True, exist_ok=True)
         self._log = TemporaryFile(dir=GENERATED_DIR)
@@ -125,6 +172,14 @@ class LiveFrameWorker:
         return data
 
     def wait_ready(self):
+        if self._profile:
+            try:
+                self.process.stdin.write(self._profile)
+                self.process.stdin.flush()
+            except OSError as exc:
+                raise self._failure() from exc
+            finally:
+                self._profile = b""
         size, = unpack("<I", self._read(4))
         if not 0 < size <= 65_536:
             raise RuntimeError("Julia returned an invalid spectrum size.")
@@ -161,12 +216,12 @@ class LiveFrameWorker:
 
 def main():
     """Prepare the Julia environment, then pass the inherited pipes to Julia."""
-    repo, hgcm, *args = sys.argv[1:]
+    repo, hgcm, basis, threads, *args = sys.argv[1:]
     try:
         binary, environment = julia_runtime(repo, setup_output=sys.stderr)
         bridge = files("vmi_analysis") / "live_electron_bridge.jl"
-        completed = subprocess.run([binary, "--startup-file=no", f"--project={environment}", "--threads=auto",
-                                    str(bridge), hgcm, *args], env=_julia_environment())
+        completed = subprocess.run([binary, "--startup-file=no", f"--project={environment}", f"--threads={threads}",
+                                    str(bridge), hgcm, basis, *args], env=_julia_environment())
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"Live electron: {exc}") from exc
     raise SystemExit(completed.returncode)

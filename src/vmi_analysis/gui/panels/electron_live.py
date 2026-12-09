@@ -13,7 +13,7 @@ import numpy as np
 import plotly.graph_objects as go
 from starlette.requests import ClientDisconnect
 
-from vmi_analysis.live_electron import FrameResult, FrameSettings, LiveFrameWorker
+from vmi_analysis.live_electron import FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
@@ -220,12 +220,34 @@ def build(_jobs):
                 reg = number("regularization", "Regularization", 10)
             ui.label("Enter the center before rotation. A blank center uses the frame midpoint. "
                      "A blank calibration displays the spectrum in px².").classes("vmi-caption")
-        with ui.expansion("HGCM centroiding").classes("w-full"):
-            with field_grid(4):
+        with ui.expansion("HGCM centroiding", value=True).classes("w-full"):
+            with field_grid():
+                overlap_method = field("overlap_method", ui.select({"profile": "Flash profile fitting",
+                                                                    "gradient": "Gradient splitting"},
+                                                                   value="profile", label="Overlap method")
+                                       .props("outlined dense"))
                 threshold = number("threshold", "Threshold above background", 28)
                 min_area = number("min_area", "Minimum area (pixels)", 2)
                 overlap_area = number("overlap_area", "Overlap area (pixels)", 200)
+                workers = number("workers", "Julia workers").props('placeholder="Auto"')
+                tiles = number("tiles", "Labeling strips", 8)
+            with ui.column().classes("w-full") as gradient_fields:
                 merge_radius = number("merge_radius", "Merge radius (pixels)", 1.5)
+            gradient_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "gradient")
+            with ui.column().classes("w-full") as template_fields:
+                with field_grid():
+                    profile = field("profile", path_input("Measured flash profile (HDF5)", "", browse="file",
+                                                          filters=list(HDF5_SUFFIXES)))
+                    profile_dataset = field("profile_dataset", ui.input("HDF5 profile dataset", value="profile")
+                                            .props("outlined dense"))
+                    amplitude = number("min_amplitude", "Minimum fitted amplitude (ADU)", 60)
+                    separation = number("min_separation", "Minimum fitted separation (pixels)", 2)
+                    passes = number("fit_passes", "Fit passes", 3)
+                    subpixels = number("subpixels", "Subpixel subdivisions", 4)
+                    saturation = number("saturation", "Saturation level (ADU)").props('placeholder="Off"')
+                ui.label("Use a measured template from the same detector settings. "
+                         "The 2D HDF5 dataset uses row and column order.").classes("vmi-caption")
+            template_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "profile")
         with ui.row().classes("items-center gap-4"):
             button = theme.run_button("Start receiving")
             status = ui.label("Stopped").classes("vmi-caption").props('role="status"')
@@ -260,7 +282,8 @@ def build(_jobs):
     total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
     plots.extend(plot_pair(accumulated=True))
     controls = (basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
-                threshold, min_area, overlap_area, merge_radius)
+                threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles,
+                profile, profile_dataset, amplitude, separation, passes, subpixels, saturation)
 
     def draw():
         nonlocal displayed
@@ -338,9 +361,14 @@ def build(_jobs):
             await stop()
             return
         try:
+            flash = None
+            if overlap_method.value == "profile":
+                flash = FlashSettings.validated(profile.value, profile_dataset.value, amplitude.value,
+                                                separation.value, passes.value, saturation.value, subpixels.value)
             settings = FrameSettings.validated(side.value, center_x.value, center_y.value, rotation.value, alpha.value,
                                                reg.value, threshold.value, min_area.value, overlap_area.value,
-                                               merge_radius.value)
+                                               merge_radius.value if flash is None else 1.5, flash=flash,
+                                               workers=workers.value, tiles=tiles.value)
             feed = active = FrameFeed(LiveFrameWorker(pbasex.value, hgcm.value, basis.value, settings))
         except (ValueError, OSError) as exc:
             status.set_text(str(exc))
