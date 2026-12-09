@@ -170,13 +170,12 @@ TAB_ICONS = {
 FALLBACK_TABS = (ion_unpack.JOB_NAME, ion_tof_fallback.JOB_NAME, ion_pipeline.FALLBACK_JOB_NAME)
 SIDEBAR_GROUPS = (
     ("Electron", (
-        ("Acquire", ("GMD Map", "Movie", "Dark Frame", "Accumulate")),
+        ("Acquire", (electron_live.PANEL_NAME, "GMD Map", "Movie", "Dark Frame", "Accumulate")),
         ("Analyze", ("Centroiding", "Binning", "Trig Calibration", "Circularize", "PES")),
     )),
     ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, shot_pairing.PANEL_NAME,
                     tof_energy_covariance.JOB_NAME, ion_momenta.JOB_NAME, ion_pipeline.JOB_NAME, ion_live.JOB_NAME)),)),
     ("Experimental", ((None, (ion_delay_scan.JOB_NAME, electron_delay_scan.JOB_NAME,
-                              electron_live.PANEL_NAME,
                               gmd2_shot_counts.JOB_NAME, shot_covariance.JOB_NAME,
                               ion_gated_electron_spectra.JOB_NAME, delay_feature_covariance.JOB_NAME)),)),
 )
