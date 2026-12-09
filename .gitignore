@@ -7,6 +7,7 @@ __pycache__/
 centroiding/*/
 circularization/gmd_bins_results*/
 *.h5
+!src/vmi_analysis/data/hgcm-flash-profile-187p75_ele.h5
 *.npy
 *.mp4
 *.gif

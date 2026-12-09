@@ -20,7 +20,7 @@ from .jobs import MANAGER, ResourceBusyError
 from .panel_operations import build_registry
 from .startup import startup_port
 from .panels import (accumulate, agent, binning, calibration, centroid, circularize,
-                     dark, delay_feature_covariance, electron_delay_scan, gmd2_shot_counts, gmd_map,
+                     dark, delay_feature_covariance, electron_delay_scan, electron_live, gmd2_shot_counts, gmd_map,
                      ion_delay_scan, ion_gated_electron_spectra, ion_live, ion_luna, ion_momenta, ion_pipeline, ion_tof,
                      ion_tof_fallback, ion_unpack, movie, pes, pes_julia, shot_covariance, shot_pairing,
                      tof_energy_covariance)
@@ -129,6 +129,7 @@ TABS = [
     (ion_pipeline.JOB_NAME, ion_pipeline),
     (ion_delay_scan.JOB_NAME, ion_delay_scan),
     (electron_delay_scan.JOB_NAME, electron_delay_scan),
+    (electron_live.PANEL_NAME, electron_live),
     (gmd2_shot_counts.JOB_NAME, gmd2_shot_counts),
     (shot_covariance.JOB_NAME, shot_covariance),
     (ion_gated_electron_spectra.JOB_NAME, ion_gated_electron_spectra),
@@ -154,6 +155,7 @@ TAB_ICONS = {
     ion_pipeline.JOB_NAME: "schema",
     ion_delay_scan.JOB_NAME: "show_chart",
     electron_delay_scan.JOB_NAME: "multiline_chart",
+    electron_live.PANEL_NAME: "sensors",
     gmd2_shot_counts.JOB_NAME: "scatter_plot",
     shot_pairing.PANEL_NAME: "link",
     shot_covariance.JOB_NAME: "scatter_plot",
@@ -168,7 +170,7 @@ TAB_ICONS = {
 FALLBACK_TABS = (ion_unpack.JOB_NAME, ion_tof_fallback.JOB_NAME, ion_pipeline.FALLBACK_JOB_NAME)
 SIDEBAR_GROUPS = (
     ("Electron", (
-        ("Acquire", ("GMD Map", "Movie", "Dark Frame", "Accumulate")),
+        ("Acquire", (electron_live.PANEL_NAME, "GMD Map", "Movie", "Dark Frame", "Accumulate")),
         ("Analyze", ("Centroiding", "Binning", "Trig Calibration", "Circularize", "PES")),
     )),
     ("Ion", ((None, ("TPX3 Dump", ion_tof.JOB_NAME, shot_pairing.PANEL_NAME,

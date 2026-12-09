@@ -8,9 +8,24 @@ from nicegui import Client, app, ui
 
 from vmi_analysis.gui import app as gui, shared, workflow
 from vmi_analysis.gui.jobs import Job, JobManager
+from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE
 
 
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_electron_uses_bundled_profile_and_enables_warm_start_by_default(self):
+        client = Client(ui.page("/_test_live_electron_default_profile"))
+        try:
+            with client, patch.object(shared, "settings_store", return_value={"electron_live.profile": ""}):
+                gui.electron_live.build(None)
+            profile = next(element for element in client.elements.values() if isinstance(element, ui.input)
+                           and element._props.get("label") == "Measured flash profile (HDF5)")
+            self.assertEqual(profile.value, str(DEFAULT_FLASH_PROFILE))
+            warm_start = next(element for element in client.elements.values() if isinstance(element, ui.checkbox)
+                              and element.text == "Gradient warm start")
+            self.assertTrue(warm_start.value)
+        finally:
+            client.delete()
+
     async def test_active_jobs_labels_both_pes_backends(self):
         manager = JobManager()
         self.addCleanup(manager.shutdown)
@@ -67,6 +82,34 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "ion_live.gmd2_min": 1,
             "ion_live.gmd2_max": 10,
             "ion_live.gmd2_bin_width": 0.5,
+            "electron_live.side": 512,
+            "electron_live.endpoint": "tcp://electron-camera:5557",
+            "electron_live.alpha": 0.012,
+            "electron_live.quadrant_ur": False,
+            "electron_live.quadrant_ul": True,
+            "electron_live.quadrant_ll": False,
+            "electron_live.quadrant_lr": True,
+            "electron_live.detector_x_min": 125,
+            "electron_live.detector_x_max": 900,
+            "electron_live.detector_y_min": 150,
+            "electron_live.detector_y_max": 925,
+            "electron_live.spectrum_x_min": 0.5,
+            "electron_live.spectrum_x_max": 35,
+            "electron_live.spectrum_y_min": -200,
+            "electron_live.spectrum_y_max": 1200,
+            "electron_live.log_counts": True,
+            "electron_live.live_colormap": "Plasma",
+            "electron_live.accumulated_colormap": "Cividis",
+            "electron_live.profile": "calibration/template.h5",
+            "electron_live.profile_dataset": "calibration/profile",
+            "electron_live.min_amplitude": 65,
+            "electron_live.min_separation": 2.5,
+            "electron_live.fit_passes": 2,
+            "electron_live.subpixels": 3,
+            "electron_live.saturation": 4000,
+            "electron_live.gradient_warm_start": False,
+            "electron_live.workers": 4,
+            "electron_live.tiles": 8,
             "shot_pairing.ion": "data/ions",
             "shot_pairing.electron": "data/electrons",
             "shot_pairing.gmd_shift": 0,
@@ -128,7 +171,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                                       "ion_tof", "ion_momenta", "ion_pipeline", "ion_delay_scan", "ion_live",
                                       "ion_unpack", "ion_tof_fallback", "ion_pipeline_fallback", "electron_delay_scan",
                                       "shot_pairing", "shot_covariance", "tof_energy_covariance",
-                                      "ion_gated_electron_spectra", "delay_feature_covariance", "gmd2_shot_counts"})
+                                      "ion_gated_electron_spectra", "delay_feature_covariance", "gmd2_shot_counts",
+                                      "electron_live"})
                     self.assertEqual(values["accumulate.max_workers"], 6)
                     self.assertIsNone(values["accumulate.frame_index"])
                     self.assertEqual(values["calibration.session"], "previous-fit.session.json")
@@ -139,7 +183,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["centroid.tuning_colormap"], "Gray")
                     self.assertEqual(values["centroid.spectrum_plot.x_max"], 90)
                     for key in store:
-                        if key.startswith(("ion_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
+                        if key.startswith(("ion_live.", "electron_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
                                            "ion_gated_electron_spectra.")):
                             self.assertEqual(values[key], store[key])
                     self.assertEqual(values["pes_julia.mode"], "shots")
