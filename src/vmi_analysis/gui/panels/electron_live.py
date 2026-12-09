@@ -14,7 +14,7 @@ from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, Fra
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
-from ..centroid_plots import _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
+from ..centroid_plots import COLORMAPS, _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
 from .common import acquisition_endpoint, field_grid, num_input, path_input, persist
 
 
@@ -51,6 +51,8 @@ class PlotDisplay:
     spectrum_x: tuple[float | None, float | None] = (None, None)
     spectrum_y: tuple[float | None, float | None] = (None, None)
     log_counts: bool = False
+    live_colormap: str = "Viridis"
+    accumulated_colormap: str = "Viridis"
 
 
 _feeds: dict[int, FrameFeed] = {}
@@ -133,16 +135,16 @@ def _spectrum_axis(bounds, values):
     return linear_axis_limits(minimum, maximum)
 
 
-def _centroid_heatmap(counts, edges, log_counts):
+def _centroid_heatmap(counts, edges, log_counts, colormap):
     hover = "X %{x:.1f}<br>Y %{y:.1f}<br>"
     if not log_counts:
-        return go.Heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale="Viridis",
+        return go.Heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale=colormap,
                           colorbar={"title": "Counts", "thickness": 12},
                           hovertemplate=hover + "%{z} counts<extra></extra>")
     trace = _heatmap(counts, logarithmic=True)
     high = max(float(trace.zmax), log10(2))
     ticks, labels = _log_colorbar_ticks(0, high, include_endpoints=True)
-    return trace.update(x=edges, y=edges, zmin=0, zmax=high, colorscale="Viridis",
+    return trace.update(x=edges, y=edges, zmin=0, zmax=high, colorscale=colormap,
                         colorbar={"title": "Counts<br>(log)", "thickness": 12, "tickvals": ticks, "ticktext": labels},
                         hovertemplate=hover + "%{customdata} counts<extra></extra>")
 
@@ -166,7 +168,8 @@ def _figures(settings=None, energy=None, data=None, *, revision="live", accumula
             axis(range=[0.5 if minimum is None else minimum, maximum if upper is None else upper])
     if data is not None:
         counts, density = data
-        histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts))
+        colormap = display.accumulated_colormap if accumulated else display.live_colormap
+        histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts, colormap))
         spectrum.update_xaxes(**_spectrum_axis(display.spectrum_x, energy))
         spectrum.update_yaxes(**_spectrum_axis(display.spectrum_y, density))
         spectrum.add_scatter(x=energy, y=density, mode="lines",
@@ -265,6 +268,12 @@ def build(_jobs):
                                          ("spectrum_x", "Spectrum X", ""), ("spectrum_y", "Spectrum Y", ""))
             ]
         log_counts = field("log_counts", ui.checkbox("Log color scale for both 2D histograms", value=False))
+        with field_grid():
+            live_colormap = field("live_colormap", ui.select(list(COLORMAPS), value="Viridis",
+                                                             label="Live histogram colormap").props("outlined dense"))
+            accumulated_colormap = field("accumulated_colormap", ui.select(list(COLORMAPS), value="Viridis",
+                                                                           label="Accumulated histogram colormap")
+                                         .props("outlined dense"))
         limit_warning = ui.label("Enter finite limits with each minimum below its maximum.") \
             .classes("vmi-caption text-negative").props("role=status")
         limit_warning.set_visibility(False)
@@ -302,7 +311,8 @@ def build(_jobs):
                 low = high = None
             bounds.append((low, high))
         limit_warning.set_visibility(invalid)
-        display = PlotDisplay(*bounds, log_counts.value)
+        display = PlotDisplay(*bounds, log_counts=log_counts.value, live_colormap=live_colormap.value,
+                              accumulated_colormap=accumulated_colormap.value)
         latest_data = (latest.histogram, latest.density) if latest is not None else None
         figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display),
                    *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True))
@@ -316,7 +326,8 @@ def build(_jobs):
     for pair in limit_fields:
         for widget in pair:
             widget.on_value_change(draw)
-    log_counts.on_value_change(draw)
+    for widget in (log_counts, live_colormap, accumulated_colormap):
+        widget.on_value_change(draw)
 
     async def stop(message="Stopped", *, update_ui=True):
         nonlocal feed

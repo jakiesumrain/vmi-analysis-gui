@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import h5py
 import numpy as np
+import plotly.graph_objects as go
 
 from vmi_analysis.gui.panels import electron_live
 from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
@@ -71,7 +72,8 @@ class FramePlotTests(unittest.TestCase):
         counts = np.array([[0, 1, 10], [0, 0, 0], [0, 0, 0]], dtype="<u4")
         energy = np.array([0, 2.5, 10])
         density = np.array([-2., 1., 3.])
-        display = electron_live.PlotDisplay((1.5, 3.0), (2.0, None), (2.0, 9.0), (-1.0, None), True)
+        display = electron_live.PlotDisplay((1.5, 3.0), (2.0, None), (2.0, 9.0), (-1.0, None), True,
+                                            live_colormap="Plasma", accumulated_colormap="Cividis")
 
         for accumulated in (False, True):
             with self.subTest(accumulated=accumulated):
@@ -84,6 +86,8 @@ class FramePlotTests(unittest.TestCase):
                 np.testing.assert_array_equal(histogram.data[0].z[0], [np.nan, 0., 1.])
                 np.testing.assert_array_equal(histogram.data[0].customdata, counts)
                 np.testing.assert_array_equal(spectrum.data[0].y, density)
+                expected = go.Heatmap(colorscale="Cividis" if accumulated else "Plasma").colorscale
+                self.assertEqual(histogram.data[0].colorscale, expected)
 
     def test_spectrum_upper_limit_can_be_entered_on_its_own(self):
         samples = np.array([1., 2., 3.])

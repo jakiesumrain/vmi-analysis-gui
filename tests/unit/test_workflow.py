@@ -91,6 +91,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "electron_live.spectrum_y_min": -200,
             "electron_live.spectrum_y_max": 1200,
             "electron_live.log_counts": True,
+            "electron_live.live_colormap": "Plasma",
+            "electron_live.accumulated_colormap": "Cividis",
             "electron_live.profile": "calibration/template.h5",
             "electron_live.profile_dataset": "calibration/profile",
             "electron_live.min_amplitude": 65,
