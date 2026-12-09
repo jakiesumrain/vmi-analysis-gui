@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -105,6 +106,31 @@ class FramePlotTests(unittest.TestCase):
 
 
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overlapping_stops_share_one_cleanup(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+
+        def close():
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise TimeoutError("The test did not release worker cleanup")
+
+        worker = Mock()
+        worker.close.side_effect = close
+        feed = electron_live.FrameFeed(worker)
+        first = asyncio.create_task(electron_live._close_feed(feed))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            second = asyncio.create_task(electron_live._close_feed(feed))
+            await asyncio.sleep(0)
+            self.assertTrue(feed.stopping)
+            self.assertFalse(second.done())
+        finally:
+            release.set()
+        await asyncio.gather(first, second)
+        worker.close.assert_called_once_with()
+
     @unittest.skipUnless(find_spec("zmq"), "Requires the live ZeroMQ extra")
     async def test_queues_valid_frames_and_rejects_invalid_messages(self):
         import zmq
@@ -125,6 +151,7 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
             await electron_live._start_receiver(feed, f"tcp://127.0.0.1:{port}")
             self.assertEqual(publisher.recv(), b"\x01")
             publisher.send(raw[:-1])
+            publisher.send(bytes(2048))
             publisher.send_multipart([raw, b"second part"])
             for _ in range(3):
                 publisher.send(raw)
@@ -133,6 +160,7 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
         self.assertEqual(feed.error, "")
         self.assertEqual(feed.frames, 3)
+        self.assertEqual(feed.rejections, electron_live.FrameRejections(3, len(raw) + len(b"second part"), 2))
         self.assertEqual(worker.process_frame.call_count, 3)
         worker.process_frame.assert_called_with(raw)
         histogram, spectrum = feed.totals

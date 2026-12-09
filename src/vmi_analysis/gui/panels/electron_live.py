@@ -10,7 +10,9 @@ from nicegui import app, ui
 import numpy as np
 import plotly.graph_objects as go
 
-from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
+from vmi_analysis.live_electron import (
+    DEFAULT_FLASH_PROFILE, MAX_SIDE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker,
+)
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
@@ -20,18 +22,31 @@ from .common import acquisition_endpoint, field_grid, num_input, path_input, per
 
 PANEL_NAME = "Live Electron Frame"
 FRAME_QUEUE = 8
+MAX_FRAME_BYTES = MAX_SIDE ** 2 * 2
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5557"
+
+
+@dataclass(frozen=True)
+class FrameRejections:
+    count: int = 0
+    last_size: int = 0
+    last_parts: int = 0
 
 
 @dataclass
 class FrameFeed:
     worker: LiveFrameWorker
-    stopping: bool = False
-    receiver: asyncio.Task | None = None
+    close_task: asyncio.Task[None] | None = None
+    receiver: asyncio.Task[None] | None = None
     frames: int = 0
     latest: FrameResult | None = None
     totals: tuple[np.ndarray, np.ndarray] | None = None
+    rejections: FrameRejections = FrameRejections()
     error: str = ""
+
+    @property
+    def stopping(self) -> bool:
+        return self.close_task is not None
 
     def add_frame(self, result: FrameResult):
         if self.totals is None:
@@ -59,7 +74,12 @@ _feeds: dict[int, FrameFeed] = {}
 
 
 async def _close_feed(feed):
-    feed.stopping = True
+    if feed.close_task is None:
+        feed.close_task = asyncio.create_task(_finish_close_feed(feed))
+    await asyncio.shield(feed.close_task)
+
+
+async def _finish_close_feed(feed):
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
@@ -87,8 +107,8 @@ def _receive_frames(feed, endpoint, loop, ready):
             socket.linger = 0
             socket.rcvtimeo = 100
             socket.rcvhwm = FRAME_QUEUE
-            # Small test frames still need room for ZeroMQ connection metadata.
-            socket.maxmsgsize = max(expected, 1024)
+            # Leave room to diagnose a publisher using another supported frame size.
+            socket.maxmsgsize = MAX_FRAME_BYTES
             socket.subscribe(b"")
             socket.connect(endpoint)
             loop.call_soon_threadsafe(ready.set_result, None)
@@ -97,13 +117,16 @@ def _receive_frames(feed, endpoint, loop, ready):
                     message = socket.recv(copy=False)
                 except zmq.Again:
                     continue
-                # Drain extra parts without accumulating them. Each frame is one message part.
-                if socket.getsockopt(zmq.RCVMORE):
-                    while socket.getsockopt(zmq.RCVMORE):
-                        socket.recv(copy=False)
-                    continue
                 data = message.buffer
-                if not feed.stopping and len(data) == expected:
+                size, parts = len(data), 1
+                while socket.getsockopt(zmq.RCVMORE) and not feed.stopping:
+                    size += len(socket.recv(copy=False).buffer)
+                    parts += 1
+                if feed.stopping:
+                    break
+                if parts != 1 or size != expected:
+                    feed.rejections = FrameRejections(feed.rejections.count + 1, size, parts)
+                else:
                     result = feed.worker.process_frame(data)
                     asyncio.run_coroutine_threadsafe(publish(result), loop).result()
     except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
@@ -189,6 +212,7 @@ def build(_jobs):
     feed = None
     shown_feed = None
     displayed = 0
+    displayed_rejections = 0
 
     def field(key, widget):
         return persist(widget, f"electron_live.{key}")
@@ -251,6 +275,8 @@ def build(_jobs):
         with ui.row().classes("items-center gap-4"):
             button = theme.run_button("Start receiving")
             status = ui.label("Stopped").classes("vmi-caption").props('role="status"')
+        rejection_status = ui.label().classes("vmi-caption text-negative").props('role="status"')
+        rejection_status.set_visibility(False)
         with ui.expansion("Send a frame").classes("w-full") as sender:
             ui.label("Publish one little-endian UInt16 frame in row-major (Y, X) order per message. "
                      "The panel may miss frames if it falls behind.") \
@@ -330,6 +356,20 @@ def build(_jobs):
     for widget in (log_counts, live_colormap, accumulated_colormap):
         widget.on_value_change(draw)
 
+    def show_rejections(active_feed):
+        nonlocal displayed_rejections
+        rejected = active_feed.rejections
+        if rejected.count == displayed_rejections:
+            return
+        displayed_rejections = rejected.count
+        frames = "frame" if rejected.count == 1 else "frames"
+        parts = f" across {rejected.last_parts:,} parts" if rejected.last_parts > 1 else ""
+        rejection_status.set_text(
+            f"Rejected {rejected.count:,} {frames}. Expected one part of {active_feed.worker.settings.frame_bytes:,} bytes. "
+            f"The last message had {rejected.last_size:,} bytes{parts}."
+        )
+        rejection_status.set_visibility(True)
+
     async def stop(message="Stopped", *, update_ui=True):
         nonlocal feed
         if feed is None:
@@ -337,36 +377,42 @@ def build(_jobs):
         active_feed = feed
         if update_ui:
             button.disable()
-            if active_feed.frames != displayed:
-                draw()
         try:
             await _close_feed(active_feed)
         except (OSError, SubprocessError) as exc:
             message = str(exc)
         finally:
-            feed = None
-            timer.deactivate()
-            if update_ui:
-                sender.visible = False
-                status.set_text(message)
-                button.text = "Start receiving"
-                button.props("color=primary")
-                button.enable()
-                for control in controls:
-                    control.enable()
+            if feed is active_feed:
+                feed = None
+                timer.deactivate()
+                if update_ui and not client.is_deleted:
+                    sender.visible = False
+                    status.set_text(message)
+                    button.text = "Start receiving"
+                    button.props("color=primary")
+                    button.enable()
+                    for control in controls:
+                        control.enable()
+                    show_rejections(active_feed)
+                    if active_feed.frames != displayed:
+                        draw()
 
     async def refresh():
         if feed is None or feed.stopping:
             return
         if feed.error or feed.worker.process.poll() is not None:
             await stop(feed.error or str(feed.worker._failure()))
-        elif feed.frames != displayed:
+            return
+        show_rejections(feed)
+        if feed.frames and status.text == "Waiting for frames":
+            status.set_text("Receiving frames")
+        if feed.frames != displayed:
             draw()
 
     timer = ui.timer(0.25, refresh, active=False)
 
     async def start_or_stop():
-        nonlocal feed, shown_feed, displayed
+        nonlocal feed, shown_feed, displayed, displayed_rejections
         if feed is not None:
             await stop()
             return
@@ -393,6 +439,8 @@ def build(_jobs):
         _feeds[id(active)] = active
         shown_feed = active
         displayed = 0
+        displayed_rejections = 0
+        rejection_status.set_visibility(False)
         counters.set_text("")
         total_counters.set_text("0 frames accumulated")
         draw()
@@ -411,8 +459,9 @@ def build(_jobs):
             return
         try:
             await _start_receiver(active, endpoint)
-        except zmq.ZMQError as exc:
-            await stop(str(exc))
+        except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
+            if feed is active and not active.stopping:
+                await stop(str(exc))
             return
         if feed is not active or active.stopping:
             return
