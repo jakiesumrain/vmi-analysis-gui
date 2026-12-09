@@ -8,9 +8,21 @@ from nicegui import Client, app, ui
 
 from vmi_analysis.gui import app as gui, shared, workflow
 from vmi_analysis.gui.jobs import Job, JobManager
+from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE
 
 
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_electron_uses_bundled_profile_for_an_empty_setting(self):
+        client = Client(ui.page("/_test_live_electron_default_profile"))
+        try:
+            with client, patch.object(shared, "settings_store", return_value={"electron_live.profile": ""}):
+                gui.electron_live.build(None)
+            profile = next(element for element in client.elements.values() if isinstance(element, ui.input)
+                           and element._props.get("label") == "Measured flash profile (HDF5)")
+            self.assertEqual(profile.value, str(DEFAULT_FLASH_PROFILE))
+        finally:
+            client.delete()
+
     async def test_active_jobs_labels_both_pes_backends(self):
         manager = JobManager()
         self.addCleanup(manager.shutdown)

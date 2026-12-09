@@ -13,7 +13,7 @@ import h5py
 import numpy as np
 
 from vmi_analysis.gui.panels import electron_live
-from vmi_analysis.live_electron import FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
+from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 
 
 def settings(side=3):
@@ -21,6 +21,10 @@ def settings(side=3):
 
 
 class FrameWorkerTests(unittest.TestCase):
+    def test_bundled_default_profile_is_valid(self):
+        flash = FlashSettings.validated(str(DEFAULT_FLASH_PROFILE), "profile", 60, 2, 3, None, 4)
+        self.assertEqual(flash.payload()[:8], pack("<II", 11, 11))
+
     def test_binary_result_keeps_detector_x_on_the_horizontal_axis(self):
         worker = LiveFrameWorker.__new__(LiveFrameWorker)
         worker.settings = settings()

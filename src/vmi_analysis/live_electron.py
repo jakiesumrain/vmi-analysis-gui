@@ -22,6 +22,7 @@ from .pes_julia import HDF5_SUFFIXES, ROTATIONS, _julia_environment, _number, in
 MAX_SIDE = 2048
 PREVIEW_BINS = 256
 HGCM_UUID = "7c8bf0e2-20ea-42a6-ba16-beaf77af1399"
+DEFAULT_FLASH_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
 
 
 def hgcm_repo_path(value):

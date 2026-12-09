@@ -13,7 +13,7 @@ import numpy as np
 import plotly.graph_objects as go
 from starlette.requests import ClientDisconnect
 
-from vmi_analysis.live_electron import FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
+from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
@@ -236,8 +236,11 @@ def build(_jobs):
             gradient_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "gradient")
             with ui.column().classes("w-full") as template_fields:
                 with field_grid():
-                    profile = field("profile", path_input("Measured flash profile (HDF5)", "", browse="file",
-                                                          filters=list(HDF5_SUFFIXES)))
+                    default_profile = str(DEFAULT_FLASH_PROFILE)
+                    profile = field("profile", path_input("Measured flash profile (HDF5)", default_profile,
+                                                          browse="file", filters=list(HDF5_SUFFIXES)))
+                    if not profile.value:
+                        profile.value = default_profile
                     profile_dataset = field("profile_dataset", ui.input("HDF5 profile dataset", value="profile")
                                             .props("outlined dense"))
                     amplitude = number("min_amplitude", "Minimum fitted amplitude (ADU)", 60)
