@@ -349,6 +349,7 @@ def build(_jobs):
                 sender.visible = False
                 status.set_text(message)
                 button.text = "Start receiving"
+                button.props("color=primary")
                 button.enable()
                 for control in controls:
                     control.enable()
@@ -395,6 +396,7 @@ def build(_jobs):
         draw()
         status.set_text("Preparing Julia and the pBASEX response…")
         button.text = "Stop receiving"
+        button.props("color=negative")
         for control in controls:
             control.disable()
         try:
