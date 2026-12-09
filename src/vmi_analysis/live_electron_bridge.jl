@@ -3,30 +3,58 @@ pushfirst!(LOAD_PATH, ARGS[1])
 using HGCM: Settings, FlashFit, ParallelWorkspace, clipped_background!, foreach_detection_parallel!
 using PBASEX
 
-struct FrameTally
+struct FrameTally{T}
     spectrum::CentroidSpectrumAccumulator
     histogram::Matrix{UInt32}
     bin_width::Int
+    quadrant_histogram::T
+    regions::Matrix{Bool}
+    center::Tuple{Int,Int}
 end
 
 function (tally::FrameTally)(hit)
     tally.spectrum(hit)
-    x = cld(floor(Int, hit.x), tally.bin_width)
-    y = cld(floor(Int, hit.y), tally.bin_width)
+    column, row = floor(Int, hit.x), floor(Int, hit.y)
+    x, y = cld(column, tally.bin_width), cld(row, tally.bin_width)
     tally.histogram[x, y] += 1
+    if tally.quadrant_histogram !== nothing
+        row_region = cmp(row, tally.center[2]) + 2
+        col_region = cmp(column, tally.center[1]) + 2
+        if tally.regions[row_region, col_region]
+            tally.quadrant_histogram[x, y] += 1
+        end
+    end
     return nothing
 end
 
-function process_frame!(frame, workspace, settings, tallies, spectra, histogram)
+function detector_regions(filter, rotation)
+    upper_right, upper_left, lower_left, lower_right = isone.(filter)
+    # The center row and column belong to every selected quadrant they touch.
+    rotated = Bool[upper_left (upper_left | upper_right) upper_right;
+                   (upper_left | lower_left) true (upper_right | lower_right);
+                   lower_left (lower_left | lower_right) lower_right]
+    return rotr90(rotated, rotation ÷ 90)
+end
+
+function process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
     for tally in tallies
         PBASEX.reset!(tally.spectrum)
         fill!(tally.histogram, 0)
+        if tally.quadrant_histogram !== nothing
+            fill!(tally.quadrant_histogram, 0)
+        end
     end
     background = clipped_background!(workspace, frame)
     foreach_detection_parallel!(tallies, workspace, frame, settings; background)
     fill!(histogram, 0)
     for tally in tallies
         histogram .+= tally.histogram
+    end
+    if quadrant_histogram !== nothing
+        fill!(quadrant_histogram, 0)
+        for tally in tallies
+            quadrant_histogram .+= tally.quadrant_histogram
+        end
     end
     return PBASEX.spectrum(spectra)
 end
@@ -49,14 +77,19 @@ end
 
 function run_frames(args)
     ENDIAN_BOM == 0x04030201 || error("Live frames require a little-endian Julia host.")
+    # Workbenches already running may still request the original reply format.
+    report_quadrants = last(args) == "--quadrant-histograms"
+    report_quadrants && pop!(args)
     basis_file, side, bin_width, center_x, center_y, rotation, alpha, reg,
         threshold, min_area, overlap_area, merge_radius, tiles, quadrants, overlap_method, flash_args... = args
     side, bin_width = parse(Int, side), parse(Int, bin_width)
+    center = (parse(Int, center_x), parse(Int, center_y))
+    rotation = parse(Int, rotation)
+    quadrant_filter = parse.(Int, split(quadrants, ','))
     flash_fit = overlap_method == "profile" ? read_flash_fit(flash_args) : nothing
     fit = let basis = BASISData(basis_file; make_images=false)
         PrecomputedCentroidSpectrum(basis, (side, side);
-            center=(parse(Int, center_x), parse(Int, center_y)), rotation=parse(Int, rotation),
-            alpha=parse(Float64, alpha), reg=parse(Float64, reg), quadrant_filter=parse.(Int, split(quadrants, ',')))
+            center, rotation, alpha=parse(Float64, alpha), reg=parse(Float64, reg), quadrant_filter)
     end
     workers = Threads.nthreads()
     workspace = ParallelWorkspace(; workers, tiles=parse(Int, tiles))
@@ -66,16 +99,22 @@ function run_frames(args)
     spectra = [CentroidSpectrumAccumulator(fit) for _ in 1:workers]
     frame = zeros(UInt16, side, side)
     histogram = zeros(UInt32, cld(side, bin_width), cld(side, bin_width))
-    tallies = [FrameTally(spectrum, similar(histogram), bin_width) for spectrum in spectra]
+    quadrant_histogram = report_quadrants && !all(isone, quadrant_filter) ? similar(histogram) : nothing
+    regions = detector_regions(quadrant_filter, rotation)
+    tallies = [FrameTally(spectrum, similar(histogram), bin_width,
+                quadrant_histogram === nothing ? nothing : similar(histogram), regions, center) for spectrum in spectra]
 
     # Warm the worker before it advertises that a sender can submit a frame.
-    initial = process_frame!(frame, workspace, settings, tallies, spectra, histogram)
+    initial = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
     write(stdout, UInt32(length(initial.E)), initial.E)
     flush(stdout)
     while !eof(stdin)
         read!(stdin, frame)
-        result = process_frame!(frame, workspace, settings, tallies, spectra, histogram)
+        result = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
         write(stdout, histogram, result.IE)
+        if quadrant_histogram !== nothing
+            write(stdout, quadrant_histogram)
+        end
         flush(stdout)
     end
 end
