@@ -42,6 +42,7 @@ class FrameFeed:
     frames: int = 0
     latest: FrameResult | None = None
     totals: tuple[np.ndarray, np.ndarray] | None = None
+    quadrant_total: np.ndarray | None = None
     rejections: FrameRejections = FrameRejections()
     error: str = ""
 
@@ -56,6 +57,11 @@ class FrameFeed:
             counts, density = self.totals
             counts += result.histogram
             density += result.density
+        if result.quadrant_histogram is not None:
+            if self.quadrant_total is None:
+                self.quadrant_total = result.quadrant_histogram.astype(np.uint64)
+            else:
+                self.quadrant_total += result.quadrant_histogram
         self.latest = result
         self.frames += 1
 
@@ -159,10 +165,11 @@ def _spectrum_axis(bounds, values):
     return linear_axis_limits(minimum, maximum)
 
 
-def _centroid_heatmap(counts, edges, log_counts, colormap):
+def _centroid_heatmap(counts, edges, log_counts, colormap, *, selected_only=False):
     hover = "X %{x:.1f}<br>Y %{y:.1f}<br>"
     if not log_counts:
-        return go.Heatmap(x=edges, y=edges, z=counts, zmin=0, colorscale=colormap,
+        values = np.where(counts > 0, counts, np.nan) if selected_only else counts
+        return go.Heatmap(x=edges, y=edges, z=values, zmin=0, colorscale=colormap, hoverongaps=False,
                           colorbar={"title": "Counts", "thickness": 12},
                           hovertemplate=hover + "%{z} counts<extra></extra>")
     trace = _heatmap(counts, logarithmic=True)
@@ -173,8 +180,12 @@ def _centroid_heatmap(counts, edges, log_counts, colormap):
                         hovertemplate=hover + "%{customdata} counts<extra></extra>")
 
 
-def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False, display=PlotDisplay()):
-    histogram = _style(go.Figure(), "Accumulated 2D centroid histogram" if accumulated else "2D centroid histogram")
+def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False, display=PlotDisplay(),
+             selected_only=False):
+    histogram_title = "Accumulated 2D centroid histogram" if accumulated else "2D centroid histogram"
+    if selected_only:
+        histogram_title += " · pBASEX quadrants"
+    histogram = _style(go.Figure(), histogram_title)
     spectrum = _style(go.Figure(), "Accumulated energy spectrum" if accumulated else "Energy spectrum")
     for chart in (histogram, spectrum):
         chart.update_layout(height=660, margin={"t": 60})
@@ -193,7 +204,8 @@ def _figures(settings=None, energy=None, data=None, *, revision="live", accumula
     if data is not None:
         counts, density = data
         colormap = display.accumulated_colormap if accumulated else display.live_colormap
-        histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts, colormap))
+        histogram.add_trace(_centroid_heatmap(counts, settings.histogram_edges, display.log_counts, colormap,
+                                             selected_only=selected_only))
         spectrum.update_xaxes(**_spectrum_axis(display.spectrum_x, energy))
         spectrum.update_yaxes(**_spectrum_axis(display.spectrum_y, density))
         spectrum.add_scatter(x=energy, y=density, mode="lines",
@@ -241,7 +253,7 @@ def build(_jobs):
                      "A blank calibration displays the spectrum in px².").classes("vmi-caption")
             theme.form_section("pBASEX quadrants after rotation")
             quadrant_fields = detector_quadrant_fields(lambda widget, key: field(key, widget))
-            ui.label("The selection applies to both energy spectra. Both histograms show the full detector.") \
+            ui.label("Use Plot display to show the selected quadrants in both histograms.") \
                 .classes("vmi-caption")
         with ui.expansion("HGCM centroiding", value=True).classes("w-full"):
             with field_grid():
@@ -299,6 +311,8 @@ def build(_jobs):
                                          ("spectrum_x", "Spectrum X", ""), ("spectrum_y", "Spectrum Y", ""))
             ]
         log_counts = field("log_counts", ui.checkbox("Log color scale for both 2D histograms", value=False))
+        show_quadrants = field("show_quadrants", ui.checkbox("Show only selected pBASEX quadrants in both histograms",
+                                                           value=False))
         with field_grid():
             live_colormap = field("live_colormap", ui.select(list(COLORMAPS), value="Viridis",
                                                              label="Live histogram colormap").props("outlined dense"))
@@ -345,19 +359,25 @@ def build(_jobs):
         display = PlotDisplay(*bounds, log_counts=log_counts.value, live_colormap=live_colormap.value,
                               accumulated_colormap=accumulated_colormap.value)
         latest_data = (latest.histogram, latest.density) if latest is not None else None
-        figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display),
-                   *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True))
+        selected_only = show_quadrants.value and latest is not None and latest.quadrant_histogram is not None
+        if selected_only:
+            latest_data = (latest.quadrant_histogram, latest.density)
+            totals = (shown_feed.quadrant_total, totals[1])
+        figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display,
+                             selected_only=selected_only),
+                   *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True,
+                             selected_only=selected_only))
         for plot, figure in zip(plots, figures, strict=True):
             plot.update_figure(plot_options(figure))
         if latest is not None:
             displayed = shown_feed.frames
-            counters.set_text(f"Frame {displayed:,} · {int(latest.histogram.sum()):,} detections · {latest.elapsed_ms:.1f} ms")
+            counters.set_text(f"Frame {displayed:,} · {int(latest_data[0].sum()):,} detections · {latest.elapsed_ms:.1f} ms")
             total_counters.set_text(f"Frames accumulated {displayed:,} · {int(totals[0].sum()):,} detections")
 
     for pair in limit_fields:
         for widget in pair:
             widget.on_value_change(draw)
-    for widget in (log_counts, live_colormap, accumulated_colormap):
+    for widget in (log_counts, show_quadrants, live_colormap, accumulated_colormap):
         widget.on_value_change(draw)
 
     def show_rejections(active_feed):

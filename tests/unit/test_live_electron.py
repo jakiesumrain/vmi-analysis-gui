@@ -61,6 +61,24 @@ class FrameWorkerTests(unittest.TestCase):
         np.testing.assert_array_equal(worker.energy, [0, 0.4])
         np.testing.assert_array_equal(result.histogram, histogram)
         np.testing.assert_array_equal(result.density, [1.5, -0.25])
+        self.assertIsNone(result.quadrant_histogram)
+
+    def test_binary_result_reads_optional_quadrant_counts_after_the_spectrum(self):
+        worker = LiveFrameWorker.__new__(LiveFrameWorker)
+        worker.settings = FrameSettings.validated(3, 2, 2, 90, None, 10, 28, 2, 200, 1.5, quadrants="ur")
+        worker.energy = np.array([0., 1.])
+        all_counts = np.arange(9, dtype="<u4").reshape(3, 3)
+        quadrant_counts = np.zeros_like(all_counts)
+        quadrant_counts[1:, 1:] = all_counts[1:, 1:]
+        density = np.array([0., 4.], dtype="<f8")
+        reply = all_counts.tobytes() + density.tobytes() + quadrant_counts.tobytes()
+        worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply * 2))
+
+        for _ in range(2):
+            result = worker.process_frame(bytes(worker.settings.frame_bytes))
+            np.testing.assert_array_equal(result.histogram, all_counts)
+            np.testing.assert_array_equal(result.quadrant_histogram, quadrant_counts)
+            np.testing.assert_array_equal(result.density, density)
 
     def test_preview_bins_keep_the_last_partial_bin(self):
         config = settings(513)
@@ -85,6 +103,11 @@ class FrameWorkerTests(unittest.TestCase):
 
 
 class FramePlotTests(unittest.TestCase):
+    def test_selected_histogram_keeps_empty_bins_blank_on_linear_scale(self):
+        counts = np.array([[0, 2], [0, 5]], dtype="<u4")
+        trace = electron_live._centroid_heatmap(counts, [0.5, 1.5, 2.5], False, "Viridis", selected_only=True)
+        np.testing.assert_array_equal(trace.z, [[np.nan, 2], [np.nan, 5]])
+
     def test_shared_display_minimums_and_log_colors_keep_original_counts(self):
         counts = np.array([[0, 1, 10], [0, 0, 0], [0, 0, 0]], dtype="<u4")
         energy = np.array([0, 2.5, 10])
@@ -147,8 +170,8 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         raw = np.arange(9, dtype="<u2").tobytes()
         worker = Mock(settings=config)
         counts = np.array([[2**32 - 1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype="<u4")
-        first = FrameResult(counts, np.array([-2., 3.]), 1.)
-        last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1.)
+        first = FrameResult(counts, np.array([-2., 3.]), 1., np.triu(counts))
+        last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1., np.eye(3, dtype="<u4"))
         worker.process_frame.side_effect = [first, last, last]
         feed = electron_live.FrameFeed(worker)
         self.addAsyncCleanup(electron_live._close_feed, feed)
@@ -173,6 +196,7 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         worker.process_frame.assert_called_with(raw)
         histogram, spectrum = feed.totals
         np.testing.assert_array_equal(histogram, counts.astype(np.uint64) + 2)
+        np.testing.assert_array_equal(feed.quadrant_total, np.triu(counts).astype(np.uint64) + 2 * np.eye(3, dtype="<u4"))
         np.testing.assert_array_equal(spectrum, [0., 7.])
         self.assertIs(feed.latest, last)
         self.assertEqual(counts[0, 0], 2**32 - 1)

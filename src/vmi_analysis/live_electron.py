@@ -143,6 +143,7 @@ class FrameResult:
     histogram: np.ndarray
     density: np.ndarray
     elapsed_ms: float
+    quadrant_histogram: np.ndarray | None = None
 
 
 class LiveFrameWorker:
@@ -159,7 +160,8 @@ class LiveFrameWorker:
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "vmi_analysis.live_electron", str(pbasex_repo_path(pbasex)),
                  str(hgcm_repo_path(hgcm)), str(input_file(basis, HDF5_SUFFIXES, "pBASEX basis")),
-                 *settings.bridge_args()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
+                 *settings.bridge_args(), "--quadrant-histograms"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
                 **process_options(),
             )
         except (OSError, ValueError):
@@ -208,9 +210,13 @@ class LiveFrameWorker:
         except OSError as exc:
             raise self._failure() from exc
         bins = (self.settings.side + self.settings.bin_width - 1) // self.settings.bin_width
-        histogram = np.frombuffer(self._read(bins ** 2 * 4), dtype="<u4").reshape(bins, bins)
+        histogram_bytes = bins ** 2 * 4
+        histogram = np.frombuffer(self._read(histogram_bytes), dtype="<u4").reshape(bins, bins)
         density = np.frombuffer(self._read(len(self.energy) * 8), dtype="<f8")
-        return FrameResult(histogram, density, (perf_counter() - start) * 1000)
+        quadrant_histogram = None
+        if not all(self.settings.quadrant_filter):
+            quadrant_histogram = np.frombuffer(self._read(histogram_bytes), dtype="<u4").reshape(bins, bins)
+        return FrameResult(histogram, density, (perf_counter() - start) * 1000, quadrant_histogram)
 
     def close(self):
         with self._close_lock:
