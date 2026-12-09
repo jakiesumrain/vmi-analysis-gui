@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass
 from importlib.util import find_spec
 from math import isfinite, log10
-from secrets import token_urlsafe
 from subprocess import SubprocessError
 
 from nicegui import app, ui
@@ -16,11 +15,12 @@ from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
 from ..centroid_plots import _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
-from .common import field_grid, num_input, path_input, persist
+from .common import acquisition_endpoint, field_grid, num_input, path_input, persist
 
 
 PANEL_NAME = "Live Electron Frame"
 FRAME_QUEUE = 8
+DEFAULT_ENDPOINT = "tcp://127.0.0.1:5557"
 
 
 @dataclass
@@ -53,41 +53,43 @@ class PlotDisplay:
     log_counts: bool = False
 
 
-_feeds: dict[str, FrameFeed] = {}
+_feeds: dict[int, FrameFeed] = {}
 
 
-async def _close_feed(token, feed):
+async def _close_feed(feed):
     feed.stopping = True
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
         if feed.receiver is not None:
             await asyncio.gather(feed.receiver, return_exceptions=True)
-        _feeds.pop(token, None)
+        _feeds.pop(id(feed), None)
 
 
 @app.on_shutdown
 async def _close_feeds():
-    await asyncio.gather(*(_close_feed(token, feed) for token, feed in tuple(_feeds.items())))
+    await asyncio.gather(*(_close_feed(feed) for feed in tuple(_feeds.values())))
 
 
-def _receive_frames(feed, prefix, loop, ready):
+def _receive_frames(feed, endpoint, loop, ready):
     import zmq
 
-    expected = len(prefix) + feed.worker.settings.frame_bytes
+    expected = feed.worker.settings.frame_bytes
 
     async def publish(result):
         if not feed.stopping:
             feed.add_frame(result)
 
     try:
-        with zmq.Context.instance().socket(zmq.PULL) as socket:
+        with zmq.Context.instance().socket(zmq.SUB) as socket:
             socket.linger = 0
             socket.rcvtimeo = 100
             socket.rcvhwm = FRAME_QUEUE
-            socket.maxmsgsize = expected
-            port = socket.bind_to_random_port("tcp://127.0.0.1")
-            loop.call_soon_threadsafe(ready.set_result, f"tcp://127.0.0.1:{port}")
+            # Small test frames still need room for ZeroMQ connection metadata.
+            socket.maxmsgsize = max(expected, 1024)
+            socket.subscribe(b"")
+            socket.connect(endpoint)
+            loop.call_soon_threadsafe(ready.set_result, None)
             while not feed.stopping:
                 try:
                     message = socket.recv(copy=False)
@@ -99,8 +101,8 @@ def _receive_frames(feed, prefix, loop, ready):
                         socket.recv(copy=False)
                     continue
                 data = message.buffer
-                if not feed.stopping and len(data) == expected and data[:len(prefix)] == prefix:
-                    result = feed.worker.process_frame(data[len(prefix):])
+                if not feed.stopping and len(data) == expected:
+                    result = feed.worker.process_frame(data)
                     asyncio.run_coroutine_threadsafe(publish(result), loop).result()
     except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
         def report(error):
@@ -111,11 +113,11 @@ def _receive_frames(feed, prefix, loop, ready):
         loop.call_soon_threadsafe(report, exc)
 
 
-async def _bind_receiver(feed, prefix):
+async def _start_receiver(feed, endpoint):
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
-    feed.receiver = asyncio.create_task(asyncio.to_thread(_receive_frames, feed, prefix, loop, ready))
-    return await asyncio.shield(ready)
+    feed.receiver = asyncio.create_task(asyncio.to_thread(_receive_frames, feed, endpoint, loop, ready))
+    await asyncio.shield(ready)
 
 
 def _spectrum_axis(bounds, values):
@@ -181,7 +183,6 @@ def build(_jobs):
     client = ui.context.client
     store = shared.settings_store()
     sibling = shared.workspace_root().parent
-    token = None
     feed = None
     shown_feed = None
     displayed = 0
@@ -241,11 +242,14 @@ def build(_jobs):
                 ui.label("Use a measured template from the same detector settings. "
                          "The 2D HDF5 dataset uses row and column order.").classes("vmi-caption")
             template_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "profile")
+        publisher = field("endpoint", ui.input("Acquisition publisher", value=DEFAULT_ENDPOINT)
+                          .props("outlined dense").classes("w-full"))
         with ui.row().classes("items-center gap-4"):
             button = theme.run_button("Start receiving")
             status = ui.label("Stopped").classes("vmi-caption").props('role="status"')
         with ui.expansion("Send a frame").classes("w-full") as sender:
-            ui.label("Send one little-endian UInt16 frame per ZeroMQ message. Wait for the accumulated frame count before stopping.") \
+            ui.label("Publish one little-endian UInt16 frame in row-major (Y, X) order per message. "
+                     "The panel may miss frames if it falls behind.") \
                 .classes("vmi-caption")
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
@@ -274,7 +278,7 @@ def build(_jobs):
     counters = ui.label().classes("vmi-caption")
     total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
     plots.extend(plot_pair(accumulated=True))
-    controls = (basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
+    controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
                 threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles,
                 profile, profile_dataset, amplitude, separation, passes, subpixels, saturation)
 
@@ -315,20 +319,20 @@ def build(_jobs):
     log_counts.on_value_change(draw)
 
     async def stop(message="Stopped", *, update_ui=True):
-        nonlocal token, feed
+        nonlocal feed
         if feed is None:
             return
-        active_token, active_feed = token, feed
+        active_feed = feed
         if update_ui:
             button.disable()
             if active_feed.frames != displayed:
                 draw()
         try:
-            await _close_feed(active_token, active_feed)
+            await _close_feed(active_feed)
         except (OSError, SubprocessError) as exc:
             message = str(exc)
         finally:
-            token, feed = None, None
+            feed = None
             timer.deactivate()
             if update_ui:
                 sender.visible = False
@@ -349,7 +353,7 @@ def build(_jobs):
     timer = ui.timer(0.25, refresh, active=False)
 
     async def start_or_stop():
-        nonlocal token, feed, shown_feed, displayed
+        nonlocal feed, shown_feed, displayed
         if feed is not None:
             await stop()
             return
@@ -359,6 +363,7 @@ def build(_jobs):
         import zmq
 
         try:
+            endpoint = acquisition_endpoint(publisher.value)
             flash = None
             if overlap_method.value == "profile":
                 flash = FlashSettings.validated(profile.value, profile_dataset.value, amplitude.value,
@@ -371,8 +376,7 @@ def build(_jobs):
         except (ValueError, OSError) as exc:
             status.set_text(str(exc))
             return
-        token = token_urlsafe(24)
-        _feeds[token] = active
+        _feeds[id(active)] = active
         shown_feed = active
         displayed = 0
         counters.set_text("")
@@ -391,7 +395,7 @@ def build(_jobs):
         if feed is not active or active.stopping:
             return
         try:
-            endpoint = await _bind_receiver(active, token.encode("ascii"))
+            await _start_receiver(active, endpoint)
         except zmq.ZMQError as exc:
             await stop(str(exc))
             return
@@ -399,13 +403,14 @@ def build(_jobs):
             return
         status.set_text("Waiting for frames")
         example.content = (
-            'import numpy as np\nimport zmq\n\n'
-            'with zmq.Context() as context, context.socket(zmq.PUSH) as socket:\n'
+            'import time\nimport numpy as np\nimport zmq\n\n'
+            'with zmq.Context() as context, context.socket(zmq.PUB) as socket:\n'
             f'    socket.sndhwm = {FRAME_QUEUE}\n'
-            '    socket.immediate = 1\n    socket.sndtimeo = 5000\n    socket.linger = 5000\n'
-            f'    socket.connect("{endpoint}")\n'
+            '    socket.linger = 1000\n'
+            f'    socket.bind({endpoint!r})\n'
+            '    time.sleep(1)  # Give the subscriber time to connect.\n'
             '    data = np.ascontiguousarray(frame, dtype="<u2").tobytes()\n'
-            f'    socket.send(b"{token}" + data)'
+            '    socket.send(data)'
         )
         sender.visible = True
         timer.activate()

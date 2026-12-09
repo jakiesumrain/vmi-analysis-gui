@@ -3,7 +3,6 @@
 from importlib.util import find_spec
 from math import isfinite
 import os
-from urllib.parse import urlsplit
 
 from nicegui import ui
 import numpy as np
@@ -17,6 +16,7 @@ from ..agent_panels import PanelInspection, PanelOperation, PanelView
 from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..workflow import register_value
 from .common import field_grid, num_input, persist
+from .common import acquisition_endpoint as _endpoint
 
 
 JOB_NAME = "Live TPX3"
@@ -32,18 +32,6 @@ def _fig(title, xlabel, ylabel, *, height=350):
     fig.update_xaxes(title_text=xlabel)
     fig.update_yaxes(title_text=ylabel)
     return fig
-
-
-def _endpoint(value):
-    message = "Enter a TCP endpoint such as tcp://acquisition-host:5556."
-    if not isinstance(value, str):
-        raise ValueError(message)
-    address = value.strip()
-    target = urlsplit(address)
-    if (target.scheme != "tcp" or not target.hostname or target.hostname == "*" or not target.port
-            or target.username or target.password or target.path or target.query or target.fragment):
-        raise ValueError(message)
-    return address
 
 
 def _valid_endpoint_setting(value):

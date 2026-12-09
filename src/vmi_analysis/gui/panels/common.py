@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
+from urllib.parse import urlsplit
 
 import numpy as np
 from nicegui import app, ui
@@ -21,6 +22,18 @@ from importlib.resources import files
 from vmi_analysis.paths import WORKSPACE_ROOT as REPO_ROOT, GENERATED_DIR as GENERATED
 
 GENERATED.mkdir(parents=True, exist_ok=True)
+
+
+def acquisition_endpoint(value):
+    message = "Enter a TCP endpoint such as tcp://acquisition-host:5556."
+    if not isinstance(value, str):
+        raise ValueError(message)
+    address = value.strip()
+    target = urlsplit(address)
+    if (target.scheme != "tcp" or not target.hostname or target.hostname == "*" or not target.port
+            or target.username or target.password or target.path or target.query or target.fragment):
+        raise ValueError(message)
+    return address
 
 # --------------------------------------------------------------------------
 # Static file serving (job outputs: PNGs, movies, frames)

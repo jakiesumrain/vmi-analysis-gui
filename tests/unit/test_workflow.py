@@ -80,6 +80,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "ion_live.gmd2_max": 10,
             "ion_live.gmd2_bin_width": 0.5,
             "electron_live.side": 512,
+            "electron_live.endpoint": "tcp://electron-camera:5557",
             "electron_live.alpha": 0.012,
             "electron_live.detector_x_min": 125,
             "electron_live.detector_x_max": 900,

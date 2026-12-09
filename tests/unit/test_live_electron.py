@@ -99,31 +99,26 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
 
         config = settings()
         raw = np.arange(9, dtype="<u2").tobytes()
-        prefix = b"test-token"
         worker = Mock(settings=config)
         counts = np.array([[2**32 - 1, 0, 0], [0, 1, 0], [0, 0, 0]], dtype="<u4")
         first = FrameResult(counts, np.array([-2., 3.]), 1.)
         last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1.)
         worker.process_frame.side_effect = [first, last, last]
         feed = electron_live.FrameFeed(worker)
-        address = await electron_live._bind_receiver(feed, prefix)
-        self.addAsyncCleanup(electron_live._close_feed, prefix, feed)
-
-        def send():
-            with zmq.Context.instance().socket(zmq.PUSH) as sender:
-                sender.linger = 1000
-                sender.sndtimeo = 1000
-                sender.connect(address)
-                sender.send(b"bad-token!" + raw)
-                sender.send(prefix + raw[:-1])
-                sender.send_multipart([prefix + raw, b"second part"])
-                for _ in range(3):
-                    sender.send(prefix + raw)
-
-        await asyncio.to_thread(send)
-        async with asyncio.timeout(5):
-            while feed.frames < 3 and not feed.error:
-                await asyncio.sleep(0.01)
+        self.addAsyncCleanup(electron_live._close_feed, feed)
+        with zmq.Context.instance().socket(zmq.XPUB) as publisher:
+            publisher.linger = 0
+            publisher.rcvtimeo = 2000
+            port = publisher.bind_to_random_port("tcp://127.0.0.1")
+            await electron_live._start_receiver(feed, f"tcp://127.0.0.1:{port}")
+            self.assertEqual(publisher.recv(), b"\x01")
+            publisher.send(raw[:-1])
+            publisher.send_multipart([raw, b"second part"])
+            for _ in range(3):
+                publisher.send(raw)
+            async with asyncio.timeout(5):
+                while feed.frames < 3 and not feed.error:
+                    await asyncio.sleep(0.01)
         self.assertEqual(feed.error, "")
         self.assertEqual(feed.frames, 3)
         self.assertEqual(worker.process_frame.call_count, 3)
