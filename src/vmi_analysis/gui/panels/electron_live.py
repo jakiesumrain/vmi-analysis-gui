@@ -242,6 +242,7 @@ def build(_jobs):
                     passes = number("fit_passes", "Fit passes", 3)
                     subpixels = number("subpixels", "Subpixel subdivisions", 4)
                     saturation = number("saturation", "Saturation level (ADU)").props('placeholder="Off"')
+                    warm_start = field("gradient_warm_start", ui.checkbox("Gradient warm start", value=False))
                 ui.label("Use a measured template from the same detector settings. "
                          "The 2D HDF5 dataset uses row and column order.").classes("vmi-caption")
             template_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "profile")
@@ -289,7 +290,7 @@ def build(_jobs):
     plots.extend(plot_pair(accumulated=True))
     controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
                 threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles,
-                profile, profile_dataset, amplitude, separation, passes, subpixels, saturation)
+                profile, profile_dataset, amplitude, separation, passes, subpixels, saturation, warm_start)
 
     def draw():
         nonlocal displayed
@@ -379,7 +380,8 @@ def build(_jobs):
             flash = None
             if overlap_method.value == "profile":
                 flash = FlashSettings.validated(profile.value, profile_dataset.value, amplitude.value,
-                                                separation.value, passes.value, saturation.value, subpixels.value)
+                                                separation.value, passes.value, saturation.value, subpixels.value,
+                                                gradient_warm_start=warm_start.value)
             settings = FrameSettings.validated(side.value, center_x.value, center_y.value, rotation.value, alpha.value,
                                                reg.value, threshold.value, min_area.value, overlap_area.value,
                                                merge_radius.value if flash is None else 1.5, flash=flash,

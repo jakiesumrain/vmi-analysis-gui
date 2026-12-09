@@ -27,6 +27,14 @@ class FrameWorkerTests(unittest.TestCase):
         flash = FlashSettings.validated(str(DEFAULT_FLASH_PROFILE), "profile", 60, 2, 3, None, 4)
         self.assertEqual(flash.payload()[:8], pack("<II", 11, 11))
 
+    def test_includes_gradient_warm_start_in_profile_arguments(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                flash = FlashSettings.validated(str(DEFAULT_FLASH_PROFILE), "profile", 60, 2, 3, None, 4,
+                                                gradient_warm_start=enabled)
+                config = FrameSettings.validated(17, None, None, 0, None, 10, 28, 2, 9, 1.5, flash=flash)
+                self.assertEqual(config.bridge_args()[-1], str(enabled).lower())
+
     def test_binary_result_keeps_detector_x_on_the_horizontal_axis(self):
         worker = LiveFrameWorker.__new__(LiveFrameWorker)
         worker.settings = settings()

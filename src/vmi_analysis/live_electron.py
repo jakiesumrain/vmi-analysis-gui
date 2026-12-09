@@ -45,9 +45,11 @@ class FlashSettings:
     passes: int
     saturation: float | None
     subpixels: int
+    gradient_warm_start: bool = False
 
     @classmethod
-    def validated(cls, template, dataset, min_amplitude, min_separation, passes, saturation, subpixels):
+    def validated(cls, template, dataset, min_amplitude, min_separation, passes, saturation, subpixels,
+                  *, gradient_warm_start=False):
         dataset = (dataset or "").strip()
         if not dataset:
             raise ValueError("Enter the flash profile dataset in the HDF5 template.")
@@ -56,7 +58,7 @@ class FlashSettings:
                    _number(min_separation, "Minimum fitted separation", strict=True),
                    _number(passes, "Fit passes", minimum=1, integer=True),
                    None if saturation is None else _number(saturation, "Saturation level", strict=True),
-                   _number(subpixels, "Subpixel subdivisions", minimum=1, integer=True))
+                   _number(subpixels, "Subpixel subdivisions", minimum=1, integer=True), gradient_warm_start)
 
     def payload(self):
         with h5py.File(self.template, "r") as source:
@@ -125,7 +127,8 @@ class FrameSettings:
             return list(map(str, (*args, "gradient")))
         flash = self.flash
         return list(map(str, (*args, "profile", flash.min_amplitude, flash.min_separation, flash.passes,
-                              flash.saturation if flash.saturation is not None else "Inf", flash.subpixels)))
+                              flash.saturation if flash.saturation is not None else "Inf", flash.subpixels,
+                              str(flash.gradient_warm_start).lower())))
 
 
 @dataclass(frozen=True)

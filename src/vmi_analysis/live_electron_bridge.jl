@@ -32,13 +32,19 @@ function process_frame!(frame, workspace, settings, tallies, spectra, histogram)
 end
 
 function read_flash_fit(args)
-    amplitude, separation, passes, saturation, subpixels = args
+    amplitude, separation, passes, saturation, subpixels, warm_start = args
     # The Python sender converts HDF5 rows/columns to Julia's x/y order via the byte layout.
     columns = Int(read(stdin, UInt32))
     rows = Int(read(stdin, UInt32))
     profile = read!(stdin, Matrix{Float64}(undef, columns, rows))
-    return FlashFit(profile; min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
-                    passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
+    options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
+               passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
+    gradient_warm_start = parse(Bool, warm_start)
+    if :gradient_warm_start in fieldnames(FlashFit)
+        return FlashFit(profile; options..., gradient_warm_start=gradient_warm_start)
+    end
+    gradient_warm_start && error("Gradient warm start requires an HGCM.jl checkout with PR #10 (7526bd0).")
+    return FlashFit(profile; options...)
 end
 
 function run_frames(args)

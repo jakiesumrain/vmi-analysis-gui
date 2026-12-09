@@ -100,6 +100,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "electron_live.fit_passes": 2,
             "electron_live.subpixels": 3,
             "electron_live.saturation": 4000,
+            "electron_live.gradient_warm_start": True,
             "electron_live.workers": 4,
             "electron_live.tiles": 8,
             "shot_pairing.ion": "data/ions",
