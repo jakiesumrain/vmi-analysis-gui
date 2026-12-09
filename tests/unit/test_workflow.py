@@ -12,7 +12,7 @@ from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE
 
 
 class WorkflowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_live_electron_uses_bundled_profile_for_an_empty_setting(self):
+    async def test_live_electron_uses_bundled_profile_and_enables_warm_start_by_default(self):
         client = Client(ui.page("/_test_live_electron_default_profile"))
         try:
             with client, patch.object(shared, "settings_store", return_value={"electron_live.profile": ""}):
@@ -20,6 +20,9 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             profile = next(element for element in client.elements.values() if isinstance(element, ui.input)
                            and element._props.get("label") == "Measured flash profile (HDF5)")
             self.assertEqual(profile.value, str(DEFAULT_FLASH_PROFILE))
+            warm_start = next(element for element in client.elements.values() if isinstance(element, ui.checkbox)
+                              and element.text == "Gradient warm start")
+            self.assertTrue(warm_start.value)
         finally:
             client.delete()
 
@@ -100,7 +103,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "electron_live.fit_passes": 2,
             "electron_live.subpixels": 3,
             "electron_live.saturation": 4000,
-            "electron_live.gradient_warm_start": True,
+            "electron_live.gradient_warm_start": False,
             "electron_live.workers": 4,
             "electron_live.tiles": 8,
             "shot_pairing.ion": "data/ions",

@@ -242,7 +242,7 @@ def build(_jobs):
                     passes = number("fit_passes", "Fit passes", 3)
                     subpixels = number("subpixels", "Subpixel subdivisions", 4)
                     saturation = number("saturation", "Saturation level (ADU)").props('placeholder="Off"')
-                    warm_start = field("gradient_warm_start", ui.checkbox("Gradient warm start", value=False))
+                    warm_start = field("gradient_warm_start", ui.checkbox("Gradient warm start", value=True))
                 ui.label("Use a measured template from the same detector settings. "
                          "The 2D HDF5 dataset uses row and column order.").classes("vmi-caption")
             template_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "profile")
