@@ -15,8 +15,11 @@ import h5py
 import numpy as np
 
 from .agent_backend import process_options, terminate_process_tree
+from .imaging.abel_methods import parse_quadrants
 from .paths import GENERATED_DIR
-from .pes_julia import HDF5_SUFFIXES, ROTATIONS, _julia_environment, _number, input_file, julia_runtime, pbasex_repo_path
+from .pes_julia import (
+    ALL_QUADRANTS, HDF5_SUFFIXES, ROTATIONS, _julia_environment, _number, input_file, julia_runtime, pbasex_repo_path,
+)
 
 
 MAX_SIDE = 2048
@@ -87,10 +90,12 @@ class FrameSettings:
     flash: FlashSettings | None
     workers: int | None
     tiles: int
+    quadrant_filter: tuple[bool, bool, bool, bool]
 
     @classmethod
     def validated(cls, side, center_x, center_y, rotation, alpha, regularization,
-                  threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=8):
+                  threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=8,
+                  quadrants=ALL_QUADRANTS):
         side = _number(side, "Frame side", minimum=2, integer=True)
         if side > MAX_SIDE:
             raise ValueError(f"Frame side must be at most {MAX_SIDE} pixels.")
@@ -106,7 +111,7 @@ class FrameSettings:
                    min_area, _number(overlap_area, "Overlap area", minimum=min_area, integer=True),
                    _number(merge_radius, "Merge radius"), flash,
                    None if workers is None else _number(workers, "Workers", minimum=1, integer=True),
-                   _number(tiles, "Labeling strips", minimum=1, integer=True))
+                   _number(tiles, "Labeling strips", minimum=1, integer=True), parse_quadrants(quadrants))
 
     @property
     def frame_bytes(self):
@@ -121,8 +126,10 @@ class FrameSettings:
         return np.r_[np.arange(0, self.side, self.bin_width), self.side] + 0.5
 
     def bridge_args(self):
+        quadrants = ",".join(str(int(selected)) for selected in self.quadrant_filter)
         args = (self.workers or "auto", self.side, self.bin_width, *self.center, self.rotation, self.alpha or 1.0,
-                self.regularization, self.threshold, self.min_area, self.overlap_area, self.merge_radius, self.tiles)
+                self.regularization, self.threshold, self.min_area, self.overlap_area, self.merge_radius, self.tiles,
+                quadrants)
         if self.flash is None:
             return list(map(str, (*args, "gradient")))
         flash = self.flash

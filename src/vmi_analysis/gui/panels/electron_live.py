@@ -17,6 +17,7 @@ from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
 from ..centroid_plots import COLORMAPS, _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
+from .abel_quadrants import detector_quadrant_fields
 from .common import acquisition_endpoint, field_grid, num_input, path_input, persist
 
 
@@ -238,6 +239,10 @@ def build(_jobs):
                 reg = number("regularization", "Regularization", 10)
             ui.label("Enter the center before rotation. A blank center uses the frame midpoint. "
                      "A blank calibration displays the spectrum in px².").classes("vmi-caption")
+            theme.form_section("pBASEX quadrants after rotation")
+            quadrant_fields = detector_quadrant_fields(lambda widget, key: field(key, widget))
+            ui.label("The selection applies to both energy spectra. Both histograms show the full detector.") \
+                .classes("vmi-caption")
         with ui.expansion("HGCM centroiding", value=True).classes("w-full"):
             with field_grid():
                 overlap_method = field("overlap_method", ui.select({"profile": "Flash profile fitting",
@@ -284,8 +289,7 @@ def build(_jobs):
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
 
-    with theme.panel_card():
-        theme.form_section("Plot display")
+    with theme.panel_card(), ui.expansion("Plot display", value=False).classes("w-full"):
         with field_grid():
             limit_fields = [
                 tuple(number(f"{key}_{bound}", f"{label} {bound}{unit}").props('placeholder="Auto"')
@@ -314,7 +318,7 @@ def build(_jobs):
     counters = ui.label().classes("vmi-caption")
     total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
     plots.extend(plot_pair(accumulated=True))
-    controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg,
+    controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg, *quadrant_fields.values(),
                 threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles,
                 profile, profile_dataset, amplitude, separation, passes, subpixels, saturation, warm_start)
 
@@ -431,7 +435,9 @@ def build(_jobs):
             settings = FrameSettings.validated(side.value, center_x.value, center_y.value, rotation.value, alpha.value,
                                                reg.value, threshold.value, min_area.value, overlap_area.value,
                                                merge_radius.value if flash is None else 1.5, flash=flash,
-                                               workers=workers.value, tiles=tiles.value)
+                                               workers=workers.value, tiles=tiles.value,
+                                               quadrants=",".join(name for name, checkbox in quadrant_fields.items()
+                                                                  if checkbox.value))
             feed = active = FrameFeed(LiveFrameWorker(pbasex.value, hgcm.value, basis.value, settings))
         except (ValueError, OSError) as exc:
             status.set_text(str(exc))

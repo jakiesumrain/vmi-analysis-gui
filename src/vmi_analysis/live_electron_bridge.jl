@@ -50,13 +50,13 @@ end
 function run_frames(args)
     ENDIAN_BOM == 0x04030201 || error("Live frames require a little-endian Julia host.")
     basis_file, side, bin_width, center_x, center_y, rotation, alpha, reg,
-        threshold, min_area, overlap_area, merge_radius, tiles, overlap_method, flash_args... = args
+        threshold, min_area, overlap_area, merge_radius, tiles, quadrants, overlap_method, flash_args... = args
     side, bin_width = parse(Int, side), parse(Int, bin_width)
     flash_fit = overlap_method == "profile" ? read_flash_fit(flash_args) : nothing
     fit = let basis = BASISData(basis_file; make_images=false)
         PrecomputedCentroidSpectrum(basis, (side, side);
             center=(parse(Int, center_x), parse(Int, center_y)), rotation=parse(Int, rotation),
-            alpha=parse(Float64, alpha), reg=parse(Float64, reg))
+            alpha=parse(Float64, alpha), reg=parse(Float64, reg), quadrant_filter=parse.(Int, split(quadrants, ',')))
     end
     workers = Threads.nthreads()
     workspace = ParallelWorkspace(; workers, tiles=parse(Int, tiles))

@@ -24,6 +24,14 @@ def settings(side=3):
 
 
 class FrameWorkerTests(unittest.TestCase):
+    def test_quadrant_mask_is_validated_and_sent_in_pbasex_order(self):
+        self.assertEqual(settings().bridge_args()[-2:], ["1,1,1,1", "gradient"])
+        parameters = (17, None, None, 90, None, 10, 28, 2, 9, 1.5)
+        config = FrameSettings.validated(*parameters, quadrants="lr,ul")
+        self.assertEqual(config.bridge_args()[-2:], ["0,1,0,1", "gradient"])
+        with self.assertRaisesRegex(ValueError, "Select at least one detector quadrant"):
+            FrameSettings.validated(*parameters, quadrants="")
+
     def test_bundled_default_profile_is_valid(self):
         flash = FlashSettings.validated(str(DEFAULT_FLASH_PROFILE), "profile", 60, 2, 3, None, 4)
         self.assertEqual(flash.payload()[:8], pack("<II", 11, 11))
