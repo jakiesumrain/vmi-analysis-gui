@@ -36,7 +36,7 @@ from tqdm import tqdm
 
 from vmi_analysis.centroiding.binning_options import (
     DEFAULT_GMD_COLUMN, DEFAULT_GMD_FLOOR, DEFAULT_THRESHOLDS, DEFAULT_WEIGHT_MODE,
-    DEFAULT_WEIGHT_POWER, WEIGHT_MODES, histogram_filenames, parse_thresholds, weight_suffix,
+    DEFAULT_WEIGHT_POWER, WEIGHT_MODES, binning_artifact_names, parse_thresholds, weight_suffix,
 )
 
 pd.options.mode.chained_assignment = None
@@ -296,14 +296,14 @@ def main():
     # ── 5. Save histograms ───────────────────────────────────────────────
     # A suffix keeps weighted output from overwriting the default (unweighted)
     # bins that the standalone circularization and PyAbel script consumes.
-    suffix = weight_suffix(WEIGHT_MODE, WEIGHT_POWER)
+    artifacts = binning_artifact_names(thresholds, weight_suffix(WEIGHT_MODE, WEIGHT_POWER))
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for b, filename in enumerate(histogram_filenames(thresholds, suffix)):
-        fname = os.path.join(OUTPUT_DIR, filename)
+    for b in range(N_BINS):
+        fname = os.path.join(OUTPUT_DIR, artifacts[f"bin_{b}"])
         np.save(fname, hists[b])
         print(f"[Save] {fname}")
 
-    fname_all = os.path.join(OUTPUT_DIR, f"vmi_2d_gmd_all{suffix}.npy")
+    fname_all = os.path.join(OUTPUT_DIR, artifacts["all_bins_image"])
     np.save(fname_all, hist_all)
     print(f"[Save] {fname_all}")
 
@@ -362,7 +362,7 @@ def main():
                  fontsize=14, fontweight="bold")
     # Note: layout='constrained' in subplots handles spacing; do NOT call
     # plt.tight_layout() here — it conflicts with constrained layout + colorbars.
-    out_png = os.path.join(OUTPUT_DIR, f"vmi_gmd_bins{suffix}.png")
+    out_png = os.path.join(OUTPUT_DIR, artifacts["overview"])
     plt.savefig(out_png, dpi=150, bbox_inches="tight")
     print(f"[Plot] Saved: {out_png}")
     if NO_SHOW:

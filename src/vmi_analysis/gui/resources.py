@@ -1,9 +1,13 @@
 """File and shared-resource reservations for submitted command snapshots."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from vmi_analysis.centroiding.binning_options import (
+    DEFAULT_THRESHOLDS, DEFAULT_WEIGHT_MODE, DEFAULT_WEIGHT_POWER, binning_artifact_names, parse_thresholds,
+    weight_suffix,
+)
 from vmi_analysis.centroiding.plot_data import (ABEL_IMAGE, RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA,
                                                 SUMMARY_PNG, TUNING_DATA, TUNING_PNG)
 from vmi_analysis.ion_acquisition import collection_reads, manifest_path
@@ -21,56 +25,53 @@ def overlaps(first, second):
     return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
 
+def _file_identity(path):
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if info.st_ino:
+        return info.st_dev, info.st_ino
+    return None
+
+
+def _conflicting_path(writes, targets):
+    if not writes or not targets:
+        return None
+    for write in writes:
+        for path in targets:
+            if overlaps(write, path):
+                return path
+    # Canonical paths resolve symlinks. Hard links can still give one file two paths.
+    identities = {identity for path in writes if (identity := _file_identity(path)) is not None}
+    if identities:
+        return next((path for path in targets if _file_identity(path) in identities), None)
+    return None
+
+
 @dataclass(frozen=True)
 class Access:
     reads: frozenset[Path] = frozenset()
     writes: frozenset[Path] = frozenset()
     exclusive: frozenset[str] = frozenset()
-    gmd_map_output: Path | None = None
-    centroid_output_dir: Path | None = None
 
     def union(self, other):
         return Access(self.reads | other.reads, self.writes | other.writes,
                       self.exclusive | other.exclusive)
 
-    def _map_beside_centroid(self, other, output, directory):
-        if (output != self.gmd_map_output or directory != other.centroid_output_dir
-                or output == directory or not output.is_relative_to(directory)):
-            return False
-        # A differently named file can still be a hard link to a Centroiding file.
-        for path in (other.writes - {directory}) | other.reads:
-            try:
-                if output.samefile(path):
-                    return False
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-        return True
-
-    def conflict(self, other, *, allow_map_beside_centroid=False):
+    def conflict(self, other):
         shared = self.exclusive & other.exclusive
         if shared:
             return sorted(shared)[0]
-        for write in self.writes:
-            for path in other.reads | other.writes:
-                if overlaps(write, path):
-                    if (allow_map_beside_centroid and path not in other.reads
-                            and (self._map_beside_centroid(other, write, path)
-                                 or other._map_beside_centroid(self, path, write))):
-                        continue
-                    return str(path)
-        for write in other.writes:
-            for path in self.reads:
-                if overlaps(write, path):
-                    return str(path)
-        return None
+        path = (_conflicting_path(self.writes, other.reads | other.writes)
+                or _conflicting_path(other.writes, self.reads))
+        return str(path) if path is not None else None
 
 
 def command_access(cmd, cwd=None, *, prior_outputs=()):
     """Declare actual GUI command inputs/outputs without importing analysis scripts.
 
-    Output directories are reserved as a whole for multi-file analysis stages.
+    Reserve individual files when their names are known at submission.
     A pipeline reserves the union for its entire run, including future stages.
     """
     if not cmd or len(cmd) < 3 or cmd[1] != "-m":
@@ -89,7 +90,6 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         return next(values(flag), default)
 
     reads, writes = set(), set()
-    gmd_map_output = centroid_output_dir = None
 
     def read(path, base=cwd):
         if path:
@@ -109,10 +109,7 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
 
     if module == "vmi_analysis.gmd.build_gmd_map":
         read(value("--h5-dir")); read(value("--gmd-path"))
-        output = value("--output-path", "gmd_map_all.txt")
-        if output:
-            gmd_map_output = canonical_path(output, cwd)
-            writes.add(gmd_map_output)
+        write(value("--output-path", "gmd_map_all.txt"))
     elif module == "vmi_analysis.imaging.h5_play_frames_movie":
         read(value("--h5-dir")); read(value("--dark-path"))
         write(value("--dump-frames"))
@@ -141,21 +138,31 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             read(value("--dark-file"), centroid_dir())
         if "--flat-field" in args:
             read(value("--flat-field-file"))
-        if "--gmd-weighting" in args:
-            read(value("--gmd-map-path"))
-        centroid_output_dir = canonical_path(value("--output-dir", "vmi_output"), cwd)
-        write(centroid_output_dir)
-        cache = value("--checkpoint-cache")
-        if cache:
-            write(cache)
+        directory = Path(value("--output-dir", "vmi_output"))
+        if "--tuning-only" in args:
+            write(directory / TUNING_DATA)
+            write(directory / TUNING_PNG)
         else:
-            # An absolute checkpoint filename can sit outside the output directory.
-            write(centroid_output_dir / value("--checkpoint-file", "vmi_results_raw.h5"))
-        for filename in (RAW_IMAGE, ABEL_IMAGE, SPECTRUM_CSV, SUMMARY_DATA, SUMMARY_PNG, TUNING_DATA, TUNING_PNG):
-            write(centroid_output_dir / filename)
+            # The cache subdirectory is selected at runtime from the input fingerprint.
+            write(value("--checkpoint-cache") or directory / value("--checkpoint-file", "vmi_results_raw.h5"))
+            if "--checkpoint-only" in args:
+                write(directory / "checkpoint.json")
+            else:
+                if "--gmd-weighting" in args:
+                    read(value("--gmd-map-path"))
+                for filename in (RAW_IMAGE, SUMMARY_DATA, SUMMARY_PNG):
+                    write(directory / filename)
+                if "--no-abel" not in args:
+                    write(directory / ABEL_IMAGE)
+                    write(directory / SPECTRUM_CSV)
     elif module == "vmi_analysis.centroiding.vmi_histogram_gmd_bins":
         read(value("--checkpoint-path")); read(value("--gmd-map-path"))
-        write(value("--output-dir"))
+        directory = Path(value("--output-dir", "vmi_output"))
+        thresholds = parse_thresholds(value("--thresholds", DEFAULT_THRESHOLDS))
+        suffix = weight_suffix(value("--weight-mode", DEFAULT_WEIGHT_MODE),
+                               float(value("--weight-power", DEFAULT_WEIGHT_POWER)))
+        for filename in binning_artifact_names(thresholds, suffix).values():
+            write(directory / filename)
     elif module == "vmi_analysis.circularization.circularization":
         if value("--coordinate-correction", "circularize") == "circularize":
             read(value("--extracted", "extracted.txt"))
@@ -235,8 +242,7 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         read(value("--tof-result"))
         read(value("--filtered-result"))
         write(value("--output"))
-    return Access(frozenset(reads), frozenset(writes),
-                  gmd_map_output=gmd_map_output, centroid_output_dir=centroid_output_dir)
+    return Access(frozenset(reads), frozenset(writes))
 
 
 def job_access(job):
@@ -245,12 +251,7 @@ def job_access(job):
                     frozenset(canonical_path(p, job.cwd) for p in job.writes),
                     frozenset([*job.exclusive, panel]))
     if job.stages is None:
-        command = command_access(job.cmd, job.cwd)
-        combined = access.union(command)
-        if not access.writes:
-            return replace(combined, gmd_map_output=command.gmd_map_output,
-                           centroid_output_dir=command.centroid_output_dir)
-        return combined
+        return access.union(command_access(job.cmd, job.cwd))
     for stage in job.stages:
         access = access.union(command_access(stage.cmd, stage.cwd, prior_outputs=access.writes))
         access = access.union(Access(writes=frozenset(canonical_path(p, stage.cwd) for p in stage.outputs)))
