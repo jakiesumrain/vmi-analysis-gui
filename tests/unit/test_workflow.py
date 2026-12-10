@@ -115,6 +115,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "shot_pairing.electron": "data/electrons",
             "shot_pairing.gmd_shift": 0,
             "shot_pairing.gmd_shift_by": "saved_row",
+            "gmd2_shot_counts.plot_width": 65,
+            "gmd2_shot_counts.plot_height": 640,
             "ion_gated_electron_spectra.gates": "Ion peak, 9800, 10100\nOff-peak, 10700, 11000",
             "pes.beta_6_y_max": 2,
             "pes.uniform_ev_bin_width": 0.1,
@@ -185,7 +187,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(values["centroid.spectrum_plot.x_max"], 90)
                     for key in store:
                         if key.startswith(("ion_live.", "electron_live.", "pes.", "pes_julia_fit.", "shot_pairing.",
-                                           "ion_gated_electron_spectra.")):
+                                           "ion_gated_electron_spectra.", "gmd2_shot_counts.")):
                             self.assertEqual(values[key], store[key])
                     self.assertEqual(values["pes_julia.mode"], "shots")
                     self.assertEqual(values["pes_julia.shots"], "corrected.h5")

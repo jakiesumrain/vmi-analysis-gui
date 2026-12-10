@@ -88,6 +88,8 @@ def result_fields(store):
         else:
             accepts = _accepts_limit
         fields[key] = Field(lambda key=key, default=default: store.get(key, default), accepts)
+    for key in ("gmd2_shot_counts.plot_width", "gmd2_shot_counts.plot_height"):
+        fields[key] = Field(lambda key=key: store.get(key), _accepts_limit)
     return fields
 
 

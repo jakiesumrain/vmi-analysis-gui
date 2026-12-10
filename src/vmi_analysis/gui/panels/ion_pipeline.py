@@ -225,12 +225,15 @@ def delay_range_fields():
     return minimum, maximum, warning
 
 
-def resizable_delay_plot(figure, *, min_height=260, default_height=460):
+def resizable_delay_plot(figure, *, min_height=260, default_height=460, settings_prefix=None):
     figure.update_layout(height=None, autosize=True)
     with field_grid():
         width = num_input("Plot width (%)", 100, min=30, max=100, step=5).props('placeholder="100"')
         height = num_input("Plot height (px)", default_height, min=min_height, max=1400, step=20).props(
             f'placeholder="{default_height}"')
+    if settings_prefix is not None:
+        persist(width, f"{settings_prefix}_width")
+        persist(height, f"{settings_prefix}_height")
     chart = ui.plotly(plot_options(figure)).style("min-width: min(360px, 100%)")
 
     def resize_plot():
