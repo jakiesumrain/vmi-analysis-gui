@@ -607,7 +607,6 @@ class AgentPanelTests(unittest.TestCase):
         access = job_access(proposed)
         self.assertEqual(access.reads, {camera, gmd})
         self.assertEqual(access.writes, {output})
-        self.assertEqual(access.gmd_map_output, output)
         self.assertEqual(self.jobs.jobs(), [])
         for invalid, message in (
             ({"h5_pattern": "../*.h5"}, "filename pattern"),
@@ -669,7 +668,8 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(summary["Mode"], "Batch")
         self.assertEqual(proposed.extra["panel_form"]["processing.frame_limit"], 3)
         self.assertIn("--require-new-checkpoint", proposed.cmd)
-        self.assertEqual(job_access(proposed).centroid_output_dir, output)
+        self.assertEqual(job_access(proposed).writes, {Path(proposed.extra[key])
+                         for key in ("checkpoint", "raw_image", "summary_plot", "summary_data")})
         self.assertEqual(self.jobs.jobs(), [])
         inverted, review = self.registry.prepare(self.jobs, "centroiding", params | {
             "enable_abel": True, "quadrant_ur": False, "quadrant_ll": False, "quadrant_lr": False,
@@ -732,7 +732,8 @@ class AgentPanelTests(unittest.TestCase):
                                      weight_mode="gmd", gmd_col=5)
         self.assertEqual(proposed.cmd, manual.cmd)
         self.assertEqual(job_access(proposed).reads, {checkpoint, gmd})
-        self.assertIn(target, job_access(proposed).writes)
+        self.assertEqual(job_access(proposed).writes, {Path(proposed.extra[key])
+                         for key in proposed.extra["binning_artifacts"]})
         for overrides in ({"thresholds": [2, 1]}, {"thresholds": [1, 1]}, {"thresholds": "1,nan"}):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "strictly increasing"):
                 self.registry.prepare(self.jobs, "binning", params | overrides)

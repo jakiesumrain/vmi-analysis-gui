@@ -11,7 +11,7 @@ from nicegui import ui
 
 from vmi_analysis.centroiding.binning_options import (
     DEFAULT_GMD_COLUMN, DEFAULT_GMD_FLOOR, DEFAULT_THRESHOLDS, DEFAULT_WEIGHT_MODE,
-    DEFAULT_WEIGHT_POWER, WEIGHT_MODES, histogram_filenames, parse_thresholds, weight_suffix as _suffix,
+    DEFAULT_WEIGHT_POWER, WEIGHT_MODES, binning_artifact_names, parse_thresholds, weight_suffix as _suffix,
 )
 from vmi_analysis.paths import validate_distinct_output
 
@@ -68,8 +68,7 @@ def binning_job(checkpoint, gmd_map, output_dir, *, thresholds=DEFAULT_THRESHOLD
     if directory.exists() and not directory.is_dir():
         raise ValueError("Choose an output directory.")
     suffix = _suffix(weight_mode, weight_power)
-    names = {"all_bins_image": f"vmi_2d_gmd_all{suffix}.npy", "overview": f"vmi_gmd_bins{suffix}.png",
-             **{f"bin_{index}": filename for index, filename in enumerate(histogram_filenames(limits, suffix))}}
+    names = binning_artifact_names(limits, suffix)
     inputs = (("checkpoint", checkpoint), ("GMD map", gmd_map))
     paths = {key: str(validate_distinct_output(checked_path(directory / filename, write=True),
                                                inputs, cwd=cwd, output_label="Binning output"))

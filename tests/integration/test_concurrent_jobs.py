@@ -98,22 +98,28 @@ class ConcurrentJobTests(unittest.TestCase):
         self.manager.cancel(writer.id)
         self.ready(reader, later)
 
-    def test_map_can_run_beside_centroiding_but_cannot_write_its_spectrum(self):
+    def test_independent_jobs_run_beside_centroiding_and_shared_files_wait(self):
         def reservation(module, *args):
             return command_access([sys.executable, '-m', 'vmi_analysis.' + module, *args], self.root)
 
         centroid = reservation('centroiding.process_andor_vmi_PICASSO_v5_h5_batch', '--output-dir', 'analysis')
         safe_map = reservation('gmd.build_gmd_map', '--output-path', 'analysis/gmd_map_all.txt')
+        dump = reservation('ion_luna', '--input', 'raw-ions', '--output', 'analysis/ions.h5',
+                           '--metadata-output', 'analysis/ions_metadata.h5', '--split-acquisitions')
         conflicting_map = reservation('gmd.build_gmd_map', '--output-path', 'analysis/energy_spectrum.csv')
-        with patch('vmi_analysis.gui.resources.command_access', side_effect=[centroid, safe_map, conflicting_map]):
+        with patch('vmi_analysis.gui.resources.command_access', side_effect=[centroid, safe_map, dump, conflicting_map]):
             centroid_job = self.manager.submit(self.job('Centroiding'))
             map_job = self.manager.submit(self.job('GMD Map'))
+            dump_job = self.manager.submit(self.job('TPX3 Dump'))
             conflicting = self.manager.submit(self.job('Map collision'))
-        self.ready(centroid_job, map_job)
+        self.ready(centroid_job, map_job, dump_job)
         self.assertEqual(conflicting.status, 'queued')
-        with self.assertRaises(ResourceBusyError):
-            with self.manager.write_access([self.root / 'analysis/unused.txt']):
-                self.fail('A direct write should still respect the whole directory reservation')
+        self.assertIn('Waiting for Centroiding', conflicting.wait_reason)
+        with self.manager.write_access([self.root / 'analysis/unused.txt']):
+            pass
+        with self.assertRaisesRegex(ResourceBusyError, 'Centroiding'):
+            with self.manager.write_access([self.root / 'analysis']):
+                self.fail('Deleting the output directory would remove reserved files')
         self.release(centroid_job)
         self.ready(conflicting)
 

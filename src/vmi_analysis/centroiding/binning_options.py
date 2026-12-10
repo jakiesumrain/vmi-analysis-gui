@@ -33,3 +33,8 @@ def histogram_filenames(thresholds, suffix):
     limits = ("minusinf", *(f"{value:.2e}" for value in thresholds), "plusinf")
     return tuple(f"vmi_2d_gmd_bin{index}_{lo}_{hi}{suffix}.npy"
                  for index, (lo, hi) in enumerate(zip(limits, limits[1:])))
+
+
+def binning_artifact_names(thresholds, suffix):
+    return {"all_bins_image": f"vmi_2d_gmd_all{suffix}.npy", "overview": f"vmi_gmd_bins{suffix}.png",
+            **{f"bin_{index}": name for index, name in enumerate(histogram_filenames(thresholds, suffix))}}

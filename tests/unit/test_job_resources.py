@@ -16,7 +16,7 @@ def access(module, args=(), cwd=None):
 
 
 class JobResourcesTests(unittest.TestCase):
-    def test_only_unrelated_map_files_can_share_the_centroid_output_directory(self):
+    def test_jobs_with_independent_files_can_share_the_centroid_output_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             centroid_module = 'centroiding.process_andor_vmi_PICASSO_v5_h5_batch'
             args = ['--output-dir', 'experiment/analysis']
@@ -25,30 +25,46 @@ class JobResourcesTests(unittest.TestCase):
             def map_access(path):
                 return access('gmd.build_gmd_map', ['--output-path', path], folder)
 
-            def conflicts(first, second):
-                return first.conflict(second, allow_map_beside_centroid=True)
-
             map_path = 'experiment/analysis/gmd_map_all.txt'
             mapping = map_access(map_path)
-            self.assertIsNone(conflicts(centroid, mapping))
-            self.assertIsNone(conflicts(mapping, centroid))
-            self.assertIsNotNone(centroid.conflict(mapping))
+            dump = access('ion_luna', ['--input', 'ions', '--output', 'experiment/analysis/ions.h5',
+                                       '--metadata-output', 'experiment/analysis/ions_metadata.h5',
+                                       '--split-acquisitions'], folder)
+            pairing = access('shot_pairing', ['--report-output', 'experiment/analysis/shot-pairing.json'], folder)
+            accumulate = access('imaging.h5_accumulate_fast_gmd', ['--output-path', 'experiment/analysis/sum.txt'], folder)
+            for other in (mapping, dump, pairing, accumulate):
+                self.assertIsNone(centroid.conflict(other))
+                self.assertIsNone(other.conflict(centroid))
             for path in ('experiment', 'experiment/analysis', 'experiment/analysis/energy_spectrum.csv',
                          'experiment/analysis/vmi_2d_raw.npy', 'experiment/analysis/04_final_summary.png',
                          'experiment/analysis/vmi_results_raw.h5'):
                 with self.subTest(path=path):
-                    self.assertIsNotNone(conflicts(centroid, map_access(path)))
-                    self.assertIsNotNone(conflicts(map_access(path), centroid))
+                    self.assertIsNotNone(centroid.conflict(map_access(path)))
+                    self.assertIsNotNone(map_access(path).conflict(centroid))
             weighted = access(centroid_module, [*args, '--gmd-weighting', '--gmd-map-path', map_path], folder)
-            self.assertIsNotNone(conflicts(mapping, weighted))
-            accumulate = access('imaging.h5_accumulate_fast_gmd', ['--output-path', map_path], folder)
-            self.assertIsNotNone(conflicts(accumulate, centroid))
+            self.assertIsNotNone(mapping.conflict(weighted))
 
             spectrum = Path(folder) / 'experiment/analysis/energy_spectrum.csv'
             spectrum.parent.mkdir(parents=True)
             spectrum.touch()
             (Path(folder) / map_path).hardlink_to(spectrum)
-            self.assertIsNotNone(conflicts(mapping, centroid))
+            self.assertIsNotNone(mapping.conflict(centroid))
+            self.assertIsNotNone(centroid.conflict(mapping))
+
+    def test_centroid_modes_reserve_the_outputs_the_command_can_produce(self):
+        module = 'centroiding.process_andor_vmi_PICASSO_v5_h5_batch'
+        base = ['--output-dir', 'out', '--gmd-weighting', '--gmd-map-path', 'map.txt']
+        tuning = access(module, [*base, '--tuning-only'])
+        self.assertEqual(tuning.writes, {canonical_path(f'out/01_tuning_check_picasso.{ext}')
+                                         for ext in ('npz', 'png')})
+        self.assertNotIn(canonical_path('map.txt'), tuning.reads)
+        checkpoint = access(module, [*base, '--checkpoint-only', '--checkpoint-cache', 'cache'])
+        self.assertEqual(checkpoint.writes, {canonical_path('out/checkpoint.json'), canonical_path('cache')})
+        self.assertNotIn(canonical_path('map.txt'), checkpoint.reads)
+        destination = canonical_path('another/location/events.h5')
+        batch = access(module, [*base, '--no-abel', '--checkpoint-file', str(destination)])
+        self.assertEqual(batch.writes, {destination, *(canonical_path(f'out/{name}') for name in (
+            'vmi_2d_raw.npy', '04_final_summary.npz', '04_final_summary.png'))})
 
     def test_gmd_map_producer_conflicts_with_accumulate_reader_only_when_enabled(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -74,7 +90,7 @@ class JobResourcesTests(unittest.TestCase):
         self.assertIsNotNone(producer.conflict(centroid))
         self.assertIn(canonical_path('flat.npy', CENTROID_DIR), centroid.reads)
         self.assertIn(canonical_path('map.txt', CENTROID_DIR), centroid.reads)
-        self.assertIn(canonical_path('vmi_output', CENTROID_DIR), centroid.writes)
+        self.assertIn(canonical_path('vmi_output/vmi_results_raw.h5', CENTROID_DIR), centroid.writes)
         movie = access('imaging.h5_play_frames_movie', ['--h5-dir', 'raw', '--dark-path',
                        str(CENTROID_DIR / 'dark_mean.npy'), '--dump-frames', 'preview', '--no-save-movie'])
         self.assertIsNotNone(producer.conflict(movie))
@@ -85,11 +101,17 @@ class JobResourcesTests(unittest.TestCase):
                                                       '--movie-ext', '.mp4'])
         self.assertEqual(movie.writes, frozenset([canonical_path('movies/data.mp4'), canonical_path('movies/data.gif')]))
 
-    def test_binning_waits_for_the_entire_centroid_output_directory(self):
+    def test_binning_can_share_the_output_directory_but_waits_for_the_active_checkpoint(self):
         centroid = access('centroiding.process_andor_vmi_PICASSO_v5_h5_batch', ['--output-dir', 'out'])
-        bins = access('centroiding.vmi_histogram_gmd_bins', ['--checkpoint-path', 'out/events.h5',
-                                                          '--gmd-map-path', 'map.txt', '--output-dir', 'bins'])
-        self.assertIsNotNone(centroid.conflict(bins))
+        module = 'centroiding.vmi_histogram_gmd_bins'
+        args = ['--gmd-map-path', 'map.txt', '--output-dir', 'out', '--weight-mode', 'none', '--thresholds', '1e-8']
+        independent = access(module, [*args, '--checkpoint-path', 'out/events.h5'])
+        self.assertIsNone(centroid.conflict(independent))
+        self.assertEqual(independent.writes, {canonical_path(f'out/{name}') for name in (
+            'vmi_2d_gmd_all.npy', 'vmi_gmd_bins.png',
+            'vmi_2d_gmd_bin0_minusinf_1.00e-08.npy', 'vmi_2d_gmd_bin1_1.00e-08_plusinf.npy')})
+        dependent = access(module, [*args, '--checkpoint-path', 'out/vmi_results_raw.h5'])
+        self.assertIsNotNone(centroid.conflict(dependent))
 
     def test_circularization_and_gmd_bin_inversion_reserve_inputs_and_outputs(self):
         single = access('circularization.circularization', ['--input', 'image.txt', '--output', 'circ.txt',
@@ -114,9 +136,10 @@ class JobResourcesTests(unittest.TestCase):
                            '--checkpoint-path', 'events.h5', '--output-dir', 'bins'])])
         resources = job_access(pipeline)
         self.assertIn(canonical_path('map.txt'), resources.writes)
-        self.assertIn(canonical_path('bins'), resources.writes)
+        histogram = canonical_path('bins/vmi_2d_gmd_all_w-gmd_norm.npy')
+        self.assertIn(histogram, resources.writes)
         self.assertIn(canonical_path('events.h5'), resources.reads)
-        self.assertIsNotNone(resources.conflict(Access(reads=frozenset([canonical_path('bins/bin1.npy')]))))
+        self.assertIsNotNone(resources.conflict(Access(reads=frozenset([histogram]))))
 
 
 if __name__ == '__main__':

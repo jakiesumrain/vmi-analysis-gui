@@ -43,9 +43,10 @@ documentation and the Agent operation registry.
   same detector origin in Trig Calibration and Circularize. Circularize
   preserves the input matrix shape and the selected origin.
 - Keep `gui/resources.py` reservations in sync with CLI reads and writes.
-  Reserve every stage of a multi-stage job for the full run. Only an independent
-  standalone GMD Map may write beside standalone Centroiding. Use
-  `delete_outputs` for clear actions.
+  Reserve named files individually when a command determines the exact paths
+  at submission. Reserve directories that a command scans or uses for outputs
+  chosen at runtime. Reserve every stage of a multi-stage job for the full run.
+  Use `delete_outputs` for clear actions.
 - Register supported operations in the owning panel and `gui/panel_operations.py`,
   with the Experimental group exempt.
   Return an unsubmitted job and review summary from preparation. Use the same
