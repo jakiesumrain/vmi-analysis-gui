@@ -16,6 +16,7 @@ from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, plot_options
 from ..jobs import Job
 from .common import JobView, action_bar, field_grid, file_url, num_input, path_input, persist
+from .ion_pipeline import resizable_delay_plot
 
 
 JOB_NAME = "GMD2 Shot Counts"
@@ -123,9 +124,14 @@ def _results(job):
     source = job.extra["ion_source"]
     log_log = ui.switch("Log–log axes")
     ui.label("Each fit uses shots with positive GMD2 and positive counts in that series.").classes("vmi-caption")
-    chart = ui.plotly(plot_options(count_figure(plotted, source))).classes("w-full")
-    log_log.on_value_change(lambda event: chart.update_figure(plot_options(count_figure(plotted, source,
-                                                                                      log_log=event.value))))
+    figure = count_figure(plotted, source)
+    chart = resizable_delay_plot(figure, default_height=figure.layout.height, settings_prefix=f"{SETTINGS_KEY}.plot")
+
+    def update_axes(event):
+        figure = count_figure(plotted, source, log_log=event.value).update_layout(height=None, autosize=True)
+        chart.update_figure(plot_options(figure))
+
+    log_log.on_value_change(update_axes)
     url = file_url(path)
     ui.button("Download shot counts", icon="download",
               on_click=lambda: ui.download.from_url(url, filename=CSV_NAME)).props("flat")
