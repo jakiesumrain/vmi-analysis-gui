@@ -263,7 +263,7 @@ def build(_jobs):
                                        .props("outlined dense"))
                 threshold = number("threshold", "Threshold above background", 28)
                 min_area = number("min_area", "Minimum area (pixels)", 2)
-                overlap_area = number("overlap_area", "Overlap area (pixels)", 200)
+                overlap_area = number("overlap_area", "Overlap area (pixels)", 40)
                 workers = number("workers", "Julia workers").props('placeholder="Auto"')
                 tiles = number("tiles", "Labeling strips", 8)
             with ui.column().classes("w-full") as gradient_fields:
