@@ -17,6 +17,7 @@ ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
 
 
 DEFAULT_CONFIG = {"vmi_picasso": {
+    "backend": "picasso",
     "h5_dir": "", "h5_pattern": "RAW-*.h5", "h5_dataset": "raw/data",
     "h5_meta": "raw/meta", "meta_column_gmd": 1, "gmd_map_path": "",
     "dark_file": "",
@@ -26,6 +27,12 @@ DEFAULT_CONFIG = {"vmi_picasso": {
     "mle_convergence": 0.1, "mle_max_iterations": 50, "mle_method": "sigma",
     "fitting_method": "mle", "tuning_frame_index": None,
     "tuning_bins_photons": 40, "tuning_bins_net_gradient": 40, "tuning_bins_precision": 40,
+    "hgcm": {"hgcm_repo": "", "hgcm_output_dir": "vmi_output_hgcm", "hgcm_threshold": 28.0,
+             "hgcm_min_area": 2, "hgcm_overlap_area": 40, "hgcm_overlap_method": "profile",
+             "hgcm_merge_radius": 1.5, "hgcm_profile": "", "hgcm_profile_dataset": "profile",
+             "hgcm_min_amplitude": 60.0, "hgcm_min_separation": 2.0, "hgcm_fit_passes": 3,
+             "hgcm_subpixels": 4, "hgcm_saturation": None, "hgcm_gradient_warm_start": True,
+             "hgcm_tiles": 8},
     "processing": {"enable_parallel": True, "num_cores": 6, "frame_limit": 0,
                    "enable_dark_subtraction": False, "enable_median_subtraction": True,
                    "enable_flat_field": False,
@@ -79,6 +86,11 @@ def selected_quadrants(histogram):
     return ",".join(name for name, key in zip(QUADRANT_ORDER, QUADRANT_KEYS, strict=True) if histogram[key])
 
 
+def configured_output(config):
+    vmi = config["vmi_picasso"]
+    return vmi["hgcm"]["hgcm_output_dir"] if vmi["backend"] == "hgcm" else vmi["output_dir"]
+
+
 def _inverts(vmi):
     return vmi["histogram"]["enable_abel"] and not vmi["processing"]["tuning_only"]
 
@@ -87,9 +99,11 @@ def validate_settings(config, require_input=False):
     vmi = config["vmi_picasso"]
     if require_input and not str(vmi["h5_dir"]).strip():
         raise ValueError("Provide an HDF5 directory (--h5-dir)")
-    if not str(vmi["output_dir"]).strip() or not str(vmi["checkpoint_file"]).strip():
+    if not str(configured_output(config)).strip() or not str(vmi["checkpoint_file"]).strip():
         raise ValueError("Output directory and checkpoint filename must not be empty")
     for group, key, default in options():
+        if group == "hgcm" and vmi["backend"] != "hgcm":
+            continue
         value = section(config, group)[key]
         if value is None:
             if default is not None:
@@ -100,7 +114,22 @@ def validate_settings(config, require_input=False):
         if key == "tuning_frame_index" or (isinstance(default, int) and not isinstance(default, bool)):
             if not isinstance(value, (int, float)) or value != int(value):
                 raise ValueError(f"{key} must be an integer")
-    if vmi["box_size"] < 3 or vmi["box_size"] % 2 != 1:
+    if vmi["backend"] not in ("picasso", "hgcm"):
+        raise ValueError("Choose PicassoSR or HGCM as the Centroiding backend.")
+    if vmi["backend"] == "hgcm":
+        hgcm, proc = vmi["hgcm"], vmi["processing"]
+        if not hgcm["hgcm_repo"].strip():
+            raise ValueError("Choose the HGCM.jl checkout folder.")
+        if proc["enable_flat_field"] or proc["enable_circular_mask"]:
+            raise ValueError("Turn off flat field and circular mask to run HGCM.")
+        if hgcm["hgcm_overlap_method"] not in ("gradient", "profile"):
+            raise ValueError("Choose an HGCM overlap method.")
+        if (hgcm["hgcm_threshold"] <= 0 or hgcm["hgcm_merge_radius"] < 0
+                or not 1 <= hgcm["hgcm_min_area"] <= hgcm["hgcm_overlap_area"]
+                or hgcm["hgcm_tiles"] < 1):
+            raise ValueError("Enter a positive HGCM threshold, minimum area and strip count. "
+                             "Overlap area must be at least the minimum area and merge radius must be nonnegative.")
+    elif vmi["box_size"] < 3 or vmi["box_size"] % 2 != 1:
         raise ValueError("Box size must be an odd integer of at least 3")
     if vmi["histogram"]["resolution_factor"] < 1 or vmi["processing"]["num_cores"] < 1:
         raise ValueError("Histogram resolution and CPU cores must be positive integers")
@@ -150,7 +179,8 @@ def parse_centroid_args(argv=None):
                         help="Stop after centroiding and write checkpoint.json in the output directory.")
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
-    choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"]}
+    choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"],
+               "backend": ["picasso", "hgcm"], "hgcm_overlap_method": ["gradient", "profile"]}
     for group, key, default in options():
         if key in QUADRANT_KEYS:
             continue
@@ -189,6 +219,9 @@ def parse_centroid_args(argv=None):
             if hasattr(args, attr):
                 section(args.settings, group)[key] = getattr(args, attr)
         vmi = args.settings["vmi_picasso"]
+        if (vmi["backend"] == "hgcm" and hasattr(args, "vmi_picasso__output_dir")
+                and not hasattr(args, "hgcm__hgcm_output_dir")):
+            vmi["hgcm"]["hgcm_output_dir"] = vmi["output_dir"]
         histogram = vmi["histogram"]
         if args.quadrants is not None:
             selected = parse_quadrants(args.quadrants) if args.quadrants else (False,) * len(QUADRANT_KEYS)
@@ -213,10 +246,15 @@ def centroid_cli_args(config):
     """Serialize a settings snapshot, including explicit false boolean overrides."""
     validate_settings(config, require_input=True)
     result = []
+    hgcm = config["vmi_picasso"]["backend"] == "hgcm"
     for group, key, default in options():
         if key in QUADRANT_KEYS:
             continue
+        if (not hgcm and (group == "hgcm" or key == "backend")) or key == "hgcm_output_dir":
+            continue
         value = section(config, group)[key]
+        if key == "output_dir":
+            value = configured_output(config)
         if value is None:
             continue
         flag = flag_name(group, key)

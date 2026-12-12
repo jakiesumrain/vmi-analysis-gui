@@ -1308,7 +1308,25 @@ Thresholding, denoising, and GMD weighting apply only to the accumulation job.
 \subsection{Centroiding}
 \label{sec:centroiding}
 
-\textbf{Purpose.} Localise electron spots in the selected frames with Picasso, build
+\paragraph{Centroiding backend.}
+PicassoSR is the default. On a local workbench, select \emph{HGCM} to use
+an HGCM.jl checkout with Julia 1.10 or newer. HGCM accepts UInt16 frames
+and uses its own threshold above background (ADU), minimum connected
+area, and overlap controls. Profile fitting uses the bundled template
+when the measured profile is blank. Dark subtraction uses the same
+precomputed \texttt{.npy} input as PicassoSR. The per-frame median option
+estimates one offset on each frame. HGCM currently accepts background
+subtraction with the flat-field and circular-mask options turned off.
+
+On the command line, select \code{--backend hgcm} and
+\code{--hgcm-repo} with the checkout path. HGCM defaults to
+\code{centroiding/vmi\_output\_hgcm}. Its checkpoints
+store zero-based detector coordinates and the same shot roster used by
+Binning, Circularize, and shot-paired diagnostics. Additional columns
+store the HGCM detector signal in ADU, group area in pixels, and method.
+Single-frame tuning shows these quantities and the spot overlay.
+
+\textbf{Purpose.} Localise electron spots in the selected frames, build
 the 2D VMI histogram, optionally invert it, and produce the photoelectron
 spectrum. The panel launches
 \code{vmi\_\allowbreak{}analysis.centroiding.process\_\allowbreak{}andor\_\allowbreak{}vmi\_\allowbreak{}PICASSO\_\allowbreak{}v5\_\allowbreak{}h5\_\allowbreak{}batch}

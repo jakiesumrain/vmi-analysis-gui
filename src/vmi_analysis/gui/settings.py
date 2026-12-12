@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from vmi_analysis.centroiding.options import load_settings, options, section
+from vmi_analysis.centroiding.options import configured_output, load_settings, options, section
 
 from vmi_analysis.paths import CENTROID_DIR
 from . import shared
@@ -46,7 +46,7 @@ def centroid_settings(store=None, legacy_path=None):
 
 
 def output_dir(config):
-    path = Path(config["vmi_picasso"]["output_dir"])
+    path = Path(configured_output(config))
     return path if path.is_absolute() else centroid_dir(CENTROID_DIR) / path
 
 
