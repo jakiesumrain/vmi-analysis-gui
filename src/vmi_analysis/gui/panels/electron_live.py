@@ -1,11 +1,15 @@
 """Experimental local preview and accumulation of electron frames."""
 
 import asyncio
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from importlib.util import find_spec
 from math import isfinite, log10
 from subprocess import SubprocessError
+from threading import Condition, Lock
+from time import monotonic
 
+from _plotly_utils.utils import convert_to_base64
 from nicegui import app, ui
 import numpy as np
 import plotly.graph_objects as go
@@ -16,15 +20,19 @@ from vmi_analysis.live_electron import (
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
-from ..centroid_plots import COLORMAPS, _heatmap, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
+from ..centroid_plots import COLORMAPS, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
 from .abel_quadrants import detector_quadrant_fields
 from .common import acquisition_endpoint, field_grid, num_input, path_input, persist
 
 
 PANEL_NAME = "Live Electron Frame"
 FRAME_QUEUE = 8
+MAX_BUFFER_FRAMES = 64
+MAX_BUFFER_BYTES = 128 * 1024**2
+DRAIN_TIMEOUT = 5.0
 MAX_FRAME_BYTES = MAX_SIDE ** 2 * 2
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5557"
+PLOT_REFRESH_RATES = {1: "1 Hz", 2: "2 Hz", 4: "4 Hz", 0: "Paused"}
 
 
 @dataclass(frozen=True)
@@ -34,36 +42,109 @@ class FrameRejections:
     last_parts: int = 0
 
 
+@dataclass(frozen=True)
+class BufferStatus:
+    queued: int
+    peak: int
+    overruns: int
+    discarded: int
+
+
+class FrameBuffer:
+    """Keep received frames in order while the Julia worker is busy."""
+
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self._frames: deque[memoryview] = deque()
+        self._changed = Condition()
+        self._closed = False
+        self._peak = 0
+        self._overruns = 0
+        self._discarded = 0
+
+    def offer(self, frame: memoryview) -> bool:
+        """Return false when acquisition has stopped."""
+        with self._changed:
+            if self._closed:
+                return False
+            if len(self._frames) == self.capacity:
+                self._overruns += 1
+            else:
+                self._frames.append(frame)
+                self._peak = max(self._peak, len(self._frames))
+                self._changed.notify()
+            return True
+
+    def take(self) -> memoryview | None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._frames or self._closed)
+            return self._frames.popleft() if self._frames else None
+
+    def close(self, *, discard=False):
+        with self._changed:
+            self._closed = True
+            if discard:
+                self._discarded += len(self._frames)
+                self._frames.clear()
+            self._changed.notify_all()
+
+    def status(self) -> BufferStatus:
+        with self._changed:
+            return BufferStatus(len(self._frames), self._peak, self._overruns, self._discarded)
+
+
+@dataclass(frozen=True)
+class FrameSnapshot:
+    frames: int
+    latest: FrameResult
+    totals: tuple[np.ndarray, np.ndarray]
+    selected_only: bool
+
+
 @dataclass
 class FrameFeed:
     worker: LiveFrameWorker
     close_task: asyncio.Task[None] | None = None
     receiver: asyncio.Task[None] | None = None
+    processor: asyncio.Task[None] | None = None
+    buffer: FrameBuffer | None = None
     frames: int = 0
     latest: FrameResult | None = None
     totals: tuple[np.ndarray, np.ndarray] | None = None
     quadrant_total: np.ndarray | None = None
     rejections: FrameRejections = FrameRejections()
     error: str = ""
+    _lock: Lock = field(default_factory=Lock, repr=False)
 
     @property
     def stopping(self) -> bool:
         return self.close_task is not None
 
     def add_frame(self, result: FrameResult):
-        if self.totals is None:
-            self.totals = result.histogram.astype(np.uint64), result.density.copy()
-        else:
-            counts, density = self.totals
-            counts += result.histogram
-            density += result.density
-        if result.quadrant_histogram is not None:
-            if self.quadrant_total is None:
-                self.quadrant_total = result.quadrant_histogram.astype(np.uint64)
+        with self._lock:
+            if self.totals is None:
+                self.totals = result.histogram.astype(np.uint64), result.density.copy()
             else:
-                self.quadrant_total += result.quadrant_histogram
-        self.latest = result
-        self.frames += 1
+                counts, density = self.totals
+                counts += result.histogram
+                density += result.density
+            if result.quadrant_histogram is not None:
+                if self.quadrant_total is None:
+                    self.quadrant_total = result.quadrant_histogram.astype(np.uint64)
+                else:
+                    self.quadrant_total += result.quadrant_histogram
+            self.latest = result
+            self.frames += 1
+
+    def snapshot(self, *, show_quadrants: bool) -> FrameSnapshot | None:
+        with self._lock:
+            if self.latest is None:
+                return None
+            counts, density = self.totals
+            selected_only = show_quadrants and self.latest.quadrant_histogram is not None
+            if selected_only:
+                counts = self.quadrant_total
+            return FrameSnapshot(self.frames, self.latest, (counts.copy(), density.copy()), selected_only)
 
 
 @dataclass(frozen=True)
@@ -80,18 +161,27 @@ class PlotDisplay:
 _feeds: dict[int, FrameFeed] = {}
 
 
-async def _close_feed(feed):
+async def _close_feed(feed, *, drain=False):
     if feed.close_task is None:
-        feed.close_task = asyncio.create_task(_finish_close_feed(feed))
+        feed.close_task = asyncio.create_task(_finish_close_feed(feed, drain=drain))
+    elif not drain and feed.buffer is not None:
+        feed.buffer.close(discard=True)
     await asyncio.shield(feed.close_task)
 
 
-async def _finish_close_feed(feed):
+async def _finish_close_feed(feed, *, drain):
+    if feed.buffer is not None:
+        feed.buffer.close(discard=not drain)
+    if drain and feed.processor is not None:
+        _, pending = await asyncio.wait([feed.processor], timeout=DRAIN_TIMEOUT)
+        if pending:
+            feed.buffer.close(discard=True)
+            feed.error = feed.error or "Stopped before the frame buffer could finish processing."
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
-        if feed.receiver is not None:
-            await asyncio.gather(feed.receiver, return_exceptions=True)
+        await asyncio.gather(*(task for task in (feed.receiver, feed.processor) if task is not None),
+                             return_exceptions=True)
         _feeds.pop(id(feed), None)
 
 
@@ -104,10 +194,6 @@ def _receive_frames(feed, endpoint, loop, ready):
     import zmq
 
     expected = feed.worker.settings.frame_bytes
-
-    async def publish(result):
-        if not feed.stopping:
-            feed.add_frame(result)
 
     try:
         with zmq.Context.instance().socket(zmq.SUB) as socket:
@@ -124,6 +210,7 @@ def _receive_frames(feed, endpoint, loop, ready):
                     message = socket.recv(copy=False)
                 except zmq.Again:
                     continue
+                # The view keeps the ZeroMQ message alive until processing finishes.
                 data = message.buffer
                 size, parts = len(data), 1
                 while socket.getsockopt(zmq.RCVMORE) and not feed.stopping:
@@ -133,9 +220,8 @@ def _receive_frames(feed, endpoint, loop, ready):
                     break
                 if parts != 1 or size != expected:
                     feed.rejections = FrameRejections(feed.rejections.count + 1, size, parts)
-                else:
-                    result = feed.worker.process_frame(data)
-                    asyncio.run_coroutine_threadsafe(publish(result), loop).result()
+                elif not feed.buffer.offer(data):
+                    break
     except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
         def report(error):
             if not ready.done():
@@ -145,9 +231,25 @@ def _receive_frames(feed, endpoint, loop, ready):
         loop.call_soon_threadsafe(report, exc)
 
 
+def _process_frames(feed, loop):
+    def report(error):
+        if not feed.error:
+            feed.error = error
+
+    try:
+        while (data := feed.buffer.take()) is not None:
+            feed.add_frame(feed.worker.process_frame(data))
+    except (OSError, RuntimeError, ValueError) as exc:
+        feed.buffer.close(discard=True)
+        loop.call_soon_threadsafe(report, str(exc))
+
+
 async def _start_receiver(feed, endpoint):
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
+    size = feed.worker.settings.frame_bytes
+    feed.buffer = FrameBuffer(min(MAX_BUFFER_FRAMES, MAX_BUFFER_BYTES // size))
+    feed.processor = asyncio.create_task(asyncio.to_thread(_process_frames, feed, loop))
     feed.receiver = asyncio.create_task(asyncio.to_thread(_receive_frames, feed, endpoint, loop, ready))
     await asyncio.shield(ready)
 
@@ -165,19 +267,49 @@ def _spectrum_axis(bounds, values):
     return linear_axis_limits(minimum, maximum)
 
 
-def _centroid_heatmap(counts, edges, log_counts, colormap, *, selected_only=False):
-    hover = "X %{x:.1f}<br>Y %{y:.1f}<br>"
+def _heatmap_values(counts, log_counts, selected_only):
+    maximum = int(counts.max())
+    # Keep counts exact while using a compact payload for the common small-count case.
+    dtype = np.min_scalar_type(maximum)
     if not log_counts:
-        values = np.where(counts > 0, counts, np.nan) if selected_only else counts
-        return go.Heatmap(x=edges, y=edges, z=values, zmin=0, colorscale=colormap, hoverongaps=False,
-                          colorbar={"title": "Counts", "thickness": 12},
-                          hovertemplate=hover + "%{z} counts<extra></extra>")
-    trace = _heatmap(counts, logarithmic=True)
-    high = max(float(trace.zmax), log10(2))
+        if selected_only:
+            floats = np.float32 if maximum <= 2**24 else np.float64
+            values = counts.astype(floats)
+            values[counts == 0] = np.nan
+        else:
+            values = counts.astype(dtype, copy=False)
+        return {"z": values}
+    values = np.full(counts.shape, np.nan, dtype=np.float32)
+    np.log10(counts, out=values, where=counts > 0, dtype=np.float64)
+    high = log10(max(maximum, 2))
     ticks, labels = _log_colorbar_ticks(0, high, include_endpoints=True)
-    return trace.update(x=edges, y=edges, zmin=0, zmax=high, colorscale=colormap,
-                        colorbar={"title": "Counts<br>(log)", "thickness": 12, "tickvals": ticks, "ticktext": labels},
-                        hovertemplate=hover + "%{customdata} counts<extra></extra>")
+    return {"z": values, "customdata": counts.astype(dtype, copy=False), "zmax": high,
+            "colorbar": {"title": {"text": "Counts<br>(log)"}, "thickness": 12, "tickvals": ticks, "ticktext": labels}}
+
+
+def _centroid_heatmap(counts, edges, log_counts, colormap, *, selected_only=False):
+    values = _heatmap_values(counts, log_counts, selected_only)
+    values.setdefault("colorbar", {"title": "Counts", "thickness": 12})
+    hover_value = "%{customdata}" if log_counts else "%{z}"
+    return go.Heatmap(x=edges, y=edges, zmin=0, colorscale=colormap, zsmooth=False, hoverongaps=False,
+                      hovertemplate=f"X %{{x:.1f}}<br>Y %{{y:.1f}}<br>{hover_value} counts<extra></extra>", **values)
+
+
+def _update_plot(plot, values, *, spectrum_axis=None):
+    # Reuse Plotly's typed-array encoding, including the shape of the heatmap.
+    convert_to_base64(values)
+    figure = plot.figure
+    layout = figure["layout"]
+    if spectrum_axis is not None:
+        yaxis = {**layout["yaxis"], **spectrum_axis}
+        # Match Plotly's figure serialization for unset axis options.
+        if yaxis["range"] is None:
+            del yaxis["range"]
+        if not yaxis["autorangeoptions"]:
+            del yaxis["autorangeoptions"]
+        layout = {**layout, "yaxis": yaxis}
+    # Send data and display changes through the same queue so they stay in order.
+    plot.update_figure({**figure, "data": [{**figure["data"][0], **values}], "layout": layout})
 
 
 def _figures(settings=None, energy=None, data=None, *, revision="live", accumulated=False, display=PlotDisplay(),
@@ -226,6 +358,8 @@ def build(_jobs):
     shown_feed = None
     displayed = 0
     displayed_rejections = 0
+    plot_state = None
+    last_plot = 0.0
 
     def field(key, widget):
         return persist(widget, f"electron_live.{key}")
@@ -291,12 +425,16 @@ def build(_jobs):
                           .props("outlined dense").classes("w-full"))
         with ui.row().classes("items-center gap-4"):
             button = theme.run_button("Start receiving")
+            plot_refresh = field("plot_refresh_hz", ui.select(PLOT_REFRESH_RATES, value=4, label="Plot refresh")
+                                 .props("outlined dense").classes("w-40"))
             status = ui.label("Stopped").classes("vmi-caption").props('role="status"')
+        acquisition_stats = ui.label().classes("vmi-caption")
         rejection_status = ui.label().classes("vmi-caption text-negative").props('role="status"')
         rejection_status.set_visibility(False)
         with ui.expansion("Send a frame").classes("w-full") as sender:
             ui.label("Publish one little-endian UInt16 frame in row-major (Y, X) order per message. "
-                     "The panel may miss frames if it falls behind.") \
+                     "Buffer overruns count arrivals discarded by the panel. Compare with the publisher count "
+                     "to detect losses before frames reach the panel.") \
                 .classes("vmi-caption")
             example = ui.code("", language="python").classes("w-full")
         sender.visible = False
@@ -337,11 +475,11 @@ def build(_jobs):
                 profile, profile_dataset, amplitude, separation, passes, subpixels, saturation, warm_start)
 
     def draw():
-        nonlocal displayed
+        nonlocal displayed, plot_state, last_plot
+        last_plot = monotonic()
         settings = shown_feed.worker.settings if shown_feed is not None else None
         energy = shown_feed.worker.energy if shown_feed is not None else None
-        latest = shown_feed.latest if shown_feed is not None else None
-        totals = shown_feed.totals if shown_feed is not None else None
+        snapshot = shown_feed.snapshot(show_quadrants=show_quadrants.value) if shown_feed is not None else None
         detector_max = settings.side + 0.5 if settings is not None else float("inf")
         bounds = []
         invalid = False
@@ -358,27 +496,52 @@ def build(_jobs):
         limit_warning.set_visibility(invalid)
         display = PlotDisplay(*bounds, log_counts=log_counts.value, live_colormap=live_colormap.value,
                               accumulated_colormap=accumulated_colormap.value)
-        latest_data = (latest.histogram, latest.density) if latest is not None else None
-        selected_only = show_quadrants.value and latest is not None and latest.quadrant_histogram is not None
-        if selected_only:
-            latest_data = (latest.quadrant_histogram, latest.density)
-            totals = (shown_feed.quadrant_total, totals[1])
-        figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display,
-                             selected_only=selected_only),
-                   *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True,
-                             selected_only=selected_only))
-        for plot, figure in zip(plots, figures, strict=True):
-            plot.update_figure(plot_options(figure))
-        if latest is not None:
-            displayed = shown_feed.frames
+        latest_data = totals = None
+        selected_only = snapshot is not None and snapshot.selected_only
+        if snapshot is not None:
+            latest = snapshot.latest
+            counts = latest.quadrant_histogram if selected_only else latest.histogram
+            latest_data = counts, latest.density
+            totals = snapshot.totals
+        state = (id(shown_feed), display, selected_only, snapshot is not None)
+        if state != plot_state:
+            figures = (*_figures(settings, energy, latest_data, revision=id(shown_feed), display=display,
+                                 selected_only=selected_only),
+                       *_figures(settings, energy, totals, revision=id(shown_feed), display=display, accumulated=True,
+                                 selected_only=selected_only))
+            for plot, figure in zip(plots, figures, strict=True):
+                plot.update_figure(plot_options(figure))
+            plot_state = state
+        elif snapshot is not None:
+            for offset, (counts, density) in enumerate((latest_data, totals)):
+                _update_plot(plots[2 * offset], _heatmap_values(counts, display.log_counts, selected_only))
+                _update_plot(plots[2 * offset + 1], {"y": density}, spectrum_axis=_spectrum_axis(display.spectrum_y, density))
+        if snapshot is not None:
+            displayed = snapshot.frames
             counters.set_text(f"Frame {displayed:,} · {int(latest_data[0].sum()):,} detections · {latest.elapsed_ms:.1f} ms")
             total_counters.set_text(f"Frames accumulated {displayed:,} · {int(totals[0].sum()):,} detections")
 
+    def redraw():
+        if feed is None or plot_refresh.value:
+            draw()
+
+    plot_refresh.on_value_change(redraw)
     for pair in limit_fields:
         for widget in pair:
-            widget.on_value_change(draw)
+            widget.on_value_change(redraw)
     for widget in (log_counts, show_quadrants, live_colormap, accumulated_colormap):
-        widget.on_value_change(draw)
+        widget.on_value_change(redraw)
+
+    def show_acquisition(active_feed):
+        buffer = active_feed.buffer
+        if buffer is None:
+            return
+        stats = buffer.status()
+        message = (f"Frames processed {active_feed.frames:,} · Buffer {stats.queued:,}/{buffer.capacity:,} "
+                   f"· Peak {stats.peak:,} · Overruns {stats.overruns:,}")
+        if stats.discarded:
+            message += f" · Discarded on stop {stats.discarded:,}"
+        acquisition_stats.set_text(message)
 
     def show_rejections(active_feed):
         nonlocal displayed_rejections
@@ -394,15 +557,17 @@ def build(_jobs):
         )
         rejection_status.set_visibility(True)
 
-    async def stop(message="Stopped", *, update_ui=True):
+    async def stop(message="Stopped", *, update_ui=True, drain=False):
         nonlocal feed
         if feed is None:
             return
         active_feed = feed
         if update_ui:
             button.disable()
+            if drain and active_feed.buffer is not None:
+                status.set_text("Finishing buffered frames…")
         try:
-            await _close_feed(active_feed)
+            await _close_feed(active_feed, drain=drain)
         except (OSError, SubprocessError) as exc:
             message = str(exc)
         finally:
@@ -411,18 +576,22 @@ def build(_jobs):
                 timer.deactivate()
                 if update_ui and not client.is_deleted:
                     sender.visible = False
-                    status.set_text(message)
+                    status.set_text(active_feed.error or message)
                     button.text = "Start receiving"
                     button.props("color=primary")
                     button.enable()
                     for control in controls:
                         control.enable()
+                    show_acquisition(active_feed)
                     show_rejections(active_feed)
-                    if active_feed.frames != displayed:
+                    if active_feed.frames != displayed or not plot_refresh.value:
                         draw()
 
     async def refresh():
-        if feed is None or feed.stopping:
+        if feed is None:
+            return
+        show_acquisition(feed)
+        if feed.stopping:
             return
         if feed.error or feed.worker.process.poll() is not None:
             await stop(feed.error or str(feed.worker._failure()))
@@ -430,7 +599,8 @@ def build(_jobs):
         show_rejections(feed)
         if feed.frames and status.text == "Waiting for frames":
             status.set_text("Receiving frames")
-        if feed.frames != displayed:
+        rate = plot_refresh.value
+        if rate and feed.frames != displayed and (rate == 4 or monotonic() - last_plot >= 1 / rate):
             draw()
 
     timer = ui.timer(0.25, refresh, active=False)
@@ -438,7 +608,7 @@ def build(_jobs):
     async def start_or_stop():
         nonlocal feed, shown_feed, displayed, displayed_rejections
         if feed is not None:
-            await stop()
+            await stop(drain=True)
             return
         if find_spec("zmq") is None:
             status.set_text("Install live monitoring with uv sync --extra live, then restart the server.")
@@ -467,6 +637,7 @@ def build(_jobs):
         displayed = 0
         displayed_rejections = 0
         rejection_status.set_visibility(False)
+        acquisition_stats.set_text("")
         counters.set_text("")
         total_counters.set_text("0 frames accumulated")
         draw()
