@@ -28,6 +28,7 @@ import sys
 import glob
 import json
 from itertools import groupby, islice
+from hashlib import sha256
 from operator import itemgetter
 from pathlib import Path
 from random import randrange
@@ -86,14 +87,17 @@ except ImportError:
 
 if __package__:
     from .checkpoint_cache import cached_checkpoint
-    from .options import parse_centroid_args
+    from .options import configured_output, parse_centroid_args
 else:
     from checkpoint_cache import cached_checkpoint
-    from options import parse_centroid_args
+    from options import configured_output, parse_centroid_args
 
 CLI_ARGS = parse_centroid_args()
 CONFIG = CLI_ARGS.settings
 vmi_cfg = CONFIG["vmi_picasso"]
+USE_HGCM = vmi_cfg["backend"] == "hgcm"
+if USE_HGCM:
+    from vmi_analysis.centroiding.hgcm_backend import HGCM_COLUMNS, METHODS, checkpoint_signature, detect_file, open_worker
 proc_cfg = CONFIG["vmi_picasso"]["processing"]
 hist_cfg = CONFIG["vmi_picasso"]["histogram"]
 gmd_cfg = CONFIG["vmi_picasso"]["gmd"]
@@ -113,7 +117,7 @@ META_COLUMN_GMD = vmi_cfg.get("meta_column_gmd", 1)  # DEPRECATED — see GMD_MA
 GMD_MAP_PATH = vmi_cfg.get("gmd_map_path", "")
 GMD_MAP_PATH = os.path.abspath(GMD_MAP_PATH) if GMD_MAP_PATH else ""
 
-OUTPUT_DIR = vmi_cfg["output_dir"]
+OUTPUT_DIR = configured_output(CONFIG)
 OUTPUT_H5 = os.path.join(OUTPUT_DIR, "vmi_results.h5")
 OUTPUT_CSV = os.path.join(OUTPUT_DIR, "vmi_results.csv")
 CHECKPOINT_FILE = vmi_cfg.get("checkpoint_file", "vmi_results_raw.h5")
@@ -474,8 +478,9 @@ def process_h5_file_batch(args):
 # BATCH PROCESSING (HDF5 files)
 # ==============================================================================
 
-def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path):
-    """Run Picasso localization, one HDF5 file per task (batch mode).
+def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path,
+                                 *, hgcm_signature=None, img_shape=None):
+    """Write localizations from one HDF5 file at a time.
 
     Streams per-file results directly to an HDF5 checkpoint to avoid holding
     all per-file DataFrames in memory simultaneously. Peak memory is bounded
@@ -508,8 +513,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
         idx += stop
 
     n_files = len(h5_batch_args)
-    print(f"[Batch] Processing {n_files} HDF5 files ({total_frames} frames) "
-          f"with Picasso batch mode (MLE + Net Gradient)...")
+    algorithm = "HGCM" if hgcm_signature is not None else "Picasso batch mode (MLE + Net Gradient)"
+    print(f"[Batch] Processing {n_files} HDF5 files ({total_frames} frames) with {algorithm}...")
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -529,6 +534,17 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
                 n_total += len(result)
                 files_with_detections += 1
 
+    def hgcm_results(worker):
+        for path, first, count, *_ in tqdm(h5_batch_args, desc="Processing HDF5 files"):
+            try:
+                with h5py.File(path, "r") as source:
+                    result = detect_file(worker, source, H5_DATASET, first, count)
+            except OSError as exc:
+                print(f"[Warning] Failed to read {path}: {exc}")
+                yield FAILED, None
+            else:
+                yield PROCESSED, result
+
     with TemporaryDirectory(dir=checkpoint_path.parent, prefix=".centroiding-") as directory:
         staged = Path(directory) / "checkpoint.h5"
         with pd.HDFStore(staged, mode="w", complevel=1) as store:
@@ -536,7 +552,14 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
             attrs.background_subtraction = _background_mode(dark_frame)
             if FRAME_LIMIT:
                 attrs.frame_limit = FRAME_LIMIT
-            if ENABLE_PARALLEL:
+            if hgcm_signature is not None:
+                attrs.detection_backend = "hgcm"
+                attrs.hgcm_signature = hgcm_signature
+                attrs.hgcm_methods = ",".join(METHODS)
+                with open_worker(vmi_cfg, img_shape, dark_frame, ENABLE_MEDIAN_SUBTRACTION,
+                                 Path(directory)) as worker:
+                    save_results(store, hgcm_results(worker))
+            elif ENABLE_PARALLEL:
                 with Pool(min(n_cores, n_files)) as pool:
                     save_results(store, tqdm(pool.imap(process_h5_file_batch, h5_batch_args),
                                              total=n_files, desc="Processing HDF5 files"))
@@ -548,14 +571,16 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
             if not n_total:
                 # An empty append does not create a PyTables table. Keep the
                 # existing table schema available for downstream raw readers.
-                columns = ("x", "y", "mass", "size", "ecc", "signal", "frame", "net_gradient")
-                seed = pd.DataFrame({key: np.zeros(1, dtype=np.uint32 if key == "frame" else np.float32)
-                                     for key in columns})
+                columns = HGCM_COLUMNS if hgcm_signature is not None else {
+                    key: np.uint32 if key == "frame" else np.float32
+                    for key in ("x", "y", "mass", "size", "ecc", "signal", "frame", "net_gradient")
+                }
+                seed = pd.DataFrame({key: np.zeros(1, dtype=dtype) for key, dtype in columns.items()})
                 store.append("localizations", seed, index=False)
                 store.remove("localizations", start=0, stop=1)
         with h5py.File(staged, "r+") as checkpoint:
             write_frame_roster(checkpoint, frame_info, outcomes)
-        if CLI_ARGS.checkpoint_cache is not None and not np.any(outcomes == PROCESSED):
+        if (CLI_ARGS.checkpoint_cache is not None or hgcm_signature is not None) and not np.any(outcomes == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")
         staged.replace(checkpoint_path)
 
@@ -859,9 +884,14 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
         return im
 
     ax1 = plt.subplot(2, 2, 1)
+    detector_settings = (
+        {"backend": "hgcm", "hgcm_threshold": vmi_cfg["hgcm"]["hgcm_threshold"],
+         "hgcm_overlap_area": vmi_cfg["hgcm"]["hgcm_overlap_area"]}
+        if USE_HGCM else {"box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT}
+    )
     save_plot_data(os.path.join(OUTPUT_DIR, SUMMARY_DATA), {
         "n_events": int(n_events), "n_frames": int(n_frames),
-        "box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT,
+        **detector_settings,
         "dark_subtraction": ENABLE_DARK_SUBTRACTION, "flat_field": ENABLE_FLAT_FIELD,
         "circular_mask": ENABLE_CIRCULAR_MASK, "alpha": ENERGY_CALIBRATION.alpha,
         "x_min": SPECTRUM_X_MIN, "x_max": SPECTRUM_X_MAX,
@@ -904,7 +934,13 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
     ax4.axis('off')
 
     ev_per_frame = n_events / max(n_frames, 1)
-    summary_text = f"""PICASSO ANALYSIS COMPLETE (V5 CHUNKED)
+    name = "HGCM" if USE_HGCM else "PICASSO"
+    detector_text = (
+        f"HGCM threshold: {vmi_cfg['hgcm']['hgcm_threshold']:g} ADU\n"
+        f"    Overlap area: {vmi_cfg['hgcm']['hgcm_overlap_area']} pixels"
+        if USE_HGCM else f"Box size: {BOX_SIZE} pixels\n    Min Net Gradient: {MIN_NET_GRADIENT}"
+    )
+    summary_text = f"""{name} ANALYSIS COMPLETE (V5 CHUNKED)
 
 Input:
     Frames: {n_frames}
@@ -915,8 +951,7 @@ Detection:
     Events/frame: {ev_per_frame:.1f}
 
 Parameters:
-    Box size: {BOX_SIZE} pixels
-    Min Net Gradient: {MIN_NET_GRADIENT}
+    {detector_text}
 
 Corrections:
     Dark frame: {'✓' if ENABLE_DARK_SUBTRACTION else '✗'}
@@ -965,6 +1000,10 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
 
     with h5py.File(h5_path, 'r') as hf:
         test_frame = hf[H5_DATASET][frame_in_h5]
+
+    if USE_HGCM:
+        export_hgcm_tuning(test_frame, test_global_idx, dark_frame)
+        return
 
     # Apply corrections
     if dark_frame is not None:
@@ -1069,21 +1108,48 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
 # MAIN
 # ==============================================================================
 
+def export_hgcm_tuning(frame, frame_index, dark_frame):
+    with open_worker(vmi_cfg, frame.shape, dark_frame, ENABLE_MEDIAN_SUBTRACTION, OUTPUT_DIR) as worker:
+        background, hits = worker.detect(frame)
+    corrected = frame.astype(np.float64) - (dark_frame if dark_frame is not None else background)
+    x, y, weight, area, method = hits.T
+    save_plot_data(Path(OUTPUT_DIR) / TUNING_DATA, {
+        "backend": "hgcm", "frame_index": frame_index, "n_events": len(hits), "bins": TUNING_BINS_PHOTONS,
+    }, frame=corrected, x=x, y=y, hgcm_weight_adu=weight, hgcm_group_area=area, hgcm_method=method.astype(np.uint8))
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5), layout="constrained")
+    axes[0].imshow(corrected, cmap="gray")
+    axes[0].scatter(x, y, facecolors="none", edgecolors="red")
+    axes[0].set_title(f"Corrected frame · {len(hits)} detections")
+    for ax, values, label in zip(axes[1:], (weight, area), ("HGCM detection weight (ADU)", "Group area (pixels)"),
+                                 strict=True):
+        ax.hist(values, bins=TUNING_BINS_PHOTONS)
+        ax.set(xlabel=label, ylabel="Count")
+    fig.savefig(Path(OUTPUT_DIR) / TUNING_PNG, dpi=150)
+    plt.close(fig)
+    print(f"[Tuning] Detected {len(hits)} HGCM events")
+
+
 def main():
     print("=" * 80)
-    print("VMI PHOTOELECTRON ANALYSIS - PICASSO V4 BATCH (HDF5 Input)")
+    print("VMI PHOTOELECTRON ANALYSIS - HGCM BATCH (HDF5 Input)" if USE_HGCM
+          else "VMI PHOTOELECTRON ANALYSIS - PICASSO V4 BATCH (HDF5 Input)")
     print("=" * 80)
     print(f"[Config] Inputs: {CLI_ARGS.config or 'CLI arguments / built-in defaults'}")
     print(f"[Config] HDF5 dir: {H5_DIR}")
     print(f"[Config] HDF5 dataset: {H5_DATASET}")
     print(f"[Config] GMD map: {GMD_MAP_PATH}")
     print(f"[Config] Output dir: {OUTPUT_DIR}")
-    print(f"[Config] BOX_SIZE={BOX_SIZE}, MIN_NET_GRADIENT={MIN_NET_GRADIENT}")
+    if USE_HGCM:
+        print(f"[Config] HGCM threshold: {vmi_cfg['hgcm']['hgcm_threshold']:g} ADU "
+              f"({vmi_cfg['hgcm']['hgcm_overlap_method']})")
+    else:
+        print(f"[Config] BOX_SIZE={BOX_SIZE}, MIN_NET_GRADIENT={MIN_NET_GRADIENT}")
     print(f"[Config] Dark subtraction: {'ON' if ENABLE_DARK_SUBTRACTION else 'OFF'}")
     print(f"[Config] GMD weighting: {'ON' if ENABLE_GMD_WEIGHTING else 'OFF'}")
     print(f"[Config] Parallel: {'ON' if ENABLE_PARALLEL else 'OFF'} ({NUM_CORES} cores)")
     print(f"[Config] Tuning mode: {'ON' if TUNING_ONLY else 'OFF'}")
-    print(f"[Config] Batch mode: ON  Fitting method: {FITTING_METHOD}")
+    if not USE_HGCM:
+        print(f"[Config] Batch mode: ON  Fitting method: {FITTING_METHOD}")
     print("=" * 80)
 
     dark_frame = load_dark_frame() if ENABLE_DARK_SUBTRACTION else None
@@ -1112,12 +1178,19 @@ def main():
     # run_batch_processing_picasso streams per-file results directly to
     # CHECKPOINT_FILE (never accumulates a list of DataFrames in RAM).
     checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
+    hgcm_digest = None
+    if USE_HGCM:
+        identity = checkpoint_signature(vmi_cfg, h5_files, background_mode, DARK_FILE if dark_frame is not None else None)
+        hgcm_digest = sha256(identity.encode()).hexdigest()
     if CLI_ARGS.checkpoint_cache is not None:
-        checkpoint_path = cached_checkpoint(
-            CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, background=background_mode,
-            dark_file=DARK_FILE if dark_frame is not None else None,
-            flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None,
-        )
+        if USE_HGCM:
+            checkpoint_path = CLI_ARGS.checkpoint_cache / hgcm_digest[:16] / CHECKPOINT_FILE
+        else:
+            checkpoint_path = cached_checkpoint(
+                CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, background=background_mode,
+                dark_file=DARK_FILE if dark_frame is not None else None,
+                flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None,
+            )
         print(f"[Checkpoint] {checkpoint_path}")
     total_frames = min(FRAME_LIMIT, n_total_frames) if FRAME_LIMIT else n_total_frames
     if not total_frames:
@@ -1130,6 +1203,17 @@ def main():
                          "or explicitly request reuse.")
     if os.path.exists(checkpoint_path):
         with h5py.File(checkpoint_path, "r") as checkpoint:
+            saved_backend = checkpoint.attrs.get("detection_backend", "picasso")
+            saved_signature = checkpoint.attrs.get("hgcm_signature")
+            if isinstance(saved_backend, bytes):
+                saved_backend = saved_backend.decode("utf-8")
+            if isinstance(saved_signature, bytes):
+                saved_signature = saved_signature.decode("utf-8")
+            if saved_backend != vmi_cfg["backend"]:
+                raise SystemExit(f"[Error] {checkpoint_path} belongs to {saved_backend}. Choose a different checkpoint.")
+            if USE_HGCM and saved_signature != hgcm_digest:
+                raise SystemExit(f"[Error] HGCM settings or inputs changed for {checkpoint_path}. "
+                                 "Choose a new checkpoint or clear the current checkpoint.")
             saved_limit = checkpoint.attrs.get("frame_limit", 0)
             saved_frames = checkpoint.attrs.get("limited_frames_attempted",
                                                 checkpoint.attrs.get("limited_frames_processed"))
@@ -1146,7 +1230,8 @@ def main():
         print(f"\n[Resume] Found checkpoint: {checkpoint_path}")
     else:
         run_batch_processing_picasso(frame_info, total_frames, dark_frame,
-                                     flat_field_normalized, checkpoint_path)
+                                     flat_field_normalized, checkpoint_path,
+                                     hgcm_signature=hgcm_digest, img_shape=img_shape)
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")

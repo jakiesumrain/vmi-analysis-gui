@@ -169,6 +169,7 @@ def scan_job(values, *, tof_map=False):
     job.writes = [str(output)]
     job.extra.update(output=str(output), settings=cfg)
     snapshot = centroid_settings()
+    snapshot["vmi_picasso"]["backend"] = "picasso"
     vmi = snapshot["vmi_picasso"]
     cfg["camera_meta"] = vmi["h5_meta"]
     if tof_map:

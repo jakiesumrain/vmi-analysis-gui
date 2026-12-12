@@ -21,7 +21,7 @@ from vmi_analysis.imaging.abel_methods import QUADRANT_LABELS, SYMMETRY_AXES
 from ..agent_panels import PanelOperation, boolean, resolve_path
 from ..shared import centroid_dir, checked_path, settings_store
 from ..jobs import Job, JobManager
-from .. import theme
+from .. import shared, theme
 from ..centroid_plots import (COLORMAPS, PLOT_HEIGHT, RESULT_COLORMAP_DEFAULTS,
                               linear_axis_limits, log_count_limits, tuning_figure, summary_figure, plot_options)
 from ..settings import centroid_settings, storage_key, output_dir as _output_dir
@@ -40,6 +40,7 @@ OUTPUT_NAMES = (TUNING_PNG, SUMMARY_PNG, TUNING_DATA, SUMMARY_DATA, RAW_IMAGE, A
 
 # (section path, key, kind, label) — kind: str/int/float/bool/select:opts
 FIELDS = [
+    ("vmi_picasso", "backend", "select:picasso,hgcm", "Centroiding backend"),
     ("vmi_picasso", "h5_dir", "dir", "HDF5 directory"),
     ("vmi_picasso", "h5_pattern", "str", "HDF5 pattern"),
     ("vmi_picasso", "h5_dataset", "str", "Frame dataset"),
@@ -59,6 +60,22 @@ FIELDS = [
     ("vmi_picasso", "mle_method", "select:sigma,sigmaxy", "MLE method"),
     ("vmi_picasso", "fitting_method", "select:mle,lq", "Fitting method"),
     ("vmi_picasso", "tuning_frame_index", "int", "Tuning frame index (blank = random)"),
+    ("hgcm", "hgcm_repo", "dir", "HGCM.jl checkout"),
+    ("hgcm", "hgcm_output_dir", "dir", "HGCM output directory"),
+    ("hgcm", "hgcm_threshold", "float", "Threshold above background (ADU)"),
+    ("hgcm", "hgcm_min_area", "int", "Minimum area (pixels)"),
+    ("hgcm", "hgcm_overlap_area", "int", "Overlap area (pixels)"),
+    ("hgcm", "hgcm_overlap_method", "select:profile,gradient", "Overlap method"),
+    ("hgcm", "hgcm_merge_radius", "float", "Merge radius (pixels)"),
+    ("hgcm", "hgcm_tiles", "int", "Julia labeling strips"),
+    ("hgcm", "hgcm_profile", "file:.h5,.hdf5", "Measured flash profile (blank = bundled)"),
+    ("hgcm", "hgcm_profile_dataset", "str", "HDF5 profile dataset"),
+    ("hgcm", "hgcm_min_amplitude", "float", "Minimum fitted amplitude (ADU)"),
+    ("hgcm", "hgcm_min_separation", "float", "Minimum fitted separation (pixels)"),
+    ("hgcm", "hgcm_fit_passes", "int", "Fit passes"),
+    ("hgcm", "hgcm_subpixels", "int", "Subpixel subdivisions"),
+    ("hgcm", "hgcm_saturation", "float", "Saturation level (ADU, blank = off)"),
+    ("hgcm", "hgcm_gradient_warm_start", "bool", "Gradient warm start"),
     ("processing", "enable_parallel", "bool", "Parallel processing"),
     ("processing", "num_cores", "int", "CPU cores"),
     ("processing", "enable_dark_subtraction", "bool", "Dark subtraction"),
@@ -90,6 +107,9 @@ ADVANCED_KEYS = {
     "camera_baseline", "camera_sensitivity", "camera_gain", "camera_qe",
     "mle_convergence", "mle_max_iterations", "mle_method", "fitting_method",
 }
+PICASSO_KEYS = ADVANCED_KEYS | {"box_size", "min_net_gradient"}
+PROFILE_KEYS = {"hgcm_profile", "hgcm_profile_dataset", "hgcm_min_amplitude", "hgcm_min_separation",
+                "hgcm_fit_passes", "hgcm_subpixels", "hgcm_saturation", "hgcm_gradient_warm_start"}
 
 
 def _capture_outputs(job, line):
@@ -109,6 +129,8 @@ def centroid_job(snapshot, *, reuse_checkpoint=True):
     cwd = centroid_dir(CENTROID_DIR)
     vmi = snapshot["vmi_picasso"]
     processing = vmi["processing"]
+    if vmi["backend"] == "hgcm" and shared.SERVER:
+        raise ValueError("The HGCM backend is available in the local workbench.")
     args = centroid_cli_args(snapshot)
     destination = checked_path(_output_dir(snapshot), write=True)
     if destination.exists() and not destination.is_dir():
@@ -117,6 +139,15 @@ def centroid_job(snapshot, *, reuse_checkpoint=True):
               ("GMD map", vmi["gmd_map_path"] if vmi["gmd"]["enable_gmd_weighting"] else ""),
               ("dark frame", vmi["dark_file"] if processing["enable_dark_subtraction"] else ""),
               ("flat field", processing["flat_field_file"] if processing["enable_flat_field"] else "")]
+    if vmi["backend"] == "hgcm":
+        from vmi_analysis.centroiding.hgcm_backend import hgcm_repo_path, profile_path
+        from vmi_analysis.pes_julia import HDF5_SUFFIXES, input_file
+
+        hgcm = vmi["hgcm"]
+        if hgcm["hgcm_repo"].strip():
+            inputs.append(("HGCM checkout", hgcm_repo_path(cwd / Path(hgcm["hgcm_repo"]).expanduser())))
+        if hgcm["hgcm_overlap_method"] == "profile":
+            inputs.append(("flash profile", input_file(cwd / profile_path(hgcm), HDF5_SUFFIXES, "flash profile")))
     tuning = processing["tuning_only"]
     paths = TUNING_FILES if tuning else BATCH_FILES | ABEL_FILES
     extra = {key: str(validate_distinct_output(
@@ -143,8 +174,8 @@ def centroid_job(snapshot, *, reuse_checkpoint=True):
 def agent_operations():
     fields = {key: (kind, label) for _, key, kind, label in FIELDS}
     parameters = {}
-    for _, key, default in options():
-        if key == "meta_column_gmd":
+    for group, key, default in options():
+        if key == "meta_column_gmd" or (shared.SERVER and group == "hgcm"):
             continue  # Deprecated by the CLI.
         kind, label = fields.get(key, ("", key.replace("_", " ").capitalize()))
         choices = kind.removeprefix("select:").split(",") if kind.startswith("select:") else None
@@ -163,6 +194,8 @@ def agent_operations():
         parameters[key] = {"type": value_type, "description": label, "default": default}
         if choices:
             parameters[key]["choices"] = choices
+    if shared.SERVER:
+        parameters["backend"]["choices"] = ["picasso"]
     parameters["h5_pattern"]["description"] = "Filename-only glob in the HDF5 directory"
     parameters["h5_dir"]["description"] = "Required directory containing camera HDF5 files"
     parameters["output_dir"]["description"] = "Output directory. Defaults to centroiding/vmi_output in the workspace."
@@ -180,7 +213,7 @@ def agent_operations():
     }
     description = {
         "panel": JOB_NAME,
-        "summary": "Locate electron spots with Picasso. Use tuning_only for a single-frame check or run "
+        "summary": "Locate electron spots with PicassoSR or local HGCM. Use tuning_only for a single-frame check or run "
                    "a batch to produce a localization checkpoint, VMI image and optional Abel spectrum.",
         "parameters": parameters,
         "manual": JOB_NAME,
@@ -213,7 +246,15 @@ def _prepare_agent(_jobs, params):
     if not Path(vmi["h5_dir"]).is_dir():
         raise ValueError("Choose an existing HDF5 directory.")
     validate_h5_pattern(vmi["h5_pattern"])
-    if "output_dir" in params:
+    if vmi["backend"] == "hgcm":
+        hgcm = vmi["hgcm"]
+        hgcm["hgcm_repo"] = str(resolve_path(hgcm["hgcm_repo"]))
+        if "hgcm_output_dir" in params or "output_dir" in params:
+            path = hgcm["hgcm_output_dir"] if "hgcm_output_dir" in params else vmi["output_dir"]
+            hgcm["hgcm_output_dir"] = str(resolve_path(path, write=True))
+        if hgcm["hgcm_overlap_method"] == "profile" and hgcm["hgcm_profile"].strip():
+            hgcm["hgcm_profile"] = str(resolve_path(hgcm["hgcm_profile"]))
+    elif "output_dir" in params:
         vmi["output_dir"] = str(resolve_path(vmi["output_dir"], write=True))
     checkpoint = vmi["checkpoint_file"]
     if not checkpoint.strip() or checkpoint in (".", "..") or any(char in checkpoint for char in "/\\:"):
@@ -236,7 +277,8 @@ def _prepare_agent(_jobs, params):
         job = centroid_job(snapshot, reuse_checkpoint=reuse)
     except OverflowError as exc:
         raise ValueError("Enter finite Centroiding settings.") from exc
-    summary = {"Mode": "Single-frame tuning" if proc["tuning_only"] else "Batch",
+    summary = {"Centroiding backend": "HGCM (Julia)" if vmi["backend"] == "hgcm" else "PicassoSR",
+               "Mode": "Single-frame tuning" if proc["tuning_only"] else "Batch",
                "Output directory": job.extra["output_dir"]}
     if not proc["tuning_only"]:
         summary["Checkpoint"] = job.extra["checkpoint"]
@@ -247,7 +289,9 @@ def _prepare_agent(_jobs, params):
             summary["Symmetry axis"] = vmi["histogram"]["symmetry_axis"]
     labels = {key: label for _, key, _, label in FIELDS}
     for group, key, _ in options():
-        if key in ("output_dir", "tuning_only", "checkpoint_file", "meta_column_gmd", "symmetry_axis") \
+        if (group == "hgcm" and vmi["backend"] != "hgcm") or (key in PICASSO_KEYS and vmi["backend"] == "hgcm"):
+            continue
+        if key in ("backend", "output_dir", "hgcm_output_dir", "tuning_only", "checkpoint_file", "meta_column_gmd", "symmetry_axis") \
                 or key.startswith("quadrant_"):
             continue
         value = _section(snapshot, group)[key]
@@ -265,7 +309,7 @@ def build(jobs: JobManager) -> None:
 
     view = JobView(jobs, job_name=JOB_NAME, results_builder=_results, attach_builder=restore_form)
     theme.panel_header(
-        "Picasso Centroiding",
+        "Centroiding",
         "Locate electron spots and build a VMI image. Use a single frame to tune detection.",
         view=view)
 
@@ -277,11 +321,19 @@ def build(jobs: JobManager) -> None:
             theme.form_section(caption)
         with field_grid():
             for section, key, kind, label in FIELDS:
-                if section != group or (key in ADVANCED_KEYS) != advanced:
+                if section != group or key == "backend" or (key in ADVANCED_KEYS) != advanced:
                     continue
                 value = _section(doc, section).get(key, "")
                 wid = persist(_make_widget(kind, label, value), storage_key(section, key))
                 widgets[(section, key, kind)] = wid
+                if key in PICASSO_KEYS or key == "output_dir":
+                    wid.bind_visibility_from(backend, "value", lambda value: value == "picasso")
+                if key in PROFILE_KEYS or key == "hgcm_merge_radius":
+                    method = widgets["hgcm", "hgcm_overlap_method", "select:profile,gradient"]
+                    target = "gradient" if key == "hgcm_merge_radius" else "profile"
+                    wid.bind_visibility_from(method, "value", lambda value, target=target: value == target)
+                if key == "hgcm_repo" and not wid.value:
+                    wid.value = settings_store().get("electron_live.hgcm_repo") or str(REPO_ROOT.parent / "HGCM.jl")
                 if key == "enable_median_subtraction":
                     wid.bind_enabled_from(widgets[(section, "enable_dark_subtraction", "bool")], "value", not_)
                     wid.tooltip("Subtract the 3σ-clipped median of each frame.")
@@ -319,9 +371,19 @@ def build(jobs: JobManager) -> None:
 
     section_toggle_props = 'header-class="vmi-section-toggle text-primary" expand-icon-class="text-primary"'
     with theme.panel_card():
+        choices = {"picasso": "PicassoSR"} if shared.SERVER else {"picasso": "PicassoSR", "hgcm": "HGCM (Julia)"}
+        backend = ui.select(choices, value="picasso" if shared.SERVER else doc["vmi_picasso"]["backend"],
+                            label="Centroiding backend").classes("w-56").props("outlined dense")
+        if not shared.SERVER:
+            persist(backend, storage_key("vmi_picasso", "backend"))
+        widgets["vmi_picasso", "backend", "select:picasso,hgcm"] = backend
+        backend.set_visibility(not shared.SERVER)
         render_fields("vmi_picasso", "Paths and detection")
-        with ui.expansion("Advanced Options", icon="tune").classes("w-full").props(section_toggle_props):
+        with ui.expansion("Advanced Options", icon="tune").classes("w-full").props(section_toggle_props) \
+                .bind_visibility_from(backend, "value", lambda value: value == "picasso"):
             render_fields("vmi_picasso", advanced=True)
+        with ui.column().classes("w-full").bind_visibility_from(backend, "value", lambda value: value == "hgcm"):
+            render_fields("hgcm", "HGCM detection")
         render_fields("processing", "Processing")
         render_fields("histogram", "Histogram")
         bind_abel_center_fields()
@@ -367,13 +429,18 @@ def build(jobs: JobManager) -> None:
         ui.label("The batch checkpoint stores one row per detected event in the HDF5 table /localizations. "
                  "Centroiding can resume from this table, and Binning uses it as input.")
         ui.label(
-            "x, y          Fitted spot coordinates in detector pixels\n"
+            "x, y          Spot coordinates in zero-based detector pixels\n"
+            "frame         Zero-based frame index across the input files\n"
+            "\nPicassoSR\n"
             "mass          Fitted photon count\n"
             "size          Mean fitted spot width (σx and σy) in pixels\n"
             "ecc           Eccentricity, 1 − smaller width / larger width\n"
             "signal        Photon count divided by π × size²\n"
-            "frame         Zero-based frame index across the input files\n"
-            "net_gradient  Picasso’s spot-detection score"
+            "net_gradient  Picasso’s spot-detection score\n"
+            "\nHGCM\n"
+            "hgcm_weight_adu  Spot signal or fitted amplitude in ADU\n"
+            "hgcm_group_area  Number of above-threshold pixels in the group\n"
+            "hgcm_method      0 = moment, 1 = gradient, 2 = profile"
         ).classes("font-mono text-xs whitespace-pre-wrap select-text")
         ui.label("File attributes record the background subtraction mode. With a frame limit, "
                  "they also record the requested limit and the number of frames processed.")
@@ -410,7 +477,7 @@ def _save(widgets) -> bool:
                 sec[key] = v or 0
             elif (v is None or v == "") and section == "energy_calibration":
                 sec[key] = None
-            elif (v is None or v == "") and key in ("tuning_frame_index", "mask_center_x",
+            elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation", "mask_center_x",
                                                    "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS):
                 sec[key] = None
             else:
@@ -440,6 +507,9 @@ def _clear_outputs(view: JobView) -> None:
     vmi = doc["vmi_picasso"]
     inputs = (("HDF5 directory", vmi["h5_dir"]), ("GMD map", vmi["gmd_map_path"]),
               ("dark frame", vmi["dark_file"]), ("flat field", vmi["processing"]["flat_field_file"]))
+    if vmi["backend"] == "hgcm" and vmi["hgcm"]["hgcm_overlap_method"] == "profile":
+        from vmi_analysis.centroiding.hgcm_backend import profile_path
+        inputs += (("flash profile", profile_path(vmi["hgcm"])),)
     try:
         out_dir = checked_path(out_dir, write=True)
         checkpoint = validate_distinct_output(out_dir / vmi["checkpoint_file"], inputs,
