@@ -15,6 +15,7 @@ import h5py
 import numpy as np
 import plotly.graph_objects as go
 
+from vmi_analysis import live_electron
 from vmi_analysis.gui.panels import electron_live
 from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 
@@ -48,7 +49,7 @@ class FrameWorkerTests(unittest.TestCase):
         worker = LiveFrameWorker.__new__(LiveFrameWorker)
         worker.settings = settings()
         worker.energy = None
-        worker._profile = b""
+        worker._startup_payloads = ()
         histogram = np.array([[0, 0, 0], [0, 0, 2], [1, 0, 0]], dtype="<u4")
         reply = pack("<Idddd", 2, 0, 0.4, 1.5, -0.25)
         worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply[:20] + histogram.tobytes() + reply[20:]))
@@ -95,11 +96,47 @@ class FrameWorkerTests(unittest.TestCase):
                 output["flash/profile"] = pixels
             flash = FlashSettings.validated(path, "flash/profile", 60, 2, 3, None, 4)
             worker = LiveFrameWorker.__new__(LiveFrameWorker)
-            worker._profile = flash.payload()
+            worker._startup_payloads = (flash.payload(),)
             worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.)))
             worker.wait_ready()
             self.assertEqual(worker.process.stdin.getvalue(), pack("<II", 5, 3) + pixels.tobytes())
-            self.assertEqual(worker._profile, b"")
+            self.assertEqual(worker._startup_payloads, ())
+
+    def test_fixed_dark_frame_is_sent_once_after_the_profile(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "dark.npy"
+            pixels = np.asfortranarray(np.arange(9).reshape(3, 3) + 0.25)
+            np.save(path, pixels)
+            profile = FlashSettings.validated(DEFAULT_FLASH_PROFILE, "profile", 60, 2, 3, None, 4)
+            config = FrameSettings.validated(3, None, None, 0, None, 10, 28, 2, 8, 1.5,
+                                             flash=profile, dark_frame=path)
+            process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.)))
+            with (patch.object(live_electron, "pbasex_repo_path", return_value=folder),
+                  patch.object(live_electron, "hgcm_repo_path", return_value=folder),
+                  patch.object(live_electron, "GENERATED_DIR", folder),
+                  patch.object(live_electron.subprocess, "Popen", return_value=process) as launch):
+                worker = LiveFrameWorker(folder, folder, DEFAULT_FLASH_PROFILE, config)
+            with worker._log:
+                worker.wait_ready()
+            expected = profile.payload() + pixels.astype("<f8").tobytes(order="C")
+            self.assertEqual(worker.process.stdin.getvalue(), expected)
+            self.assertEqual(worker._startup_payloads, ())
+            self.assertEqual(launch.call_args.args[0][-2:], ["--dark-frame", "--quadrant-histograms"])
+
+    def test_dark_frame_must_match_the_detector_and_contain_finite_real_values(self):
+        parameters = (3, None, None, 0, None, 10, 28, 2, 8, 1.5)
+        self.assertEqual(FrameSettings.validated(*parameters, dark_frame="  ").dark_frame_payload(), b"")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dark.npy"
+            for pixels, message in ((np.zeros((3, 4)), "must match the live frame"),
+                                    (np.full((3, 3), np.nan), "finite pixel values"),
+                                    (np.ones((3, 3), dtype=complex), "numeric .npy array")):
+                with self.subTest(message=message):
+                    np.save(path, pixels)
+                    config = FrameSettings.validated(*parameters, dark_frame=path)
+                    with self.assertRaisesRegex(ValueError, message):
+                        config.dark_frame_payload()
 
 
 class FramePlotTests(unittest.TestCase):

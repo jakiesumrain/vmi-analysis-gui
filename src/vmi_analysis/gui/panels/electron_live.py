@@ -400,6 +400,8 @@ def build(_jobs):
                 overlap_area = number("overlap_area", "Overlap area (pixels)", 40)
                 workers = number("workers", "Julia workers").props('placeholder="Auto"')
                 tiles = number("tiles", "Labeling strips", 8)
+            dark_frame = field("dark_frame", path_input("Dark frame (.npy, optional)", browse="file", filters=[".npy"],
+                                                       placeholder="Blank uses automatic background per frame"))
             with ui.column().classes("w-full") as gradient_fields:
                 merge_radius = number("merge_radius", "Merge radius (pixels)", 1.5)
             gradient_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "gradient")
@@ -471,7 +473,7 @@ def build(_jobs):
     total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
     plots.extend(plot_pair(accumulated=True))
     controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg, *quadrant_fields.values(),
-                threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles,
+                threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles, dark_frame,
                 profile, profile_dataset, amplitude, separation, passes, subpixels, saturation, warm_start)
 
     def draw():
@@ -625,7 +627,7 @@ def build(_jobs):
             settings = FrameSettings.validated(side.value, center_x.value, center_y.value, rotation.value, alpha.value,
                                                reg.value, threshold.value, min_area.value, overlap_area.value,
                                                merge_radius.value if flash is None else 1.5, flash=flash,
-                                               workers=workers.value, tiles=tiles.value,
+                                               workers=workers.value, tiles=tiles.value, dark_frame=dark_frame.value,
                                                quadrants=",".join(name for name, checkbox in quadrant_fields.items()
                                                                   if checkbox.value))
             feed = active = FrameFeed(LiveFrameWorker(pbasex.value, hgcm.value, basis.value, settings))

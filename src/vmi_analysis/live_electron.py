@@ -91,11 +91,12 @@ class FrameSettings:
     workers: int | None
     tiles: int
     quadrant_filter: tuple[bool, bool, bool, bool]
+    dark_frame: Path | None = None
 
     @classmethod
     def validated(cls, side, center_x, center_y, rotation, alpha, regularization,
                   threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=8,
-                  quadrants=ALL_QUADRANTS):
+                  quadrants=ALL_QUADRANTS, dark_frame=None):
         side = _number(side, "Frame side", minimum=2, integer=True)
         if side > MAX_SIDE:
             raise ValueError(f"Frame side must be at most {MAX_SIDE} pixels.")
@@ -106,12 +107,31 @@ class FrameSettings:
         if rotation not in ROTATIONS:
             raise ValueError("Choose a rotation in multiples of 90 degrees.")
         min_area = _number(min_area, "Minimum spot area", minimum=1, integer=True)
+        dark_path = str(dark_frame).strip() if dark_frame is not None else ""
+        dark = input_file(dark_path, (".npy",), "dark frame") if dark_path else None
         return cls(side, center, int(rotation), None if alpha is None else _number(alpha, "Energy calibration", strict=True),
                    _number(regularization, "Regularization"), _number(threshold, "HGCM threshold", strict=True),
                    min_area, _number(overlap_area, "Overlap area", minimum=min_area, integer=True),
                    _number(merge_radius, "Merge radius"), flash,
                    None if workers is None else _number(workers, "Workers", minimum=1, integer=True),
-                   _number(tiles, "Labeling strips", minimum=1, integer=True), parse_quadrants(quadrants))
+                   _number(tiles, "Labeling strips", minimum=1, integer=True), parse_quadrants(quadrants), dark)
+
+    def dark_frame_payload(self):
+        if self.dark_frame is None:
+            return b""
+        try:
+            dark = np.lib.format.open_memmap(self.dark_frame, mode="r")
+        except (OSError, ValueError, EOFError) as exc:
+            raise ValueError("The dark frame must be a readable numeric .npy array.") from exc
+        if dark.dtype.kind not in "iuf":
+            raise ValueError("The dark frame must be a numeric .npy array.")
+        if dark.shape != (self.side, self.side):
+            raise ValueError(f"Dark frame shape {dark.shape} must match the live frame ({self.side} × {self.side}).")
+        pixels = np.asarray(dark, dtype="<f8")
+        if not np.isfinite(pixels).all():
+            raise ValueError("The dark frame must contain only finite pixel values.")
+        # Send rows in order so Julia reads the same (x, y) positions as the raw frame.
+        return pixels.tobytes(order="C")
 
     @property
     def frame_bytes(self):
@@ -152,7 +172,12 @@ class LiveFrameWorker:
     def __init__(self, pbasex, hgcm, basis, settings):
         self.settings = settings
         self.energy = None
-        self._profile = settings.flash.payload() if settings.flash is not None else b""
+        profile = settings.flash.payload() if settings.flash is not None else b""
+        dark_frame = settings.dark_frame_payload()
+        self._startup_payloads = tuple(payload for payload in (profile, dark_frame) if payload)
+        flags = ["--quadrant-histograms"]
+        if dark_frame:
+            flags.insert(0, "--dark-frame")
         self._close_lock = Lock()
         GENERATED_DIR.mkdir(parents=True, exist_ok=True)
         self._log = TemporaryFile(dir=GENERATED_DIR)
@@ -160,7 +185,7 @@ class LiveFrameWorker:
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "vmi_analysis.live_electron", str(pbasex_repo_path(pbasex)),
                  str(hgcm_repo_path(hgcm)), str(input_file(basis, HDF5_SUFFIXES, "pBASEX basis")),
-                 *settings.bridge_args(), "--quadrant-histograms"],
+                 *settings.bridge_args(), *flags],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
                 **process_options(),
             )
@@ -185,14 +210,15 @@ class LiveFrameWorker:
         return data
 
     def wait_ready(self):
-        if self._profile:
+        if self._startup_payloads:
             try:
-                self.process.stdin.write(self._profile)
+                for payload in self._startup_payloads:
+                    self.process.stdin.write(payload)
                 self.process.stdin.flush()
             except OSError as exc:
                 raise self._failure() from exc
             finally:
-                self._profile = b""
+                self._startup_payloads = ()
         size, = unpack("<I", self._read(4))
         if not 0 < size <= 65_536:
             raise RuntimeError("Julia returned an invalid spectrum size.")
