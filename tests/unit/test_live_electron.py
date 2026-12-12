@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
@@ -135,8 +135,67 @@ class FramePlotTests(unittest.TestCase):
         self.assertEqual(options["autorangeoptions"]["maxallowed"], 2.5)
         self.assertEqual(electron_live._spectrum_axis((None, 0.), samples)["range"], [-1., 0.])
 
+    def test_live_spectrum_updates_the_one_sided_axis_in_the_cached_figure(self):
+        plot = SimpleNamespace(figure={"data": [{"x": [1., 2.], "y": [0., 1.]}], "layout": {"yaxis": {}}})
+        plot.update_figure = lambda options: setattr(plot, "figure", options)
+        samples = np.array([-3., -2.])
+        fallback = electron_live._spectrum_axis((0., None), samples)
+        electron_live._update_plot(plot, {"y": samples}, spectrum_axis=fallback)
+        self.assertEqual(plot.figure["layout"]["yaxis"]["range"], [0., 1.])
+
+        samples = np.array([1., 2.])
+        automatic = electron_live._spectrum_axis((0., None), samples)
+        electron_live._update_plot(plot, {"y": samples}, spectrum_axis=automatic)
+        axis = plot.figure["layout"]["yaxis"]
+        self.assertNotIn("range", axis)
+        self.assertEqual(axis["autorangeoptions"], {"minallowed": 0.})
+        self.assertEqual(plot.figure["data"][0]["x"], [1., 2.])
+
+    def test_feed_snapshot_keeps_the_totals_and_frame_number_together(self):
+        feed = electron_live.FrameFeed(Mock())
+        self.assertIsNone(feed.snapshot(show_quadrants=False))
+        counts = np.array([[2**32 - 1, 5]], dtype=np.uint32)
+        quadrant = np.array([[2**32 - 1, 0]], dtype=np.uint32)
+        result = FrameResult(counts, np.array([2., -3.]), 1., quadrant)
+        feed.add_frame(result)
+        first = feed.snapshot(show_quadrants=True)
+        feed.add_frame(result)
+        selected = feed.snapshot(show_quadrants=True)
+        all_pixels = feed.snapshot(show_quadrants=False)
+
+        self.assertEqual(first.frames, 1)
+        self.assertIs(first.latest, result)
+        self.assertTrue(first.selected_only)
+        np.testing.assert_array_equal(first.totals[0], quadrant)
+        np.testing.assert_array_equal(first.totals[1], result.density)
+        self.assertEqual(selected.frames, 2)
+        self.assertEqual(selected.totals[0][0, 0], 2 * (2**32 - 1))
+        self.assertFalse(all_pixels.selected_only)
+        np.testing.assert_array_equal(all_pixels.totals[0], counts.astype(np.uint64) * 2)
+        np.testing.assert_array_equal(all_pixels.totals[1], [4., -6.])
+
 
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
+    def test_discarding_a_buffer_reports_the_frames_left_in_it(self):
+        buffer = electron_live.FrameBuffer(2)
+        self.assertTrue(buffer.offer(memoryview(b"first")))
+        self.assertTrue(buffer.offer(memoryview(b"second")))
+        buffer.close(discard=True)
+        self.assertIsNone(buffer.take())
+        self.assertFalse(buffer.offer(memoryview(b"third")))
+        self.assertEqual(buffer.status(), electron_live.BufferStatus(0, 2, 0, 2))
+
+    async def test_worker_failure_reports_error_and_discards_pending_frames(self):
+        worker = Mock()
+        worker.process_frame.side_effect = RuntimeError("Worker failed")
+        feed = electron_live.FrameFeed(worker, buffer=electron_live.FrameBuffer(2))
+        feed.buffer.offer(memoryview(b"first"))
+        feed.buffer.offer(memoryview(b"second"))
+        await asyncio.to_thread(electron_live._process_frames, feed, asyncio.get_running_loop())
+        self.assertEqual(feed.error, "Worker failed")
+        self.assertEqual(feed.frames, 0)
+        self.assertEqual(feed.buffer.status(), electron_live.BufferStatus(0, 2, 0, 1))
+
     async def test_overlapping_stops_share_one_cleanup(self):
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
@@ -174,6 +233,15 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         last = FrameResult(np.ones((3, 3), dtype="<u4"), np.array([1., 2.]), 1., np.eye(3, dtype="<u4"))
         worker.process_frame.side_effect = [first, last, last]
         feed = electron_live.FrameFeed(worker)
+        processed = Event()
+        add_frame = feed.add_frame
+
+        def accumulate(result):
+            add_frame(result)
+            if feed.frames == 3:
+                processed.set()
+
+        feed.add_frame = accumulate
         self.addAsyncCleanup(electron_live._close_feed, feed)
         with zmq.Context.instance().socket(zmq.XPUB) as publisher:
             publisher.linger = 0
@@ -186,9 +254,8 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
             publisher.send_multipart([raw, b"second part"])
             for _ in range(3):
                 publisher.send(raw)
-            async with asyncio.timeout(5):
-                while feed.frames < 3 and not feed.error:
-                    await asyncio.sleep(0.01)
+            # Simulate a busy GUI by blocking its event loop until the receiver finishes.
+            self.assertTrue(processed.wait(3), "Frame accumulation depends on the GUI event loop")
         self.assertEqual(feed.error, "")
         self.assertEqual(feed.frames, 3)
         self.assertEqual(feed.rejections, electron_live.FrameRejections(3, len(raw) + len(b"second part"), 2))
@@ -201,3 +268,55 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(feed.latest, last)
         self.assertEqual(counts[0, 0], 2**32 - 1)
         np.testing.assert_array_equal(first.density, [-2., 3.])
+
+    @unittest.skipUnless(find_spec("zmq"), "Requires the live ZeroMQ extra")
+    async def test_busy_worker_does_not_block_reception_and_stop_drains_in_order(self):
+        import zmq
+
+        config = settings()
+        worker = Mock(settings=config)
+        entered = Event()
+        release = Event()
+        processed = []
+
+        def process(data):
+            if not processed:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("The test did not release the worker")
+            number = int.from_bytes(data[:2], "little")
+            processed.append(number)
+            return FrameResult(np.array([[number]], dtype=np.uint32), np.array([1.]), 1.)
+
+        worker.process_frame.side_effect = process
+        feed = electron_live.FrameFeed(worker)
+        self.addAsyncCleanup(electron_live._close_feed, feed)
+        try:
+            with zmq.Context.instance().socket(zmq.XPUB) as publisher:
+                publisher.linger = 0
+                publisher.rcvtimeo = 2000
+                port = publisher.bind_to_random_port("tcp://127.0.0.1")
+                with patch.object(electron_live, "MAX_BUFFER_FRAMES", 2):
+                    await electron_live._start_receiver(feed, f"tcp://127.0.0.1:{port}")
+                self.assertEqual(publisher.recv(), b"\x01")
+                publisher.send(bytes([1, 0]) + bytes(config.frame_bytes - 2))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                for number in range(2, 6):
+                    publisher.send(bytes([number, 0]) + bytes(config.frame_bytes - 2))
+                async with asyncio.timeout(3):
+                    while feed.buffer.status().overruns != 2:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(feed.buffer.status(), electron_live.BufferStatus(2, 2, 2, 0))
+                closing = asyncio.create_task(electron_live._close_feed(feed, drain=True))
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+                worker.close.assert_not_called()
+                release.set()
+                await asyncio.wait_for(closing, timeout=3)
+        finally:
+            release.set()
+        self.assertEqual(processed, [1, 2, 3])
+        self.assertEqual(feed.frames, 3)
+        self.assertEqual(feed.buffer.status(), electron_live.BufferStatus(0, 2, 2, 0))
+        np.testing.assert_array_equal(feed.snapshot(show_quadrants=False).totals[0], [[6]])
+        worker.close.assert_called_once_with()
