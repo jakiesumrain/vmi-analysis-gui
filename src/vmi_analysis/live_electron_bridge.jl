@@ -1,6 +1,6 @@
 # This worker reserves stdout for little-endian binary frame results.
 pushfirst!(LOAD_PATH, ARGS[1])
-using HGCM: Settings, FlashFit, ParallelWorkspace, clipped_background!, foreach_detection_parallel!
+using HGCM: HGCM, Settings, FlashFit, ParallelWorkspace, clipped_background!, foreach_detection_parallel!
 using PBASEX
 
 struct FrameTally{T}
@@ -36,7 +36,7 @@ function detector_regions(filter, rotation)
     return rotr90(rotated, rotation ÷ 90)
 end
 
-function process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
+function process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram, dark_frame=nothing)
     for tally in tallies
         PBASEX.reset!(tally.spectrum)
         fill!(tally.histogram, 0)
@@ -44,7 +44,7 @@ function process_frame!(frame, workspace, settings, tallies, spectra, histogram,
             fill!(tally.quadrant_histogram, 0)
         end
     end
-    background = clipped_background!(workspace, frame)
+    background = isnothing(dark_frame) ? clipped_background!(workspace, frame) : dark_frame
     foreach_detection_parallel!(tallies, workspace, frame, settings; background)
     fill!(histogram, 0)
     for tally in tallies
@@ -80,6 +80,11 @@ function run_frames(args)
     # Workbenches already running may still request the original reply format.
     report_quadrants = last(args) == "--quadrant-histograms"
     report_quadrants && pop!(args)
+    use_dark_frame = last(args) == "--dark-frame"
+    use_dark_frame && pop!(args)
+    if use_dark_frame && !isdefined(HGCM, :CorrectedFrame)
+        error("Dark frame subtraction requires an HGCM.jl checkout with PR #15 (2ce33e6).")
+    end
     basis_file, side, bin_width, center_x, center_y, rotation, alpha, reg,
         threshold, min_area, overlap_area, merge_radius, tiles, quadrants, overlap_method, flash_args... = args
     side, bin_width = parse(Int, side), parse(Int, bin_width)
@@ -87,6 +92,7 @@ function run_frames(args)
     rotation = parse(Int, rotation)
     quadrant_filter = parse.(Int, split(quadrants, ','))
     flash_fit = overlap_method == "profile" ? read_flash_fit(flash_args) : nothing
+    dark_frame = use_dark_frame ? read!(stdin, Matrix{Float64}(undef, side, side)) : nothing
     fit = let basis = BASISData(basis_file; make_images=false)
         PrecomputedCentroidSpectrum(basis, (side, side);
             center, rotation, alpha=parse(Float64, alpha), reg=parse(Float64, reg), quadrant_filter)
@@ -105,12 +111,12 @@ function run_frames(args)
                 quadrant_histogram === nothing ? nothing : similar(histogram), regions, center) for spectrum in spectra]
 
     # Warm the worker before it advertises that a sender can submit a frame.
-    initial = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
+    initial = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram, dark_frame)
     write(stdout, UInt32(length(initial.E)), initial.E)
     flush(stdout)
     while !eof(stdin)
         read!(stdin, frame)
-        result = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram)
+        result = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram, dark_frame)
         write(stdout, histogram, result.IE)
         if quadrant_histogram !== nothing
             write(stdout, quadrant_histogram)

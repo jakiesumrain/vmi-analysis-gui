@@ -870,6 +870,10 @@ Use these links to find a panel from its sidebar group.
   \item[Electron / Acquire]
     \emph{Live Electron Frame} shows the centroid histogram and energy spectrum
     for each received frame and their running totals in the local workbench.
+    Under \emph{HGCM centroiding}, leave \emph{Dark frame} blank to estimate
+    one background level per frame. To subtract a fixed background pixel by
+    pixel, select a same-size \texttt{.npy} image from \emph{Dark Frame}.
+    This option requires HGCM.jl with fixed-background support (PR~\#15).
     Choose the pBASEX quadrants under \emph{Detector geometry and energy
     calibration}. The selection applies after rotation to both spectra.
     In \emph{Plot display}, choose \emph{Show only selected pBASEX quadrants in
