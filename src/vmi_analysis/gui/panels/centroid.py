@@ -76,6 +76,7 @@ FIELDS = [
     ("hgcm", "hgcm_subpixels", "int", "Subpixel subdivisions"),
     ("hgcm", "hgcm_saturation", "float", "Saturation level (ADU, blank = off)"),
     ("hgcm", "hgcm_gradient_warm_start", "bool", "Gradient warm start"),
+    ("hgcm", "hgcm_split_min_rms_gain", "float", "Split minimum RMS gain (ADU, blank = off)"),
     ("processing", "enable_parallel", "bool", "Parallel processing"),
     ("processing", "num_cores", "int", "CPU cores"),
     ("processing", "enable_dark_subtraction", "bool", "Dark subtraction"),
@@ -109,7 +110,8 @@ ADVANCED_KEYS = {
 }
 PICASSO_KEYS = ADVANCED_KEYS | {"box_size", "min_net_gradient"}
 PROFILE_KEYS = {"hgcm_profile", "hgcm_profile_dataset", "hgcm_min_amplitude", "hgcm_min_separation",
-                "hgcm_fit_passes", "hgcm_subpixels", "hgcm_saturation", "hgcm_gradient_warm_start"}
+                "hgcm_fit_passes", "hgcm_subpixels", "hgcm_saturation", "hgcm_gradient_warm_start",
+                "hgcm_split_min_rms_gain"}
 
 
 def _capture_outputs(job, line):
@@ -334,6 +336,9 @@ def build(jobs: JobManager) -> None:
                     wid.bind_visibility_from(method, "value", lambda value, target=target: value == target)
                 if key == "hgcm_repo" and not wid.value:
                     wid.value = settings_store().get("electron_live.hgcm_repo") or str(REPO_ROOT.parent / "HGCM.jl")
+                if key == "hgcm_split_min_rms_gain":
+                    wid.tooltip("Compare one profile with two for each fitted candidate. "
+                                "Accept two profiles only when the fit improves by at least this amount.")
                 if key == "enable_median_subtraction":
                     wid.bind_enabled_from(widgets[(section, "enable_dark_subtraction", "bool")], "value", not_)
                     wid.tooltip("Subtract the 3σ-clipped median of each frame.")
@@ -477,7 +482,8 @@ def _save(widgets) -> bool:
                 sec[key] = v or 0
             elif (v is None or v == "") and section == "energy_calibration":
                 sec[key] = None
-            elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation", "mask_center_x",
+            elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation",
+                                                   "hgcm_split_min_rms_gain", "mask_center_x",
                                                    "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS):
                 sec[key] = None
             else:

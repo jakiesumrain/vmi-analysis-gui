@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {"vmi_picasso": {
              "hgcm_merge_radius": 1.5, "hgcm_profile": "", "hgcm_profile_dataset": "profile",
              "hgcm_min_amplitude": 60.0, "hgcm_min_separation": 2.0, "hgcm_fit_passes": 3,
              "hgcm_subpixels": 4, "hgcm_saturation": None, "hgcm_gradient_warm_start": True,
+             "hgcm_split_min_rms_gain": None,
              "hgcm_tiles": 8},
     "processing": {"enable_parallel": True, "num_cores": 6, "frame_limit": 0,
                    "enable_dark_subtraction": False, "enable_median_subtraction": True,
@@ -129,6 +130,10 @@ def validate_settings(config, require_input=False):
                 or hgcm["hgcm_tiles"] < 1):
             raise ValueError("Enter a positive HGCM threshold, minimum area and strip count. "
                              "Overlap area must be at least the minimum area and merge radius must be nonnegative.")
+        split_gain = hgcm["hgcm_split_min_rms_gain"]
+        if (hgcm["hgcm_overlap_method"] == "profile" and split_gain is not None
+                and (isinstance(split_gain, bool) or not isinstance(split_gain, Real) or split_gain <= 0)):
+            raise ValueError("Enter a positive split minimum RMS gain or leave it blank to skip the pair test.")
     elif vmi["box_size"] < 3 or vmi["box_size"] % 2 != 1:
         raise ValueError("Box size must be an odd integer of at least 3")
     if vmi["histogram"]["resolution_factor"] < 1 or vmi["processing"]["num_cores"] < 1:

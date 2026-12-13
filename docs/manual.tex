@@ -1313,7 +1313,11 @@ PicassoSR is the default. On a local workbench, select \emph{HGCM} to use
 an HGCM.jl checkout with Julia 1.10 or newer. HGCM accepts UInt16 frames
 and uses its own threshold above background (ADU), minimum connected
 area, and overlap controls. Profile fitting uses the bundled template
-when the measured profile is blank. Dark subtraction uses the same
+when the measured profile is blank. Enter a positive \emph{Split minimum
+RMS gain} in ADU to compare one flash profile with two for each fitted
+candidate. A blank field skips the pair test. The command-line option
+is \code{-{}-hgcm-split-min-rms-gain} and requires an HGCM.jl checkout
+that supports \code{split\_min\_rms\_gain}. Dark subtraction uses the same
 precomputed \texttt{.npy} input as PicassoSR. The per-frame median option
 estimates one offset on each frame. HGCM currently accepts background
 subtraction with the flat-field and circular-mask options turned off.

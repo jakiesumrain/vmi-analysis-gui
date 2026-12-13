@@ -42,9 +42,18 @@ class HGCMCentroidingTests(unittest.TestCase):
             self.assertEqual(configured_output(parse_centroid_args(old_args).settings), str(root / "picasso"))
 
             vmi["backend"] = "hgcm"
+            self.assertNotIn("--hgcm-split-min-rms-gain", centroid_cli_args(settings))
+            for invalid_gain in (0, -1, float("inf")):
+                with self.subTest(split_min_rms_gain=invalid_gain):
+                    vmi["hgcm"]["hgcm_split_min_rms_gain"] = invalid_gain
+                    with self.assertRaisesRegex(ValueError, "RMS gain|hgcm_split_min_rms_gain"):
+                        centroid_cli_args(settings)
+            vmi["hgcm"]["hgcm_split_min_rms_gain"] = 4.0
             job = centroid_job(settings)
             self.assertEqual(job.extra["panel_form"]["vmi_picasso.backend"], "hgcm")
-            self.assertEqual(configured_output(parse_centroid_args(job.cmd[3:]).settings), str(root / "hgcm-output"))
+            parsed = parse_centroid_args(job.cmd[3:]).settings
+            self.assertEqual(configured_output(parsed), str(root / "hgcm-output"))
+            self.assertEqual(parsed["vmi_picasso"]["hgcm"]["hgcm_split_min_rms_gain"], 4.0)
             access = command_access(job.cmd, job.cwd)
             self.assertIn(repo.resolve(), access.reads)
             self.assertIn(profile.resolve(), access.reads)
@@ -54,7 +63,7 @@ class HGCMCentroidingTests(unittest.TestCase):
             approved, summary = _prepare_agent(None, {
                 "backend": "hgcm", "h5_dir": vmi["h5_dir"], "hgcm_repo": str(repo),
                 "hgcm_output_dir": vmi["hgcm"]["hgcm_output_dir"], "hgcm_profile": str(profile),
-                "reuse_checkpoint": True,
+                "hgcm_split_min_rms_gain": 4.0, "reuse_checkpoint": True,
             })
             self.assertEqual(approved.cmd, job.cmd)
             self.assertEqual(summary["Centroiding backend"], "HGCM (Julia)")

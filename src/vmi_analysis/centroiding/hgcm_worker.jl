@@ -2,11 +2,17 @@
 using HGCM
 
 function read_flash_fit(args)
-    amplitude, separation, passes, saturation, subpixels, warm_start = args
+    amplitude, separation, passes, saturation, subpixels, warm_start, split_gain = args
     width, height = Int(read(stdin, UInt32)), Int(read(stdin, UInt32))
     profile = read!(stdin, Matrix{Float64}(undef, width, height))
     options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
                passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
+    split_min_rms_gain = parse(Float64, split_gain)
+    if isfinite(split_min_rms_gain)
+        :split_min_rms_gain in fieldnames(FlashFit) ||
+            error("The one-versus-two profile fit requires an HGCM.jl checkout with split_min_rms_gain (f7fbacf or newer).")
+        options = (; options..., split_min_rms_gain)
+    end
     gradient_warm_start = parse(Bool, warm_start)
     if :gradient_warm_start in fieldnames(FlashFit)
         return FlashFit(profile; options..., gradient_warm_start=gradient_warm_start)
@@ -21,7 +27,7 @@ function main(args)
     threshold, merge_radius = parse.(Float64, args[[3, 6]])
     min_area, overlap_area, tiles = parse.(Int, args[[4, 5, 7]])
     method, background_mode = Symbol.(args[8:9])
-    fit = method === :profile ? read_flash_fit(args[10:15]) : nothing
+    fit = method === :profile ? read_flash_fit(args[10:16]) : nothing
     dark = if background_mode === :dark
         isdefined(HGCM, :CorrectedFrame) || error("Dark subtraction requires HGCM.jl PR #15 or newer.")
         read!(stdin, Matrix{Float64}(undef, columns, rows))

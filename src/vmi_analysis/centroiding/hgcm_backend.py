@@ -116,9 +116,11 @@ def open_worker(vmi, shape, dark_frame, automatic_background, log_dir):
                       int(settings["hgcm_overlap_area"]), settings["hgcm_merge_radius"],
                       int(settings["hgcm_tiles"]), method, background))]
     if profile is not None:
+        split_gain = settings["hgcm_split_min_rms_gain"]
         cmd.extend(map(str, (profile.min_amplitude, profile.min_separation, profile.passes,
                              profile.saturation if profile.saturation is not None else "Inf",
-                             profile.subpixels, str(profile.gradient_warm_start).lower())))
+                             profile.subpixels, str(profile.gradient_warm_start).lower(),
+                             split_gain if split_gain is not None else "Inf")))
     with TemporaryFile(dir=log_dir) as log, subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=_julia_environment(),
     ) as process:
