@@ -72,7 +72,7 @@ async page => {
   check(status(s, 'GMD map') === 'queued', 'New work respects lowered limit');
   await stop('Accumulate', 'Fast Accumulate', 'Accumulate');
   check(status(await state(), 'GMD map') === 'queued', 'Limit one waits for the last running job');
-  await stop('Centroiding', 'Picasso Centroiding', 'Centroiding');
+  await stop('Centroiding', 'Centroiding', 'Centroiding');
   await waitState(s => status(s, 'GMD map') === 'running');
   await stop('GMD Map', 'GMD Map', 'GMD map');
   await page.getByText('idle', {exact: true}).waitFor();

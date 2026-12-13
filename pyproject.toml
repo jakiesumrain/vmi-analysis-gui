@@ -47,6 +47,7 @@ namespaces = false
 [tool.setuptools.package-data]
 "vmi_analysis" = ["pes_julia_bridge.jl", "live_electron_bridge.jl", "shot_yields.jl", "data/hgcm-flash-profile-187p75_ele.h5", "agent_skills/*/SKILL.md", "agent_skills/*/references/*.md", "agent_skills/*/scripts/*.py"]
 "vmi_analysis.gui.assets" = ["*.css", "*.html", "*.js", "*.svg"]
+"vmi_analysis.centroiding" = ["hgcm_worker.jl"]
 
 [[tool.uv.index]]
 url = "https://mirrors.aliyun.com/pypi/simple/"

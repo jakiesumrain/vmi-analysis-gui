@@ -157,6 +157,8 @@ def _message(fig, axis_number, text):
 
 def tuning_figure(path):
     meta, arrays = load_plot_data(path)
+    if meta.get("backend") == "hgcm":
+        return _hgcm_tuning_figure(meta, arrays)
     frame = arrays["frame"]
     precision = (arrays["lpx"] + arrays["lpy"]) / 2
     fig = make_subplots(rows=2, cols=2, horizontal_spacing=.12, vertical_spacing=.12,
@@ -179,6 +181,30 @@ def tuning_figure(path):
     _histogram(fig, precision, meta["bins_precision"], "Precision (pixels)", 2, 2, SERIES_COLORS[1],
                np.median(precision) if precision.size else None)
     return _style(fig, f"Tuning check · frame {meta['frame_index']} · {escape(meta['fitting_method'].upper())}")
+
+
+def _hgcm_tuning_figure(meta, arrays):
+    from vmi_analysis.centroiding.hgcm_backend import METHODS
+
+    frame = arrays["frame"]
+    weight, area = arrays["hgcm_weight_adu"], arrays["hgcm_group_area"]
+    methods = np.asarray(METHODS)[arrays["hgcm_method"]]
+    fig = make_subplots(rows=2, cols=2, horizontal_spacing=.12, vertical_spacing=.12,
+                        subplot_titles=(f"Corrected frame · {meta['n_events']} localizations",
+                                        "Detection weight", "Group area", "Detection method"))
+    fig.add_trace(_heatmap(frame), row=1, col=1)
+    fig.add_trace(go.Scattergl(x=arrays["x"], y=arrays["y"], mode="markers", text=methods,
+                               customdata=np.column_stack([weight, area]),
+                               marker={"symbol": "circle-open", "color": "red", "size": 10},
+                               hovertemplate="%{text}<br>X: %{x:.3f} px<br>Y: %{y:.3f} px"
+                                             "<br>Weight: %{customdata[0]:.6g} ADU"
+                                             "<br>Group area: %{customdata[1]} px<extra></extra>"), row=1, col=1)
+    _image_axes(fig, frame, 1, 1, "x")
+    _histogram(fig, weight, meta["bins"], "Detection weight (ADU)", 1, 2, SERIES_COLORS[0])
+    _histogram(fig, area, meta["bins"], "Group area (pixels)", 2, 1, SERIES_COLORS[2])
+    fig.add_trace(go.Bar(x=METHODS, y=[np.count_nonzero(methods == name) for name in METHODS]), row=2, col=2)
+    fig.update_yaxes(title_text="Count", row=2, col=2)
+    return _style(fig, f"Tuning check · frame {meta['frame_index']} · HGCM")
 
 
 def summary_figure(path):
@@ -214,9 +240,12 @@ def summary_figure(path):
     fig.update_yaxes(title_text="Intensity (arb. units)", row=2, col=1)
     fig.update_xaxes(visible=False, row=2, col=2)
     fig.update_yaxes(visible=False, row=2, col=2)
+    detector = ([f"HGCM threshold: {meta['hgcm_threshold']:g} ADU", f"Overlap area: {meta['hgcm_overlap_area']} pixels"]
+                if meta.get("backend") == "hgcm"
+                else [f"Box size: {meta['box_size']} pixels", f"Min net gradient: {meta['min_net_gradient']}"])
     lines = [f"Frames: {meta['n_frames']:,}", f"Events: {meta['n_events']:,}",
              f"Events/frame: {meta['n_events'] / max(meta['n_frames'], 1):.1f}",
-             f"Box size: {meta['box_size']} pixels", f"Min net gradient: {meta['min_net_gradient']}",
+             *detector,
              f"α: {meta['alpha'] if meta.get('alpha') is not None else 'uncalibrated'}",
              *(f"{label}: {'on' if meta.get(key) else 'off'}" for key, label in (
                  ("dark_subtraction", "Dark subtraction"), ("flat_field", "Flat field"), ("circular_mask", "Circular mask")))]

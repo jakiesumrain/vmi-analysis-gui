@@ -111,6 +111,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         source, points = companions[0]
     snapshot = centroid_settings()
     vmi = snapshot["vmi_picasso"]
+    vmi["backend"] = "picasso"
     pattern = vmi["h5_pattern"]
     validate_h5_pattern(pattern)
     vmi["processing"]["tuning_only"] = False

@@ -21,7 +21,7 @@ The table describes the registered actions in the current application. The Agent
 | Movie | `movie` | Prepare a frame preview or export. |
 | Dark Frame | `dark_frame` | Prepare a mean or median dark frame. |
 | Accumulate | `accumulate` | Prepare image accumulation. |
-| Centroiding | `centroiding` | Prepare localization and spectrum processing, including the Abel center, quadrant, and symmetry settings. |
+| Centroiding | `centroiding` | Prepare PicassoSR or local HGCM localization and spectrum processing, including the Abel center, quadrant, and symmetry settings. |
 | Binning | `binning` | Prepare GMD-weighted binning. |
 | Trig Calibration | `trig_calibration_fit` | Review and fit a selected ring from the panel's **Ask Agent** control. Inspect the fit before choosing **Accept ring** in the panel. |
 | Circularize | `circularize`, `circularize_checkpoint` | Correct an image, or export measured or circularized centroids with a shot roster and an integer histogram. |

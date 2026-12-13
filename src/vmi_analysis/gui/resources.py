@@ -134,6 +134,14 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         write(directory / f"dark_{method}_info.txt")
     elif module == "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch":
         read(value("--h5-dir"))
+        if value("--backend") == "hgcm":
+            read(value("--hgcm-repo"))
+            if value("--hgcm-overlap-method", "profile") == "profile":
+                profile = value("--hgcm-profile")
+                if not profile:
+                    from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE
+                    profile = str(DEFAULT_FLASH_PROFILE)
+                read(profile)
         if "--dark-subtraction" in args:
             read(value("--dark-file"), centroid_dir())
         if "--flat-field" in args:
