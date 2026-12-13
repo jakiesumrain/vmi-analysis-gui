@@ -1,5 +1,7 @@
 """Panel: Picasso centroiding with saved fields and explicit CLI inputs."""
 
+from importlib.resources import files
+import json
 from math import isfinite
 import os
 import sys
@@ -32,6 +34,7 @@ from .common import (JobView, REPO_ROOT, action_bar, adopt_agent_form, field_gri
 
 CENTROID_DIR = REPO_ROOT / "centroiding"
 JOB_NAME = "Centroiding"
+_APPLY_SPECTRUM_AXES = (files("vmi_analysis.gui.assets") / "centroid_spectrum_axes.js").read_text(encoding="utf-8")
 TUNING_FILES = {"tuning_plot": TUNING_PNG, "tuning_data": TUNING_DATA}
 BATCH_FILES = {"raw_image": RAW_IMAGE, "summary_plot": SUMMARY_PNG, "summary_data": SUMMARY_DATA}
 ABEL_FILES = {"abel_image": ABEL_IMAGE, "spectrum_csv": SPECTRUM_CSV}
@@ -633,8 +636,9 @@ def _interactive_plot(figure, *, tuning=False):
             except ValueError as exc:
                 ui.notify(str(exc), type="warning")
                 return
-            plot.run_plot_method("relayout", {f"{axis}.{key}": value
-                                            for axis, options in settings.items() for key, value in options.items()})
+            for axis, options in settings.items():
+                plot.figure["layout"][axis].update(options)
+            ui.run_javascript(f"({_APPLY_SPECTRUM_AXES})(getElement({plot.id}), {json.dumps(settings)})")
 
         try:
             for axis, options in axis_layout().items():

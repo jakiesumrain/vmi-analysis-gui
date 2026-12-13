@@ -101,10 +101,38 @@ async page => {
         'Tooltip shows counts rather than log(counts)');
   check(await summary.evaluate(g => g._fullLayout.xaxis3.title.text.includes('eV') &&
         g._fullLayout.yaxis3.title.text === 'Intensity (arb. units)'), 'Calibrated spectrum units are retained');
+
+  // Applying a range also changes where Plotly resets after interactive zoom.
+  await page.getByText('Summary spectrum plot axes', {exact: true}).click();
+  const [xMax, yMax] = await summary.evaluate(g => [
+    g._fullLayout.xaxis3.range[1] === 5 ? 6 : 5,
+    g._fullLayout.yaxis3.range[1] === 100 ? 120 : 100,
+  ]);
+  for (const [field, value] of [['x min', 0], ['x max', xMax], ['y min', 0], ['y max', yMax]]) {
+    await page.getByRole('spinbutton', {name: `Spectrum ${field} (-1 = auto)`, exact: true}).fill(String(value));
+  }
+  const spectrum = summary.locator('.draglayer .x3y3 .nsewdrag');
+  const expectSpectrum = () => page.waitForFunction(({xMax, yMax}) => {
+    const {xaxis3, yaxis3} = document.querySelectorAll('.js-plotly-plot')[1]._fullLayout;
+    return xaxis3.range[0] === 0 && xaxis3.range[1] === xMax &&
+           yaxis3.range[0] === 0 && yaxis3.range[1] === yMax;
+  }, {xMax, yMax});
+  await page.getByRole('button', {name: 'Apply spectrum axes'}).click();
+  await expectSpectrum();
+  await spectrum.scrollIntoViewIfNeeded();
+  const view = await spectrum.boundingBox();
+  await page.mouse.move(view.x + view.width * .2, view.y + view.height * .2);
+  await page.mouse.down();
+  await page.mouse.move(view.x + view.width * .7, view.y + view.height * .8, {steps: 10});
+  await page.mouse.up();
+  await page.waitForFunction(max => document.querySelectorAll('.js-plotly-plot')[1]._fullLayout.xaxis3.range[1] < max, xMax);
+  await spectrum.dblclick();
+  await expectSpectrum();
+
   await page.mouse.move(20, 20);
   await tuning.screenshot({path: '.cache/vmi-analysis/centroid_plotly_preview/tuning_preview.png'});
   await summary.screenshot({path: '.cache/vmi-analysis/centroid_plotly_preview/summary_preview.png'});
   check(errors.length === 0, `No JavaScript exceptions: ${errors.join('; ')}`);
   return {passed: true, hoverCounts: hovered.count,
-          checks: ['both figures', 'eight colormaps on all three images', 'histogram zoom/pan/reset', 'image aspect/orientation', 'original-count hover', 'spectrum units', 'summary layout']};
+          checks: ['both figures', 'eight colormaps on all three images', 'histogram zoom/pan/reset', 'image aspect/orientation', 'original-count hover', 'spectrum units and applied reset range', 'summary layout']};
 }
