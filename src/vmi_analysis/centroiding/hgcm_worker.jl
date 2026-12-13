@@ -1,23 +1,27 @@
 # Raw UInt16 frames and numeric spot records use little-endian detector order.
 using HGCM
 
+function read_flash_fit(args)
+    amplitude, separation, passes, saturation, subpixels, warm_start = args
+    width, height = Int(read(stdin, UInt32)), Int(read(stdin, UInt32))
+    profile = read!(stdin, Matrix{Float64}(undef, width, height))
+    options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
+               passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
+    gradient_warm_start = parse(Bool, warm_start)
+    if :gradient_warm_start in fieldnames(FlashFit)
+        return FlashFit(profile; options..., gradient_warm_start=gradient_warm_start)
+    end
+    gradient_warm_start && error("Gradient warm start requires an HGCM.jl checkout with PR #10 (7526bd0).")
+    return FlashFit(profile; options...)
+end
+
 function main(args)
     ENDIAN_BOM == 0x04030201 || error("HGCM requires a little-endian Julia host.")
     columns, rows = parse.(Int, args[1:2])
     threshold, merge_radius = parse.(Float64, args[[3, 6]])
     min_area, overlap_area, tiles = parse.(Int, args[[4, 5, 7]])
     method, background_mode = Symbol.(args[8:9])
-    fit = if method === :profile
-        amplitude, separation, saturation = parse.(Float64, args[[10, 11, 13]])
-        passes, subpixels = parse.(Int, args[[12, 14]])
-        warm_start = parse(Bool, args[15])
-        width, height = Int(read(stdin, UInt32)), Int(read(stdin, UInt32))
-        profile = read!(stdin, Matrix{Float64}(undef, width, height))
-        FlashFit(profile; min_amplitude=amplitude, min_separation=separation, passes,
-                 saturation, subpixels, gradient_warm_start=warm_start)
-    else
-        nothing
-    end
+    fit = method === :profile ? read_flash_fit(args[10:15]) : nothing
     dark = if background_mode === :dark
         isdefined(HGCM, :CorrectedFrame) || error("Dark subtraction requires HGCM.jl PR #15 or newer.")
         read!(stdin, Matrix{Float64}(undef, columns, rows))
