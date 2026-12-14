@@ -2772,15 +2772,19 @@ run. The Agent can read these shift settings and the counts from the report.
 \label{sec:tof-electron-covariance}
 
 Open \emph{TOF--Electron Covariance} in \emph{Ion}, just below
-\emph{Ion--Electron Shot Pairing}. The panel runs on a local server.
+\emph{Ion--Electron Shot Pairing}. Both shared modes use the native Linux
+LUNA executable on the service account's PATH. Save shared runs in your
+workspace.
 Choose the ion and electron scan roots. Each root must contain a matching
 set of delay positions. Enter the position at zero delay and, if needed,
 limit the number of positions to process. The scan matches frames by hardware
 timestamp at each delay. Enter the GMD2 shift in ion frame numbers.
 
 Choose the TOF range, bin width, and LUNA count source. Set the electron
-energy range and bin width, and choose Julia pBASEX or PyAbel. For Julia
-pBASEX, supply the basis and checkout. For either backend, set the detector
+energy range and bin width, and choose PyAbel or Julia pBASEX. Shared servers
+default to PyAbel. For Julia pBASEX, supply the basis. Select the checkout on a
+local workbench. In shared mode, the administrator configures the checkout.
+For either backend, set the detector
 center, energy calibration, rotation, and quadrants. Enter the 4d band and
 optional continuum sidebands used for the second covariance map. Each
 grid span must divide evenly by its bin width. Set the number of bootstrap

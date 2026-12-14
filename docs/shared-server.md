@@ -22,7 +22,7 @@ optional central flash recovery. Use the bundled profile or select a
 measured profile from your workspace or the read-only shared datasets.
 HGCM and Julia pBASEX are available when the administrator
 [configures Julia](#configure-managed-julia-for-offline-panels).
-Live Electron and TOF–Electron Covariance run in the local workbench.
+Live Electron runs in the local workbench.
 
 1. Run the app under a dedicated Linux service account. Give that account
    read access to the shared data and write access to the workspace directory.
@@ -150,8 +150,17 @@ links the configured checkout. Jobs use the prepared depot offline and
 the sandbox mounts the managed directory read-only. Users
 can choose a measured flash profile or a pBASEX basis from their own
 workspace or the shared datasets. Centroiding offers HGCM, Electron Delay
-Scan offers HGCM and Julia pBASEX, and PES → PBASEX uses the same managed
-pBASEX project. PicassoSR and PyAbel remain the defaults.
+Scan and TOF–Electron Covariance offer HGCM and Julia pBASEX, and PES →
+PBASEX uses the same managed pBASEX project. PicassoSR and PyAbel remain
+the defaults.
+
+## Run TOF–Electron Covariance
+
+Install native Linux `tpx3dump` on the service account's `PATH` in either
+shared mode. Choose matching ion and electron scan roots from the account
+workspace or shared datasets. Save the covariance run in the account
+workspace. PyAbel works with the Python environment. Select Julia pBASEX
+when the managed checkout is configured and supply an HDF5 basis.
 
 ## Enable Live TPX3 on the acquisition computer
 

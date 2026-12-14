@@ -226,9 +226,12 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
     elif module == "vmi_analysis.ion_momenta":
         read_collection(value("--input"))
         write(value("--output"))
-    elif module == "vmi_analysis.tof_energy_covariance":
+    elif module in ("vmi_analysis.shot_covariance", "vmi_analysis.tof_energy_covariance"):
         if len(args) >= 3 and args[0] in ("position", "recalculate"):
             read(args[1])
+            read(value("--camera-dir"))
+            read(value("--checkpoint-cache"))
+            read(value("--managed-pbasex"))
             write(args[2])
     elif module == "vmi_analysis.ion_gated_electron_spectra":
         for flag in ("--archive", "--read-file"):

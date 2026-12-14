@@ -59,8 +59,8 @@ class ShotPairs:
     timelines: tuple[SlotTimeline, ...] = ()
 
 
-def ion_frames(folder):
-    paths = frame_order(input_files(folder))
+def ion_frames(folder, *, inputs=None):
+    paths = frame_order(input_files(folder) if inputs is None else inputs)
     if paths is None:
         raise ValueError("Ion files need acquisition frame numbers.")
     numbers = np.array([int(FRAME_SUFFIX.search(path.stem)[1]) for path in paths], dtype=np.int64)
@@ -146,11 +146,12 @@ def _match_clocks(ion_wall, ion_time, camera_wall, camera_time):
     return i, c, residual, ion_slots, camera_slots + shift
 
 
-def pair_shots(ion_folder, camera_paths, *, shift, shift_by=FRAME_NUMBER, meta_key="raw/meta", data_key="raw/data"):
+def pair_shots(ion_folder, camera_paths, *, shift, shift_by=FRAME_NUMBER, meta_key="raw/meta", data_key="raw/data",
+               ion_inputs=None):
     """Align acquisition timelines and identify the complete ion, camera, and GMD2 triples."""
     if shift_by not in SHIFT_METHODS:
         raise ValueError("Count the GMD2 shift by ion frame number or saved ion row.")
-    paths, numbers = ion_frames(ion_folder)
+    paths, numbers = ion_frames(ion_folder, inputs=ion_inputs)
     timing = [read_frame_timing(path) for path in paths]
     wall = np.array([row[0] for row in timing], dtype=np.int64)
     ticks = np.array([row[1] for row in timing])

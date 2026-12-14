@@ -21,6 +21,20 @@ GENERATED_DIR = Path(os.environ.get("VMI_CACHE_DIR", WORKSPACE_ROOT / ".cache" /
 STORAGE_DIR = WORKSPACE_ROOT / ".nicegui"
 
 
+def read_scope(*, roots=(), paths=()):
+    """Resolve referenced files within the roots or exact inputs supplied by the launcher."""
+    roots = tuple(map(Path, roots))
+    paths = frozenset(map(Path, paths))
+
+    def resolve(path):
+        path = Path(path).resolve()
+        if path not in paths and not any(path.is_relative_to(root) for root in roots):
+            raise ValueError(f"The covariance input is outside the authorized files: {path}")
+        return path
+
+    return resolve
+
+
 def validate_distinct_output(output, inputs, *, cwd=None, output_label="output image"):
     """Resolve an output path and reject aliases of the named input files."""
     if not output:

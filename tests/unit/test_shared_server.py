@@ -79,21 +79,28 @@ class SharedServerTests(unittest.TestCase):
                         electron_live.build(manager)
                     selects = [element for element in client.elements.values() if isinstance(element, ui.select)]
                     backends = [element for element in selects if element.label == "Centroiding backend"]
-                    self.assertEqual([element.value for element in backends], ["picasso", "picasso"])
+                    self.assertEqual([element.value for element in backends], ["picasso"] * 4)
                     self.assertTrue(all(list(element.options) == ["picasso"] for element in backends))
-                    inversion, = (element for element in selects if element.label == "Inversion backend")
-                    self.assertEqual(inversion.value, "pyabel")
+                    inversions = [element for element in selects if element.label == "Inversion backend"]
+                    self.assertEqual([element.value for element in inversions], ["pyabel"] * 3)
                     self.assertNotIn("electron_delay_scan.centroid_backend", fields)
                     self.assertNotIn("electron_delay_scan.backend", fields)
                     self.assertNotIn("electron_delay_scan.pbasex_repo", fields)
                     self.assertFalse(any(key.startswith("centroid.hgcm.") for key in fields))
                     labels = [element.text for element in client.elements.values() if isinstance(element, ui.label)]
-                    self.assertEqual(labels.count("This covariance panel runs on a local server."), 2)
                     self.assertIn("Available in the local workbench.", labels)
                     operation, = centroid.agent_operations()
                     self.assertEqual(operation.description["parameters"]["backend"]["choices"], ["picasso"])
                     self.assertNotIn("hgcm_central_recovery", operation.description["parameters"])
-                    self.assertEqual(tof_energy_covariance.agent_operations(), ())
+                    if manual_only:
+                        self.assertEqual(tof_energy_covariance.agent_operations(), ())
+                    else:
+                        tof_operation, = tof_energy_covariance.agent_operations()
+                        parameters = tof_operation.description["parameters"]
+                        self.assertEqual(parameters["centroid_backend"]["choices"], ["picasso"])
+                        self.assertEqual(parameters["electron_backend"]["choices"], ["pyabel"])
+                        self.assertNotIn("repo", parameters)
+                        self.assertNotIn("wsl_executable", parameters)
                 finally:
                     client.delete()
 

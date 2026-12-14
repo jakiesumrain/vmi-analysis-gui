@@ -65,9 +65,9 @@ def _decode_segment(paths, raw_tdc, target, options, log):
 
 
 @contextmanager
-def decoded_position(folder, delay, output, options):
+def decoded_position(folder, delay, output, options, *, inputs=None):
     """Keep validated segment dumps available until the caller finishes reading them."""
-    inputs = frame_order(input_files(folder))
+    inputs = frame_order(input_files(folder) if inputs is None else inputs)
     if inputs is None:
         raise ValueError("LUNA verification requires frame numbers in the input filenames.")
     timing = [read_timing(path) for path in inputs]
@@ -95,8 +95,8 @@ def decoded_position(folder, delay, output, options):
         raise ValueError(f"{exc} See {log_file.name} in the run's logs folder.") from exc
 
 
-def decode(folder, delay, output, options):
-    with decoded_position(folder, delay, output, options) as (delay_mm, segments):
+def decode(folder, delay, output, options, *, inputs=None):
+    with decoded_position(folder, delay, output, options, **({"inputs": inputs} if inputs is not None else {})) as (delay_mm, segments):
         return arrivals_at_position(delay_mm, segments, options["source"])
 
 
