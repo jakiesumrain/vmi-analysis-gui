@@ -21,12 +21,12 @@ The table describes the registered actions in the current application. The Agent
 | Movie | `movie` | Prepare a frame preview or export. |
 | Dark Frame | `dark_frame` | Prepare a mean or median dark frame. |
 | Accumulate | `accumulate` | Prepare image accumulation. |
-| Centroiding | `centroiding` | Prepare PicassoSR or local HGCM localization and spectrum processing, including the Abel center, quadrant, and symmetry settings. |
+| Centroiding | `centroiding` | Prepare PicassoSR or HGCM localization and spectrum processing, including the Abel center, quadrant, and symmetry settings. Shared HGCM uses the administrator's configured checkout. |
 | Binning | `binning` | Prepare GMD-weighted binning. |
 | Trig Calibration | `trig_calibration_fit` | Review and fit a selected ring from the panel's **Ask Agent** control. Inspect the fit before choosing **Accept ring** in the panel. |
 | Circularize | `circularize`, `circularize_checkpoint` | Correct an image, or export measured or circularized centroids with a shot roster and an integer histogram. |
 | PES (PyAbel) | `pes`, `pes_fit`, `pes_shot_bootstrap` | Generate spectra and anisotropy from VMI images or a corrected checkpoint. Measure a uniform-grid bin, review a peak fit from **Ask Agent**, or bootstrap a completed checkpoint spectrum and optional fixed peak windows. |
-| PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks, estimate yield and β errors, and check how those errors change with the shot-bootstrap block length. Uncertainties and diagnostics inherit the fit's quadrant selection. Requires a local Julia environment. |
+| PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks, estimate yield and β errors, and check how those errors change with the shot-bootstrap block length. Uncertainties and diagnostics inherit the fit's quadrant selection. Shared pBASEX uses the administrator's prepared Julia environment. |
 | TPX3 Dump | `tpx3_dump`, `tpx3_timewalk`, `tpx3_timewalk_calibration` | Prepare a LUNA dump, correct a dump or collection, or build or extend a master timewalk calibration from ordered recordings and optionally correct a separate target. |
 | TPX3 Dump (tune ion clustering) | `ion_clustering_sweep`, `ion_clustering_diagnostics` | Review a raw TOF gate and flash sample, run LUNA at several gaps, score pair replays, and compare paired-shot yield. Each diagnostic plot appears in its Agent workflow card. |
 | Ion TOF | `ion_tof`, `ion_tof_gate`, `ion_tof_fit` | Prepare spectra, GMD2 gating with optional per-shot weighting, and Gaussian fits. Inspect linked completed spectra and saved fits through registered measurements. |
@@ -44,8 +44,10 @@ or `central_recovery` to use central recovery. Recovery requires the raw-frame
 center, either saved in the GUI or supplied as `recovery_center_x` and
 `recovery_center_y`. Select a custom profile in Centroiding or pass it as
 `recovery_profile` in the proposal. On a shared server, use `/workspace`
-or `/datasets` paths. TOF–Electron Covariance uses the saved mode and shows
-it in the proposal. [Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
+or `/datasets` paths. TOF–Electron Covariance defaults to PicassoSR. Set
+`centroid_backend` to `hgcm` to use the HGCM settings saved in Centroiding.
+The proposal shows the selected backend and whether HGCM central recovery
+is enabled. [Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
 
 `circularize_checkpoint` takes a raw Centroiding checkpoint path or a completed
 Centroiding job ID. It requires the histogram shape, center, and both output

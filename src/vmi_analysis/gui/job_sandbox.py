@@ -14,7 +14,7 @@ SYSTEM_RUNTIME = (
 PACKAGE = Path(__file__).absolute().parents[1]
 
 
-def panel_command(command, cwd, workspace, datasets, analysis):
+def panel_command(command, cwd, workspace, datasets, analysis, *, julia_root=None):
     """Launch using the host's tools with a private mount namespace."""
     if sys.platform != "linux" or not (sandbox := which("bwrap")):
         raise OSError("Shared panel jobs require Bubblewrap (bwrap) on the Linux server.")
@@ -57,6 +57,8 @@ def panel_command(command, cwd, workspace, datasets, analysis):
             mount_runtime(path)
     if binary := which("tpx3dump"):
         mount_runtime(binary, "/run/vmi-tools/tpx3dump")
+    if julia_root is not None:
+        mount_runtime(julia_root)
     args.extend(("--setenv", "PATH", "/run/vmi-tools:/usr/local/bin:/usr/bin:/bin"))
     args.extend((
         "--ro-bind", str(datasets), str(datasets),

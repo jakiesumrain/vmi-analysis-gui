@@ -1,6 +1,7 @@
 """Panel: Picasso centroiding with saved fields and explicit CLI inputs."""
 
 from importlib.resources import files
+from copy import deepcopy
 import json
 from math import isfinite
 import os
@@ -12,7 +13,7 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
+    ABEL_CENTER_KEYS, HGCM_RECOVERY_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
     centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
     validate_checkpoint_filename, validate_settings,
 )
@@ -89,6 +90,10 @@ FIELDS = [
     ("hgcm", "hgcm_saturation", "float", "Saturation level (ADU, blank = off)"),
     ("hgcm", "hgcm_gradient_warm_start", "bool", "Gradient warm start"),
     ("hgcm", "hgcm_split_min_rms_gain", "float", "Split minimum RMS gain (ADU, blank = off)"),
+    ("hgcm", "hgcm_central_recovery", "bool", "Central flash recovery (experimental)"),
+    ("hgcm", "hgcm_recovery_center_x", "float", "Recovery center X (zero-based column)"),
+    ("hgcm", "hgcm_recovery_center_y", "float", "Recovery center Y (zero-based row)"),
+    ("hgcm", "hgcm_recovery_radius", "float", "Recovery radius (pixels)"),
     ("processing", "enable_parallel", "bool", "Parallel processing"),
     ("processing", "num_cores", "int", "CPU cores"),
     ("processing", "enable_dark_subtraction", "bool", "Dark subtraction"),
@@ -139,24 +144,78 @@ def _artifacts(job):
     return ("checkpoint", *BATCH_FILES, *(key for key in ABEL_FILES if key in job.extra.get("generated_abel", ())))
 
 
-def inherited_picasso_mode():
+def centroid_backend_choices():
+    choices = {"picasso": "PicassoSR"}
+    if shared.julia_backend_available("hgcm"):
+        choices["hgcm"] = "HGCM (Julia)"
+    return choices
+
+
+def scan_centroid_backend_field(save):
+    backend = ui.select(centroid_backend_choices(), label="Centroiding backend", value="picasso") \
+        .classes("w-full").props("outlined dense")
+    if not shared.julia_backend_available("hgcm"):
+        backend.disable()
+    else:
+        save(backend, "centroid_backend")
+    store = shared.settings_store()
     key = storage_key("vmi_picasso", "picasso_mode")
-    store = settings_store()
     store.setdefault(key, "standard")
-    return ui.label().classes("vmi-caption").bind_text_from(
-        store, key, lambda mode: f"Electron centroiding · {PICASSO_MODES[mode]}")
+    ui.label().classes("vmi-caption").bind_text_from(store, key, lambda mode: PICASSO_MODES[mode]) \
+        .bind_visibility_from(backend, "value", lambda value: value == "picasso")
+    if shared.julia_backend_available("hgcm"):
+        recovery_key = storage_key("hgcm", "hgcm_central_recovery")
+        store.setdefault(recovery_key, False)
+        ui.label().classes("vmi-caption").bind_text_from(
+            store, recovery_key,
+            lambda enabled: f"Uses saved HGCM settings from Centroiding. Central flash recovery is "
+                            f"{'on' if enabled else 'off'}.",
+        ).bind_visibility_from(backend, "value", lambda value: value == "hgcm")
+    return backend
+
+
+def scan_centroid_metadata(vmi, backend):
+    if not isinstance(backend, str) or backend not in centroid_backend_choices():
+        raise ValueError("Choose a supported centroiding backend for this workbench.")
+    vmi["backend"] = backend
+    if backend == "hgcm":
+        metadata = {"centroid_backend": backend, "hgcm_central_recovery": vmi["hgcm"]["hgcm_central_recovery"]}
+        if shared.managed_checkout("hgcm"):
+            metadata["hgcm_runtime_id"] = shared.SERVER.julia.hgcm_id
+        return metadata
+    metadata = {"centroid_backend": backend, "picasso_mode": vmi["picasso_mode"]}
+    if central_recovery(vmi):
+        metadata["picasso_recovery"] = vmi["picasso_recovery"]
+    return metadata
+
+
+def centroid_result_label(metadata):
+    backend = metadata.get("centroid_backend")
+    if backend == "hgcm":
+        return "HGCM (Julia) · Central flash recovery on" if metadata.get("hgcm_central_recovery") else "HGCM (Julia)"
+    return PICASSO_MODES.get(metadata.get("picasso_mode"), "PicassoSR" if backend == "picasso" else "")
+
+
+def set_scan_centroid_destination(vmi, source, destination, checkpoint_stem):
+    vmi.update(h5_dir=str(source), output_dir=str(destination),
+               checkpoint_file=f"{checkpoint_stem}-{source.name}.h5")
+    if vmi["backend"] == "hgcm":
+        vmi["hgcm"]["hgcm_output_dir"] = str(destination)
 
 
 def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
     cwd = centroid_dir(CENTROID_DIR)
     vmi = snapshot["vmi_picasso"]
     processing = vmi["processing"]
+    managed = shared.managed_checkout("hgcm") if vmi["backend"] == "hgcm" else None
     if vmi["backend"] == "hgcm" and shared.SERVER:
-        raise ValueError("The HGCM backend is available in the local workbench.")
-    args = centroid_cli_args(snapshot)
+        if managed is None:
+            raise ValueError("HGCM requires a server-managed checkout in shared mode.")
+        snapshot = deepcopy(snapshot)
+        vmi = snapshot["vmi_picasso"]
+        vmi["hgcm"]["hgcm_repo"] = str(managed)
+    validate_settings(snapshot, require_input=True)
     destination = checked_path(_output_dir(snapshot, checkpoint_only=checkpoint_only), write=True)
-    if checkpoint_only:
-        args.append("--checkpoint-only")
     if destination.exists() and not destination.is_dir():
         raise ValueError("Choose an output directory.")
     inputs = [("HDF5 directory", vmi["h5_dir"]),
@@ -171,7 +230,11 @@ def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
         if hgcm["hgcm_repo"].strip():
             inputs.append(("HGCM checkout", hgcm_repo_path(cwd / Path(hgcm["hgcm_repo"]).expanduser())))
         if hgcm["hgcm_overlap_method"] == "profile":
-            inputs.append(("flash profile", input_file(cwd / profile_path(hgcm), HDF5_SUFFIXES, "flash profile")))
+            profile = cwd / profile_path(hgcm)
+            if managed and hgcm["hgcm_profile"].strip():
+                profile = checked_path(profile)
+                hgcm["hgcm_profile"] = str(profile)
+            inputs.append(("flash profile", input_file(profile, HDF5_SUFFIXES, "flash profile")))
     elif central_recovery(vmi):
         from vmi_analysis.centroiding.picasso_recovery import profile_path
         from vmi_analysis.pes_julia import HDF5_SUFFIXES, input_file
@@ -180,8 +243,13 @@ def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
         profile = profile_path(recovery)
         if recovery["recovery_profile"].strip():
             profile = checked_path(profile, cwd=cwd)
-            args = [f"--recovery-profile={profile}" if arg.startswith("--recovery-profile=") else arg for arg in args]
+            snapshot = deepcopy(snapshot)
+            vmi = snapshot["vmi_picasso"]
+            vmi["picasso_recovery"]["recovery_profile"] = str(profile)
         inputs.append(("flash profile", input_file(profile, HDF5_SUFFIXES, "flash profile")))
+    args = centroid_cli_args(snapshot)
+    if checkpoint_only:
+        args.append("--checkpoint-only")
     tuning = processing["tuning_only"]
     paths = TUNING_FILES if tuning else BATCH_FILES | ABEL_FILES
     extra = {key: str(validate_distinct_output(
@@ -200,6 +268,8 @@ def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
         extra["checkpoint"] = str(checkpoint)
     form = {f"{group}.{key}": _section(snapshot, group)[key] for group, key, _ in options()}
     extra.update(output_dir=str(destination), tuning_only=tuning, panel_form=form, generated_abel=set())
+    if managed:
+        extra["hgcm_runtime_id"] = shared.SERVER.julia.hgcm_id
     return Job(JOB_NAME, cwd=str(cwd), extra=extra, consume_output=_capture_outputs,
                cmd=[sys.executable, "-m",
                     "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch", *args])
@@ -209,7 +279,8 @@ def agent_operations():
     fields = {key: (kind, label) for _, key, kind, label in FIELDS}
     parameters = {}
     for group, key, default in options():
-        if key == "meta_column_gmd" or (shared.SERVER and group == "hgcm"):
+        if (key == "meta_column_gmd" or (group == "hgcm" and not shared.julia_backend_available("hgcm"))
+                or (shared.SERVER and key == "hgcm_repo")):
             continue  # Deprecated by the CLI.
         kind, label = fields.get(key, ("", key.replace("_", " ").capitalize()))
         choices = kind.removeprefix("select:").split(",") if kind.startswith("select:") else None
@@ -228,8 +299,11 @@ def agent_operations():
         parameters[key] = {"type": value_type, "description": label, "default": default}
         if choices:
             parameters[key]["choices"] = choices
-    if shared.SERVER:
-        parameters["backend"]["choices"] = ["picasso"]
+    parameters["backend"]["choices"] = list(centroid_backend_choices())
+    if shared.julia_backend_available("hgcm"):
+        parameters["hgcm_central_recovery"]["description"] += (
+            ". Suppress unresolved low-energy structure in the central image. Supply both recovery center coordinates."
+        )
     parameters["h5_pattern"]["description"] = "Filename-only glob in the HDF5 directory"
     parameters["h5_dir"]["description"] = "Required directory containing camera HDF5 files"
     parameters["output_dir"]["description"] = "Output directory. Defaults to centroiding/vmi_output in the workspace."
@@ -247,7 +321,7 @@ def agent_operations():
     }
     description = {
         "panel": JOB_NAME,
-        "summary": "Locate electron spots with PicassoSR or local HGCM. Use tuning_only for a single-frame check or run "
+        "summary": "Locate electron spots with PicassoSR or HGCM where configured. Use tuning_only for a single-frame check or run "
                    "a batch to produce a localization checkpoint, VMI image and optional Abel spectrum.",
         "parameters": parameters,
         "manual": JOB_NAME,
@@ -260,6 +334,8 @@ def _prepare_agent(_jobs, params):
     snapshot = load_settings()
     saved = centroid_settings()["vmi_picasso"]
     snapshot["vmi_picasso"].update(picasso_mode=saved["picasso_mode"], picasso_recovery=saved["picasso_recovery"])
+    if shared.managed_checkout("hgcm"):
+        snapshot["vmi_picasso"]["hgcm"].update(saved["hgcm"])
     for group, key, default in options():
         if key not in params:
             continue
@@ -284,7 +360,13 @@ def _prepare_agent(_jobs, params):
     validate_h5_pattern(vmi["h5_pattern"])
     if vmi["backend"] == "hgcm":
         hgcm = vmi["hgcm"]
-        hgcm["hgcm_repo"] = str(resolve_path(hgcm["hgcm_repo"]))
+        if shared.SERVER:
+            managed = shared.managed_checkout("hgcm")
+            if managed is None:
+                raise ValueError("HGCM requires a server-managed checkout in shared mode.")
+            hgcm["hgcm_repo"] = str(managed)
+        else:
+            hgcm["hgcm_repo"] = str(resolve_path(hgcm["hgcm_repo"]))
         if "hgcm_output_dir" in params or "output_dir" in params:
             path = hgcm["hgcm_output_dir"] if "hgcm_output_dir" in params else vmi["output_dir"]
             hgcm["hgcm_output_dir"] = str(resolve_path(path, write=True))
@@ -364,6 +446,8 @@ def build(jobs: JobManager) -> None:
             for section, key, kind, label in FIELDS:
                 if section != group or key == "backend" or (key in ADVANCED_KEYS) != advanced:
                     continue
+                if shared.SERVER and key == "hgcm_repo":
+                    continue
                 value = _section(doc, section).get(key, "")
                 widget = (ui.select(PICASSO_MODES, value=value, label=label).props("outlined dense")
                           if key == "picasso_mode" else _make_widget(kind, label, value))
@@ -380,6 +464,12 @@ def build(jobs: JobManager) -> None:
                 if key == "hgcm_split_min_rms_gain":
                     wid.tooltip("Compare one profile with two for each fitted candidate. "
                                 "Accept two profiles only when the fit improves by at least this amount.")
+                if key == "hgcm_central_recovery":
+                    wid.tooltip("Suppress unresolved low-energy structure by subtracting a smooth background "
+                                "and refitting near the center. Check the 2D image for a central hollow.")
+                if key in (*HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius"):
+                    wid.min = 0
+                    wid.bind_visibility_from(widgets["hgcm", "hgcm_central_recovery", "bool"], "value")
                 if key in (*RECOVERY_CENTER_KEYS, "recovery_radius", "recovery_min_amplitude", "recovery_min_separation"):
                     wid.min = 0
                 if key == "enable_median_subtraction":
@@ -419,13 +509,13 @@ def build(jobs: JobManager) -> None:
 
     section_toggle_props = 'header-class="vmi-section-toggle text-primary" expand-icon-class="text-primary"'
     with theme.panel_card():
-        choices = {"picasso": "PicassoSR"} if shared.SERVER else {"picasso": "PicassoSR", "hgcm": "HGCM (Julia)"}
-        backend = ui.select(choices, value="picasso" if shared.SERVER else doc["vmi_picasso"]["backend"],
+        choices = centroid_backend_choices()
+        backend = ui.select(choices, value=doc["vmi_picasso"]["backend"] if doc["vmi_picasso"]["backend"] in choices else "picasso",
                             label="Centroiding backend").classes("w-56").props("outlined dense")
-        if not shared.SERVER:
+        if "hgcm" in choices:
             persist(backend, storage_key("vmi_picasso", "backend"))
         widgets["vmi_picasso", "backend", "select:picasso,hgcm"] = backend
-        backend.set_visibility(not shared.SERVER)
+        backend.set_visibility("hgcm" in choices)
         render_fields("vmi_picasso", "Paths and detection")
         mode = widgets["vmi_picasso", "picasso_mode", "select:standard,central_recovery"]
         with ui.column().classes("w-full").bind_visibility_from(backend, "value", lambda value: value == "picasso"):
@@ -440,8 +530,11 @@ def build(jobs: JobManager) -> None:
         with ui.expansion("Advanced Options", icon="tune").classes("w-full").props(section_toggle_props) \
                 .bind_visibility_from(backend, "value", lambda value: value == "picasso"):
             render_fields("vmi_picasso", advanced=True)
-        with ui.column().classes("w-full").bind_visibility_from(backend, "value", lambda value: value == "hgcm"):
-            render_fields("hgcm", "HGCM detection")
+        if "hgcm" in choices:
+            with ui.column().classes("w-full").bind_visibility_from(backend, "value", lambda value: value == "hgcm"):
+                if shared.SERVER:
+                    ui.label("Uses the server-managed HGCM checkout.").classes("vmi-caption")
+                render_fields("hgcm", "HGCM detection")
         render_fields("processing", "Processing")
         render_fields("histogram", "Histogram")
         bind_abel_center_fields()
@@ -538,7 +631,7 @@ def _save(widgets) -> bool:
             elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation",
                                                    "hgcm_split_min_rms_gain", "mask_center_x",
                                                    "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS,
-                                                   *RECOVERY_CENTER_KEYS):
+                                                   *RECOVERY_CENTER_KEYS, *HGCM_RECOVERY_CENTER_KEYS):
                 sec[key] = None
             else:
                 sec[key] = (int(v or 0) if kind == "int"
@@ -546,6 +639,8 @@ def _save(widgets) -> bool:
         else:
             sec[key] = str(v)
     try:
+        if managed := shared.managed_checkout("hgcm"):
+            doc["vmi_picasso"]["hgcm"]["hgcm_repo"] = str(managed)
         validate_settings(doc)
     except ValueError as exc:
         ui.notify(str(exc), type="negative")

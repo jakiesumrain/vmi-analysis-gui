@@ -38,8 +38,16 @@ class ShotCovarianceTests(unittest.TestCase):
                 self.addCleanup(client.delete)
                 store = {}
                 with client, patch("vmi_analysis.gui.shared.settings_store", return_value=store):
+                    if tof_map:
+                        store["shot_covariance.centroid_backend"] = "hgcm"
                     panel.build(manager, tof_map=tof_map)
                     fields = {getattr(element, "label", None): element for element in client.elements.values()}
+                    centroid_backend = fields["Centroiding backend"]
+                    self.assertEqual(centroid_backend.value, "picasso")
+                    centroid_controls = fields[NUMBERS["box"][0]].parent_slot.parent.parent_slot.parent
+                    self.assertTrue(centroid_controls.visible)
+                    centroid_backend.value = "hgcm"
+                    self.assertFalse(centroid_controls.visible)
                     backend = fields["Inversion backend"]
                     basis = fields["pBASEX basis (.h5)"].parent_slot.parent
                     method = fields["PyAbel method"].parent_slot.parent

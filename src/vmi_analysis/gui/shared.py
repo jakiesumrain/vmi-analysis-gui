@@ -31,6 +31,7 @@ from starlette.datastructures import Headers
 from vmi_analysis.agent_history import AgentHistory
 from vmi_analysis.paths import WORKSPACE_ROOT, GENERATED_DIR
 from .workspace_io import WorkspaceFileResponse
+from .managed_julia import ManagedJulia
 
 COOKIE = 'vmi_session'
 MAX_SESSION_AGE = 12 * 3600
@@ -125,6 +126,7 @@ class SharedServer:
         root = Path(config['workspaces']).expanduser().resolve()
         if not self.datasets.is_dir() or root.is_relative_to(self.datasets) or self.datasets.is_relative_to(root):
             raise ValueError('Shared datasets and private workspace directories must be separate.')
+        self.julia = (ManagedJulia.load(config['julia'], protected=(root, self.datasets)) if 'julia' in config else None)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.accounts = {}
         self.sessions = {}
@@ -187,6 +189,15 @@ SESSION_TOKEN = ContextVar('vmi_session', default=None)
 
 def agent_enabled():
     return SERVER is None or not SERVER.manual_only
+
+
+def managed_checkout(package):
+    runtime = getattr(SERVER, "julia", None)
+    return getattr(runtime, package) if runtime else None
+
+
+def julia_backend_available(package):
+    return SERVER is None or managed_checkout(package) is not None
 
 
 def request_account(scope):

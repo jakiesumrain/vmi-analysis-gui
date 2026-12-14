@@ -588,6 +588,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
             if hgcm_signature is not None:
                 attrs.detection_backend = "hgcm"
                 attrs.hgcm_signature = hgcm_signature
+                if runtime_id := os.environ.get("VMI_MANAGED_JULIA_ID"):
+                    attrs.hgcm_runtime_id = runtime_id
                 attrs.hgcm_methods = ",".join(METHODS)
                 with open_worker(vmi_cfg, img_shape, dark_frame, ENABLE_MEDIAN_SUBTRACTION,
                                  Path(directory)) as worker:
@@ -920,7 +922,8 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
     ax1 = plt.subplot(2, 2, 1)
     detector_settings = (
         {"backend": "hgcm", "hgcm_threshold": vmi_cfg["hgcm"]["hgcm_threshold"],
-         "hgcm_overlap_area": vmi_cfg["hgcm"]["hgcm_overlap_area"]}
+         "hgcm_overlap_area": vmi_cfg["hgcm"]["hgcm_overlap_area"],
+         "hgcm_central_recovery": vmi_cfg["hgcm"]["hgcm_central_recovery"]}
         if USE_HGCM else {"box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT, **_recovery_metadata()}
     )
     save_plot_data(os.path.join(OUTPUT_DIR, SUMMARY_DATA), {
@@ -1154,6 +1157,7 @@ def export_hgcm_tuning(frame, frame_index, dark_frame):
     x, y, weight, area, method = hits.T
     save_plot_data(Path(OUTPUT_DIR) / TUNING_DATA, {
         "backend": "hgcm", "frame_index": frame_index, "n_events": len(hits), "bins": TUNING_BINS_PHOTONS,
+        "hgcm_central_recovery": vmi_cfg["hgcm"]["hgcm_central_recovery"],
     }, frame=corrected, x=x, y=y, hgcm_weight_adu=weight, hgcm_group_area=area, hgcm_method=method.astype(np.uint8))
     fig, axes = plt.subplots(1, 3, figsize=(15, 5), layout="constrained")
     axes[0].imshow(corrected, cmap="gray")
@@ -1181,6 +1185,8 @@ def main():
     if USE_HGCM:
         print(f"[Config] HGCM threshold: {vmi_cfg['hgcm']['hgcm_threshold']:g} ADU "
               f"({vmi_cfg['hgcm']['hgcm_overlap_method']})")
+        if vmi_cfg["hgcm"]["hgcm_central_recovery"]:
+            print("[Config] HGCM central flash recovery enabled")
     else:
         print(f"[Config] {PICASSO_LABEL} · BOX_SIZE={BOX_SIZE}, MIN_NET_GRADIENT={MIN_NET_GRADIENT}")
     print(f"[Config] Dark subtraction: {'ON' if ENABLE_DARK_SUBTRACTION else 'OFF'}")

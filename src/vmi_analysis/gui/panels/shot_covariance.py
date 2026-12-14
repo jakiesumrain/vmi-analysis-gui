@@ -25,7 +25,8 @@ from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
 from ..jobs import TERMINAL, Job, ResourceBusyError, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
-from .centroid import PICASSO_MODES, centroid_job, inherited_picasso_mode
+from .centroid import (centroid_job, centroid_result_label, scan_centroid_backend_field, scan_centroid_metadata,
+                       set_scan_centroid_destination)
 from .common import (JobView, action_bar, adopt_agent_form, bind_plot_range, check_grid, field_grid, file_url,
                      num_input, path_input, persist, plot_range_fields)
 from .electron_delay_scan import electron_positions
@@ -65,7 +66,7 @@ TOF_NUMBERS = {
     "map_tof_min": ("Ion TOF min (ns)", 8000), "map_tof_max": ("Ion TOF max (ns)", 11000),
     "map_tof_bin_width": ("Ion TOF bin width (ns)", 100),
 }
-SCAN_DEFAULTS = dict(pattern="*.h5", dataset="raw/data", electron_backend="pbasex", rotation=90,
+SCAN_DEFAULTS = dict(pattern="*.h5", dataset="raw/data", centroid_backend="picasso", electron_backend="pbasex", rotation=90,
                      abel_method="hansenlaw", symmetry_axis="none", subtract_background=False,
                      q0=True, q1=True, q2=True, q3=True)
 
@@ -109,6 +110,10 @@ def scan_job(values, *, tof_map=False):
     backend = values.get("electron_backend", "pbasex")
     if backend not in ELECTRON_BACKENDS:
         raise ValueError("Choose a supported electron inversion backend.")
+    snapshot = centroid_settings()
+    vmi = snapshot["vmi_picasso"]
+    detection = scan_centroid_metadata(vmi, values.get("centroid_backend", SCAN_DEFAULTS["centroid_backend"]))
+    picasso = vmi["backend"] == "picasso"
     paths = {}
     julia_inputs = ("basis", "repo") if backend == "pbasex" else ()
     for key in ("ion", "electron", "output", *julia_inputs):
@@ -120,6 +125,7 @@ def scan_job(values, *, tof_map=False):
     if paths["output"].exists() and not paths["output"].is_dir():
         raise ValueError("Choose a directory for the covariance results.")
     cfg = luna_settings(values)
+    cfg.update(detection)
     cfg.update(electron_backend=backend, subtract_background=boolean(values["subtract_background"]),
                rotation=integer(values["rotation"], "rotation"))
     if backend == "pbasex":
@@ -133,6 +139,8 @@ def scan_job(values, *, tof_map=False):
     if not any(cfg["quadrants"]):
         raise ValueError("Select at least one detector quadrant.")
     for key, (label, _) in (TOF_NUMBERS if tof_map else NUMBERS).items():
+        if key in ("box", "gradient") and not picasso:
+            continue
         if key == "reg" and backend == "pyabel":
             continue
         if key.startswith(("left_", "right_")) and not cfg["subtract_background"]:
@@ -145,14 +153,14 @@ def scan_job(values, *, tof_map=False):
         windows = windows_for(cfg) + energy_windows(cfg)
         if not 0 <= cfg["tof_min"] < cfg["tof_max"]:
             raise ValueError("Enter increasing ion TOF bounds in ns.")
-    if min(cfg["center_x"], cfg["center_y"], cfg.get("reg", 0), cfg["gradient"], cfg["limit"], cfg["seed"]) < 0:
+    if min(cfg["center_x"], cfg["center_y"], cfg.get("reg", 0), cfg.get("gradient", 0), cfg["limit"], cfg["seed"]) < 0:
         raise ValueError("Center, regularization, gradient, delay limit and seed must be nonnegative.")
     if cfg["rotation"] not in (0, 90, 180, 270) or cfg["alpha"] <= 0 or cfg["resolution"] < 1:
         raise ValueError("Choose a quarter-turn rotation and positive calibration and histogram resolution.")
     validate_energy_coverage(cfg, windows)
     if cfg["block"] < 1 or cfg["replicates"] < 0 or cfg["replicates"] == 1:
         raise ValueError("Use a positive block length and either zero or at least two bootstrap draws.")
-    if cfg["box"] < 3 or cfg["box"] % 2 == 0:
+    if picasso and (cfg["box"] < 3 or cfg["box"] % 2 == 0):
         raise ValueError("Use an odd centroid box size of at least 3 pixels.")
     pattern = values["pattern"]
     validate_h5_pattern(pattern)
@@ -168,20 +176,16 @@ def scan_job(values, *, tof_map=False):
     job.reads = [str(paths[k]) for k in ("ion", "electron", *julia_inputs)]
     job.writes = [str(output)]
     job.extra.update(output=str(output), settings=cfg)
-    snapshot = centroid_settings()
-    snapshot["vmi_picasso"]["backend"] = "picasso"
-    vmi = snapshot["vmi_picasso"]
-    cfg["picasso_mode"] = vmi["picasso_mode"]
-    if vmi["picasso_mode"] == "central_recovery":
-        cfg["picasso_recovery"] = vmi["picasso_recovery"]
     cfg["camera_meta"] = vmi["h5_meta"]
     if tof_map:
         job.extra["panel_form"] = {**values, **{key: cfg[key] for key in values.keys() & cfg.keys()},
                                    **{key: str(path) for key, path in paths.items()},
-                                   "pattern": cfg["camera_pattern"], "dataset": cfg["camera_dataset"]}
+                                   "pattern": cfg["camera_pattern"], "dataset": cfg["camera_dataset"],
+                                   "centroid_backend": cfg["centroid_backend"]}
     stem = Path(vmi["checkpoint_file"]).stem
-    vmi.update(box_size=cfg["box"], min_net_gradient=cfg["gradient"], h5_pattern=pattern,
-               h5_dataset=values["dataset"].strip())
+    if picasso:
+        vmi.update(box_size=cfg["box"], min_net_gradient=cfg["gradient"])
+    vmi.update(h5_pattern=pattern, h5_dataset=cfg["camera_dataset"])
     vmi["processing"].update(frame_limit=0, tuning_only=False)
     vmi["histogram"]["enable_abel"] = False
     vmi["gmd"]["enable_gmd_weighting"] = False
@@ -192,8 +196,7 @@ def scan_job(values, *, tof_map=False):
         destination = output / electron.name
         if tof_map:
             job.extra[f"covariance_map_{index}"] = str(destination / ARCHIVE)
-        vmi.update(h5_dir=str(electron), output_dir=str(destination),
-                   checkpoint_file=f"{stem}-{electron.name}.h5")
+        set_scan_centroid_destination(vmi, electron, destination, stem)
         centroid = centroid_job(snapshot, checkpoint_only=True)
         job.stages.append(Stage(f"{delay:g} mm · Centroid electrons",
                                 centroid.cmd + ["--checkpoint-cache", str(cache/electron.name)], centroid.cwd))
@@ -642,8 +645,8 @@ def render_results(output, rows, cfg):
     caption = (f"{ion_gate_label(cfg)} · {inversion_label(cfg)} · Low electrons {low[0]:g}–{low[1]:g} eV · "
                f"4d control {band[0]:g}–{band[1]:g} eV"
                + (" above local continuum" if cfg["subtract_background"] else " including continuum"))
-    if cfg.get("picasso_mode") in PICASSO_MODES:
-        caption += f" · {PICASSO_MODES[cfg['picasso_mode']]}"
+    if detection := centroid_result_label(cfg):
+        caption += f" · Electron centroiding · {detection}"
     electron_unit = "integrated" if cfg.get("electron_backend") == "pyabel" else "fitted"
     ui.label(f"{caption} · Covariance units are {ion_unit} × {electron_unit} electron yield.").classes("vmi-caption")
     sigma, interval = uncertainty_fields(cfg["replicates"], show_sigma=False, show_interval=True)
@@ -717,7 +720,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
 
     def save(control, key):
         inherited = f"shot_covariance.{key}"
-        if tof_map and key not in ENERGY_FIELDS and inherited in store:
+        if tof_map and key not in ENERGY_FIELDS and key != "centroid_backend" and inherited in store:
             control.value = store[inherited]
         fields[key] = persist(control, f"{settings_key}.{key}")
         return fields[key]
@@ -759,11 +762,12 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
                  "Electron and ion shots are matched by hardware timestamps.").classes("vmi-caption")
         options_form(save, default_source="clusters")
         theme.form_section("Electron centroiding")
-        inherited_picasso_mode()
+        centroid_backend = scan_centroid_backend_field(save)
         with field_grid():
             save(ui.input("Camera HDF5 pattern", value=SCAN_DEFAULTS["pattern"]).props("outlined dense"), "pattern")
             save(ui.input("Frame dataset", value=SCAN_DEFAULTS["dataset"]).props("outlined dense"), "dataset")
-        numbers("box", "gradient")
+        with ui.column().classes("w-full").bind_visibility_from(centroid_backend, "value", lambda value: value == "picasso"):
+            numbers("box", "gradient")
         ui.label("Other detection settings come from Centroiding. Matching checkpoints in the output "
                  "directory are reused.").classes("vmi-caption")
         theme.form_section("Electron inversion")

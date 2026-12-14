@@ -143,7 +143,7 @@ def analysis_options(mode, *, alpha=None, resolution=1, rotation=0, regularizati
 
 
 def julia_executable():
-    binary = which("julia")
+    binary = os.environ.get("VMI_MANAGED_JULIA_EXE") or which("julia")
     if not binary:
         raise ValueError("Install Julia 1.10 or newer and add julia to the server's PATH.")
     return binary
@@ -163,15 +163,19 @@ def pbasex_repo_path(path):
     return repo
 
 
-def _linked_repo(environment):
+def _linked_repo(environment, *, project_files=None):
+    project_file, manifest_file = (project_files if project_files is not None else
+                                  (environment / "Project.toml", environment / "Manifest.toml"))
+    if manifest_file is None:
+        return None
     try:
-        project = tomllib.loads((environment / "Project.toml").read_text(encoding="utf-8"))
-        manifest = tomllib.loads((environment / "Manifest.toml").read_text(encoding="utf-8"))
-        entries = manifest["deps"]["PBASEX"]
+        project = tomllib.loads(project_file.read_text(encoding="utf-8"))
+        manifest = tomllib.loads(manifest_file.read_text(encoding="utf-8"))
+        entries = manifest.get("deps", manifest)["PBASEX"]
         if project["deps"]["PBASEX"] == PBASEX_UUID and len(entries) == 1:
             entry = entries[0]
             if entry["uuid"] == PBASEX_UUID:
-                return (environment / entry["path"]).resolve()
+                return (manifest_file.parent / entry["path"]).resolve()
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
     return None
@@ -181,10 +185,41 @@ def _julia_environment():
     return {**os.environ, "JULIA_LOAD_PATH": os.pathsep.join(("@", "@stdlib"))}
 
 
+def julia_flags():
+    flags = ["--startup-file=no"]
+    if os.environ.get("VMI_MANAGED_JULIA_EXE"):
+        flags.append("--compiled-modules=existing")
+    return flags
+
+
+def julia_project_files(binary, environment, *, env=None):
+    """Ask the configured Julia loader which project and lockfile it will use."""
+    # Base.active_manifest was added in Julia 1.13. Use its underlying loader
+    # function on 1.11 and 1.12 as well, including its explicit manifest override.
+    expression = ('project = Base.active_project(); '
+                  'manifest = isdefined(Base, :active_manifest) ? Base.active_manifest() : '
+                  'Base.project_file_manifest_path(project); '
+                  'print(project, "\\0", something(manifest, ""))')
+    try:
+        result = subprocess.run([binary, "--startup-file=no", f"--project={environment}", "-e", expression],
+                                env={**_julia_environment(), **(env or {})}, check=True,
+                                capture_output=True, encoding="utf-8", timeout=30)
+        project, manifest = result.stdout.split("\0")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Could not resolve the active Julia project at {environment}.") from exc
+    return Path(project), Path(manifest) if manifest else None
+
+
 def julia_runtime(repo=None, *, setup_output=None):
     binary = julia_executable()
     legacy = GENERATED_DIR / "pbasex-julia"
     repo = pbasex_repo_path(repo if repo is not None else _linked_repo(legacy))
+    if os.environ.get("VMI_MANAGED_JULIA_EXE"):
+        configured = os.environ.get("VMI_MANAGED_PBASEX_PROJECT")
+        project = Path(configured) if configured else None
+        if project is None or _linked_repo(project, project_files=julia_project_files(binary, project)) != repo:
+            raise ValueError("The server-managed Julia project does not link this pBASEX checkout.")
+        return binary, project
     dependency_file = repo / "Project.toml"
     dependency_declarations = dependency_file.read_bytes()
 
@@ -225,8 +260,21 @@ def input_file(path, suffixes, label):
     return path
 
 
+def _validate_shot_geometry(source, resolution, image_shape):
+    with h5py.File(source, "r") as checkpoint:
+        geometry = checkpoint.get("geometry")
+        if not isinstance(geometry, h5py.Group) or not isclose(geometry.attrs.get("resolution_factor", 0), resolution):
+            raise ValueError("The checkpoint resolution does not match the saved fit settings.")
+        if image_shape is not None:
+            y_edges, x_edges = geometry.get("y_edges"), geometry.get("x_edges")
+            if (any(not isinstance(edges, h5py.Dataset) or edges.ndim != 1 for edges in (y_edges, x_edges))
+                    or (len(y_edges) - 1, len(x_edges) - 1) != tuple(image_shape)):
+                raise ValueError("The checkpoint must match the count image's histogram shape.")
+
+
 def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
-        fit_record_digest=None, block_diagnostics=False, quadrants=None, brightest_center=False, **settings):
+        fit_record_digest=None, block_diagnostics=False, quadrants=None, brightest_center=False,
+        expected_image_shape=None, **settings):
     if block_diagnostics and (mode != "shots" or not fit_record):
         raise ValueError("Block-length diagnostics require a shot checkpoint and a fitted peak record.")
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
@@ -259,12 +307,9 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
         extra_inputs.append(("fitted peak record", fit_record))
     options = analysis_options(mode, quadrants=quadrants, **settings)
     source = input_file(source, INPUT_SUFFIXES[mode], MODES[mode].lower())
-    if mode == "shots" and archived_inversion is not None:
-        resolution = _number(settings["resolution"], "Bins per detector pixel", strict=True)
-        with h5py.File(source, "r") as checkpoint:
-            geometry = checkpoint.get("geometry")
-            if geometry is None or not isclose(geometry.attrs.get("resolution_factor", 0), resolution):
-                raise ValueError("The checkpoint resolution does not match the saved fit settings.")
+    if mode == "shots" and (archived_inversion is not None or expected_image_shape is not None):
+        resolution = _number(settings.get("resolution", 1), "Bins per detector pixel", strict=True)
+        _validate_shot_geometry(source, resolution, expected_image_shape)
     basis = input_file(basis, HDF5_SUFFIXES, "pBASEX basis")
     output = validate_distinct_output(output, [("source", source), ("basis", basis), *extra_inputs],
                                       output_label="results CSV")
@@ -309,7 +354,7 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
             quadrant_filter = parse_quadrants(options["quadrants"])
             arguments.append(",".join(str(int(selected)) for selected in quadrant_filter))
         script = Path(__file__).with_name("pes_julia_bridge.jl")
-        subprocess.run([binary, "--startup-file=no", f"--project={environment}", str(script),
+        subprocess.run([binary, *julia_flags(), f"--project={environment}", str(script),
                         *map(str, arguments)], env=_julia_environment(), check=True)
         pending.replace(output)
     print(f"Results saved to {output}")
@@ -327,6 +372,8 @@ def main():
                         help="Use the brightest pixel if no spectrum center is supplied")
     parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
     parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-image-shape", nargs=2, type=int, metavar=("ROWS", "COLUMNS"),
+                        help="Require a shot checkpoint with the histogram shape of the fitted count image")
     parser.add_argument("--block-diagnostics", action="store_true",
                         help="Measure shot-yield autocorrelation and bootstrap sensitivity to block length")
     parser.add_argument("--output", required=True)

@@ -226,6 +226,7 @@ class JuliaPESBridgeTests(unittest.TestCase):
         alternate_basis = root / "alternate-basis.h5"
         alternate_basis.touch()
         with (patch.object(panel, "julia_executable", return_value="julia"),
+              patch.object(h5py, "File", side_effect=AssertionError("Checkpoint opened during job preparation")),
               patch.object(shared, "generated_dir", return_value=root)):
             job, review = registry.prepare(jobs, panel.ERROR_OPERATION, {"fit_archive": str(archive)})
             shot_job, _ = registry.prepare(jobs, panel.ERROR_OPERATION, {
@@ -240,6 +241,8 @@ class JuliaPESBridgeTests(unittest.TestCase):
         self.assertEqual(shot_job.cmd[5], str(alternate_basis))
         self.assertEqual(shot_job.reads[1], str(alternate_basis))
         self.assertEqual(shot_job.extra["quadrants"], "ul,ll")
+        shape_flag = shot_job.cmd.index("--expected-image-shape")
+        self.assertEqual(shot_job.cmd[shape_flag + 1:shape_flag + 5], ["2", "3", "--resolution", "2"])
         self.assertEqual(jobs.jobs(), [])
 
         client = Client(ui.page("/_test_pbasex_fit_quadrants"))
@@ -270,7 +273,10 @@ class JuliaPESBridgeTests(unittest.TestCase):
             with patch("sys.argv", argv):
                 pes_julia.main()
             pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, alpha=.25)
-            pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, fit_record_digest=digest)
+            pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, fit_record_digest=digest,
+                          expected_image_shape=(2, 3))
+            with self.assertRaisesRegex(ValueError, "checkpoint must match.*histogram shape"):
+                pes_julia.run("shots", shots, self.basis, self.output, fit_record=archive, expected_image_shape=(3, 2))
             with self.assertRaisesRegex(ValueError, "--quadrants conflicts"):
                 pes_julia.run("counts", counts, self.basis, self.output, fit_record=archive, quadrants="ur")
             with self.assertRaisesRegex(ValueError, "--alpha conflicts"):

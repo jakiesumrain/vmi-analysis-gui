@@ -17,6 +17,13 @@ selects the person's workspace.
 
 ## Set up the Linux host
 
+Shared-server Centroiding defaults to PicassoSR, including access to its
+optional central flash recovery. Use the bundled profile or select a
+measured profile from your workspace or the read-only shared datasets.
+HGCM and Julia pBASEX are available when the administrator
+[configures Julia](#configure-managed-julia-for-offline-panels).
+Live Electron and TOF–Electron Covariance run in the local workbench.
+
 1. Run the app under a dedicated Linux service account. Give that account
    read access to the shared data and write access to the workspace directory.
    Keep the shared data read-only at the filesystem level as well.
@@ -30,8 +37,9 @@ selects the person's workspace.
    shared data and workspace roots. Put the Linux LUNA executable on the
    service account's `PATH`.
 
-   From the checkout, run `uv sync`. Run the following command once per
-   VMI account to generate a password hash:
+   The current x86-64 Linux lockfile requires glibc 2.34 or later for the
+   PyQt6 wheels. From the checkout, run `uv sync`. To generate a password
+   hash, run the following command once per VMI account.
 
    ```sh
    uv run python -m vmi_analysis.gui.shared
@@ -95,6 +103,55 @@ Restrict SSH to authorized users on your LAN or private VPN. For accounts that
 only need the browser, ask the SSH administrator to restrict forwarding to
 this port and disable shell access. See the OpenSSH
 [server configuration manual](https://man.openbsd.org/sshd_config#PermitOpen).
+
+## Configure managed Julia for offline panels
+
+Sandboxed and manual-only shared modes accept the same optional `julia`
+object in the shared-server JSON. This example enables both packages.
+The executable, depot, checkouts, and project are paths relative to the
+managed root.
+
+```json
+"julia": {
+  "root": "/opt/vmi-julia",
+  "executable": "julia/bin/julia",
+  "depot": "depot",
+  "hgcm_checkout": "HGCM.jl",
+  "pbasex_checkout": "PBASEX-Julia",
+  "pbasex_project": "pbasex-project"
+}
+```
+
+Use Julia 1.11 or newer. As the administrator, install the runtime and
+check out the HGCM and PBASEX-Julia revisions you intend to run. Keep
+this separate from datasets and account workspaces. Give the service
+account read and execute access to the runtime and keep the managed
+directory writable only by the administrator. To offer only HGCM, omit
+both pBASEX keys. To offer only pBASEX, omit `hgcm_checkout`.
+
+Prepare the project and depot before starting the app. For example, once
+the directories and the source checkouts exist, run these commands as
+the administrator.
+
+```sh
+export JULIA_DEPOT_PATH="/opt/vmi-julia/depot:"
+/opt/vmi-julia/julia/bin/julia --startup-file=no --project=/opt/vmi-julia/HGCM.jl \
+  -e 'using Pkg; Pkg.instantiate(); using HGCM'
+/opt/vmi-julia/julia/bin/julia --startup-file=no --project=/opt/vmi-julia/pbasex-project \
+  -e 'using Pkg; Pkg.develop(path=ARGS[1]); Pkg.instantiate(); using PBASEX' \
+  /opt/vmi-julia/PBASEX-Julia
+```
+
+Keep the prepared project, lockfile, and depot with the release. Restart
+the app after updating the managed runtime. The app fingerprints the project
+and manifest selected by the configured Julia binary, including
+version-specific manifests. It verifies that the active pBASEX manifest
+links the configured checkout. Jobs use the prepared depot offline and
+the sandbox mounts the managed directory read-only. Users
+can choose a measured flash profile or a pBASEX basis from their own
+workspace or the shared datasets. Centroiding offers HGCM, Electron Delay
+Scan offers HGCM and Julia pBASEX, and PES → PBASEX uses the same managed
+pBASEX project. PicassoSR and PyAbel remain the defaults.
 
 ## Enable Live TPX3 on the acquisition computer
 

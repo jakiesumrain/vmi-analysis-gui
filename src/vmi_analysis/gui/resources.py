@@ -143,9 +143,7 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             read(value("--hgcm-repo"))
             if value("--hgcm-overlap-method", "profile") == "profile":
                 profile = value("--hgcm-profile")
-                if not profile:
-                    from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE
-                    profile = str(DEFAULT_FLASH_PROFILE)
+                # The bundled default is part of the installed, read-only runtime.
                 read(profile)
         if "--dark-subtraction" in args:
             read(value("--dark-file"), centroid_dir())

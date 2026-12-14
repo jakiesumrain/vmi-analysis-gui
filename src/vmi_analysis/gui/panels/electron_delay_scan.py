@@ -15,7 +15,7 @@ import numpy as np
 import plotly.graph_objects as go
 from pybaselines import Baseline
 
-from vmi_analysis.centroiding.options import (ABEL_CENTER_KEYS, PICASSO_MODES, QUADRANT_KEYS,
+from vmi_analysis.centroiding.options import (ABEL_CENTER_KEYS, QUADRANT_KEYS,
                                                RECOVERY_OUTPUT_SUBDIR, central_recovery, validate_abel_center)
 from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
@@ -33,7 +33,8 @@ from ..jobs import Job, ResourceBusyError, Stage, TERMINAL
 from ..plot_deck import capture_plot, powerpoint_button
 from ..settings import centroid_settings
 from .abel_quadrants import abel_quadrant_fields
-from .centroid import centroid_job, inherited_picasso_mode
+from .centroid import (centroid_job, centroid_result_label, scan_centroid_backend_field, scan_centroid_metadata,
+                       set_scan_centroid_destination)
 from .common import (JobView, action_bar, bind_plot_range, field_grid, file_url, num_input, path_input, persist,
                      plot_range_fields, relayout_axis)
 from .ion_delay_scan import positive_gmd2
@@ -67,7 +68,7 @@ def electron_positions(root):
 def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, center=None, rotation=None,
                       delay_limit=0, abel_method="hansenlaw", daun_nonnegative=False,
                       quadrants=QUADRANT_ORDER, symmetry_axis="none", backend="pyabel",
-                      basis=None, repo=None, regularization=0):
+                      basis=None, repo=None, regularization=0, centroid_backend="picasso"):
     validate_abel_center(center)
     quadrant_list = ",".join(quadrants)
     if backend not in INVERSION_BACKENDS:
@@ -80,14 +81,19 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         if daun_nonnegative and abel_method != "daun":
             raise ValueError("Nonnegative regularization is available only for Daun.")
     else:
-        if shared.SERVER:
-            raise ValueError("Julia pBASEX requires a local server.")
+        if not shared.julia_backend_available("pbasex"):
+            raise ValueError("Julia pBASEX requires a server-managed checkout in shared mode.")
         parse_quadrants(quadrant_list)
-        if not basis or not repo:
-            raise ValueError("Choose a pBASEX basis and the PBASEX-Julia checkout.")
+        if not basis:
+            raise ValueError("Choose a pBASEX basis.")
         basis = input_file(shared.checked_path(basis), HDF5_SUFFIXES, "pBASEX basis")
-        repo = pbasex_repo_path(shared.checked_path(repo))
-        julia_executable()
+        if managed := shared.managed_checkout("pbasex"):
+            repo = managed
+        else:
+            if not repo:
+                raise ValueError("Choose the PBASEX-Julia checkout.")
+            repo = pbasex_repo_path(shared.checked_path(repo))
+            julia_executable()
     delay_limit = number(0 if delay_limit is None else delay_limit)
     if delay_limit < 0 or delay_limit != int(delay_limit):
         raise ValueError("Enter a nonnegative whole number for the delay subfolder limit.")
@@ -112,7 +118,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         source, points = companions[0]
     snapshot = centroid_settings()
     vmi = snapshot["vmi_picasso"]
-    vmi["backend"] = "picasso"
+    detection = scan_centroid_metadata(vmi, centroid_backend)
     pattern = vmi["h5_pattern"]
     validate_h5_pattern(pattern)
     vmi["processing"]["tuning_only"] = False
@@ -125,7 +131,8 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
     if rotation is not None:
         vmi["histogram"]["abel_rotation_deg"] = rotation
     vmi["energy_calibration"]["alpha"] = alpha
-    vmi.update(box_size=box_size, min_net_gradient=gradient)
+    if centroid_backend == "picasso":
+        vmi.update(box_size=box_size, min_net_gradient=gradient)
     angle = vmi["histogram"]["abel_rotation_deg"]
     if not pyabel:
         # This panel calibrates per histogram pixel squared, so use unit resolution in the fit.
@@ -160,8 +167,7 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
         spectrum = destination / (SPECTRUM_CSV if pyabel else PBASEX_SPECTRUM)
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
-            vmi.update(h5_dir=str(path), output_dir=str(delay_folder),
-                       checkpoint_file=f"{checkpoint_stem}-{name}.h5")
+            set_scan_centroid_destination(vmi, path, delay_folder, checkpoint_stem)
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
             child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir)])
@@ -186,13 +192,13 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
                      results=results, alpha=alpha, axis_options=axis_options,
                      center=center, rotation=angle, checkpoint_dir=str(cache), backend=backend,
                      quadrants=list(quadrants))
-    job.extra["picasso_mode"] = vmi["picasso_mode"]
-    if vmi["picasso_mode"] == "central_recovery":
-        job.extra["picasso_recovery"] = vmi["picasso_recovery"]
+    job.extra.update(detection)
     if pyabel:
         job.extra.update(abel_method=abel_method, daun_nonnegative=daun_nonnegative, symmetry_axis=symmetry_axis)
     else:
         job.extra.update(basis=str(basis), repo=str(repo), regularization=julia_options["regularization"])
+        if shared.managed_checkout("pbasex"):
+            job.extra["pbasex_runtime_id"] = shared.SERVER.julia.pbasex_id
     return job
 
 
@@ -653,7 +659,7 @@ def render_results(settings):
     axis_options = settings.get("axis_options", {"x": {}, "y": {}})
     slides = []
     dataset_name = Path(settings.get("source") or settings["saved_directory"]).name
-    detection = PICASSO_MODES.get(settings.get("picasso_mode"), "")
+    detection = centroid_result_label(settings)
     if detection:
         ui.label(f"Electron centroiding · {detection}").classes("vmi-caption")
     slide_context = f"{dataset_name} · {detection}" if detection else dataset_name
@@ -734,8 +740,10 @@ def build(jobs):
                                     daun_nonnegative=method.value == "daun" and nonnegative.value,
                                     quadrants=[name for name, field in quadrant_fields.items() if field.value],
                                     symmetry_axis=symmetry_axis.value, backend=backend.value,
-                                    basis=basis.value.strip(), repo=repo.value.strip(),
-                                    regularization=regularization.value)
+                                    basis=basis.value.strip() if basis is not None else None,
+                                    repo=repo.value.strip() if repo is not None else None,
+                                    regularization=regularization.value if regularization is not None else 0,
+                                    centroid_backend=centroid_backend.value)
             with jobs.write_access([job.extra["output"]]):
                 save_scan_settings(job)
             view.attach(jobs.submit(job))
@@ -764,29 +772,39 @@ def build(jobs):
         source = save(path_input("Dataset root (one electron subfolder per delay)", browse="dir"), "input")
         output = save(path_input("Output directory", str(Path(shared.workspace_root()) / "electron-delay-scan"),
                                  browse="dir"), "output")
-        with field_grid(4):
+        with field_grid():
             delay_limit = save(num_input("Delay subfolder limit (0 = all)", 0, min=0, step=1), "delay_limit")
+            alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
+        theme.form_section("Electron centroiding")
+        centroid_backend = scan_centroid_backend_field(save)
+        with field_grid().bind_visibility_from(centroid_backend, "value", lambda value: value == "picasso"):
             box_size = save(num_input("Box size (odd)", 5, min=3, step=2), "box_size")
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
-            alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
-        inherited_picasso_mode()
         theme.form_section("Abel inversion")
-        choices = {"pyabel": "PyAbel"} if shared.SERVER else INVERSION_BACKENDS
-        backend = save(ui.select(choices, value="pyabel", label="Inversion backend")
-                       .classes("w-full").props("outlined dense"), "backend")
+        choices = INVERSION_BACKENDS if shared.julia_backend_available("pbasex") else {"pyabel": "PyAbel"}
+        backend = ui.select(choices, value="pyabel", label="Inversion backend").classes("w-full").props("outlined dense")
+        if "pbasex" not in choices:
+            backend.disable()
+        else:
+            save(backend, "backend")
         with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pyabel"):
             method = save(ui.select(ABEL_METHODS, value="hansenlaw", label="Abel method")
                           .props("outlined dense"), "abel_method")
             nonnegative = save(ui.checkbox("Nonnegative reconstruction"), "daun_nonnegative")
             nonnegative.bind_visibility_from(method, "value", lambda value: value == "daun")
-        sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
-        with field_grid(3).bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
-            basis = save(path_input("pBASEX basis (.h5)", store.get("pes_julia.basis", ""),
-                                    browse="file", filters=list(HDF5_SUFFIXES)), "pbasex_basis")
-            repo = save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
-                                   str(sibling) if sibling.is_dir() else ""), browse="dir"), "pbasex_repo")
-            regularization = save(num_input("pBASEX regularization", store.get("pes_julia.regularization", 0),
-                                           min=0, step="any"), "pbasex_regularization")
+        basis = repo = regularization = None
+        if "pbasex" in choices:
+            with field_grid(3).bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
+                basis = save(path_input("pBASEX basis (.h5)", store.get("pes_julia.basis", ""),
+                                        browse="file", filters=list(HDF5_SUFFIXES)), "pbasex_basis")
+                if shared.SERVER:
+                    ui.label("Uses the server-managed PBASEX-Julia checkout.").classes("vmi-caption")
+                else:
+                    sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
+                    repo = save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
+                                           str(sibling) if sibling.is_dir() else ""), browse="dir"), "pbasex_repo")
+                regularization = save(num_input("pBASEX regularization", store.get("pes_julia.regularization", 0),
+                                               min=0, step="any"), "pbasex_regularization")
         with field_grid(3):
             center_x = save(num_input("Abel center X (histogram px)", None, min=0, step="any"), "abel_center_x")
             center_y = save(num_input("Abel center Y (histogram px)", None, min=0, step="any"), "abel_center_y")
