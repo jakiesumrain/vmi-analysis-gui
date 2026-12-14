@@ -67,8 +67,12 @@ function read_flash_fit(input, args)
     profile = read!(input, Matrix{Float64}(undef, columns, rows))
     options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
                passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
+    fit_fields = fieldnames(FlashFit)
+    if :early_seed_cutoff in fit_fields
+        options = (; options..., early_seed_cutoff=true)
+    end
     gradient_warm_start = parse(Bool, warm_start)
-    if :gradient_warm_start in fieldnames(FlashFit)
+    if :gradient_warm_start in fit_fields
         return FlashFit(profile; options..., gradient_warm_start=gradient_warm_start)
     end
     gradient_warm_start && error("Gradient warm start requires an HGCM.jl checkout with PR #10 (7526bd0).")
