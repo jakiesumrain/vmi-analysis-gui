@@ -1,16 +1,20 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+from shutil import which
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from vmi_analysis.gui import shared
 from vmi_analysis.gui.jobs import Job, JobManager
+from vmi_analysis.gui.managed_julia import CENTROID_MODULE, PBASEX_MODULE
+from vmi_analysis.gui.panels import centroid, electron_delay_scan, electron_live, pes_julia, shot_covariance, tof_energy_covariance
+from vmi_analysis.gui.workflow import collect_fields
 
 
 class SharedServerTests(unittest.TestCase):
@@ -50,6 +54,191 @@ class SharedServerTests(unittest.TestCase):
         restored = shared.SharedServer(self.config)
         self.assertEqual(restored.accounts["alice"].settings["movie.interval"], 31)
         self.assertEqual(restored.accounts["bob"].settings["movie.interval"], 27)
+
+    def test_shared_forms_and_agent_use_only_available_centroiding_backends(self):
+        from nicegui import Client, ui
+
+        manager = Mock()
+        manager.jobs.return_value = []
+        for manual_only in (False, True):
+            with self.subTest(manual_only=manual_only), self.account(self.alice):
+                self.server.manual_only = manual_only
+                shared.settings_store().update({
+                    "centroid.vmi_picasso.backend": "hgcm",
+                    "electron_delay_scan.centroid_backend": "hgcm",
+                    "electron_delay_scan.backend": "pbasex",
+                })
+                client = Client(ui.page(f"/_test_shared_centroiding_{manual_only}"))
+                try:
+                    fields = {}
+                    with client, collect_fields(fields):
+                        centroid.build(manager)
+                        electron_delay_scan.build(manager)
+                        shot_covariance.build(manager)
+                        tof_energy_covariance.build(manager)
+                        electron_live.build(manager)
+                    selects = [element for element in client.elements.values() if isinstance(element, ui.select)]
+                    backends = [element for element in selects if element.label == "Centroiding backend"]
+                    self.assertEqual([element.value for element in backends], ["picasso", "picasso"])
+                    self.assertTrue(all(list(element.options) == ["picasso"] for element in backends))
+                    inversion, = (element for element in selects if element.label == "Inversion backend")
+                    self.assertEqual(inversion.value, "pyabel")
+                    self.assertNotIn("electron_delay_scan.centroid_backend", fields)
+                    self.assertNotIn("electron_delay_scan.backend", fields)
+                    self.assertNotIn("electron_delay_scan.pbasex_repo", fields)
+                    self.assertFalse(any(key.startswith("centroid.hgcm.") for key in fields))
+                    labels = [element.text for element in client.elements.values() if isinstance(element, ui.label)]
+                    self.assertEqual(labels.count("This covariance panel runs on a local server."), 2)
+                    self.assertIn("Available in the local workbench.", labels)
+                    operation, = centroid.agent_operations()
+                    self.assertEqual(operation.description["parameters"]["backend"]["choices"], ["picasso"])
+                    self.assertNotIn("hgcm_central_recovery", operation.description["parameters"])
+                    self.assertEqual(tof_energy_covariance.agent_operations(), ())
+                finally:
+                    client.delete()
+
+    def test_shared_scan_and_agent_guard_backend_and_recovery_paths(self):
+        from vmi_analysis.centroiding.options import load_settings, parse_centroid_args
+        from vmi_analysis.centroiding.picasso_recovery import DEFAULT_PROFILE
+
+        camera = self.datasets / "scan" / "185_ele"
+        camera.mkdir(parents=True)
+        (camera / "RAW-camera.h5").touch()
+        profile = self.datasets / "template.h5"
+        profile.write_bytes(DEFAULT_PROFILE.read_bytes())
+        foreign = self.bob.root / "template.h5"
+        foreign.write_bytes(DEFAULT_PROFILE.read_bytes())
+        manager = JobManager()
+        with self.account(self.alice), patch.object(manager, "_schedule_locked"):
+            output = self.alice.root / "runs"
+            shared.settings_store().update({
+                "centroid.vmi_picasso.picasso_mode": "central_recovery",
+                "centroid.picasso_recovery.recovery_center_x": 50,
+                "centroid.picasso_recovery.recovery_center_y": 50,
+                "centroid.picasso_recovery.recovery_profile": str(profile),
+            })
+            job = electron_delay_scan.electron_scan_job(camera.parent, output, 5, 300, .001)
+            manager.submit(job)
+            args = parse_centroid_args(job.stages[0].cmd[3:])
+            self.assertEqual(args.settings["vmi_picasso"]["picasso_mode"], "central_recovery")
+            self.assertEqual(job.extra["centroid_backend"], "picasso")
+            self.assertIn(profile, job._access.reads)
+            self.assertIn(camera, job._access.reads)
+            self.assertTrue(all(path.is_relative_to(output) for path in job._access.writes))
+
+            prepared, _ = centroid._prepare_agent(None, {"h5_dir": str(camera), "recovery_profile": ""})
+            manager.submit(prepared)
+            self.assertNotIn(Path(str(DEFAULT_PROFILE)).resolve(), prepared._access.reads)
+            self.assertTrue(prepared.extra["output_dir"].endswith("picasso-central-recovery"))
+            with self.assertRaises(shared.WorkspaceDenied):
+                centroid._prepare_agent(None, {"h5_dir": str(camera), "recovery_profile": str(foreign)})
+            with self.assertRaisesRegex(ValueError, "centroiding backend"):
+                electron_delay_scan.electron_scan_job(camera.parent, output, 5, 300, .001, centroid_backend="hgcm")
+            with self.assertRaisesRegex(ValueError, "server-managed checkout"):
+                electron_delay_scan.electron_scan_job(camera.parent, output, 5, 300, .001, backend="pbasex")
+            with self.assertRaisesRegex(ValueError, "server-managed checkout"):
+                settings = load_settings()
+                settings["vmi_picasso"]["backend"] = "hgcm"
+                centroid.centroid_job(settings)
+
+    def test_managed_julia_mount_and_checkout_paths_come_from_server_config(self):
+        from vmi_analysis.pes_julia import PBASEX_UUID
+        from vmi_analysis.live_electron import HGCM_UUID
+
+        root = self.root / "julia-runtime"
+        root.mkdir()
+        binary = root / "julia"
+        binary.write_text("fixture", encoding="utf-8")
+        binary.chmod(0o755)
+        (root / "depot").mkdir()
+        for name, uuid in (("HGCM", HGCM_UUID), ("PBASEX", PBASEX_UUID)):
+            repo = root / name
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / f"{name}.jl").touch()
+            (repo / "Project.toml").write_text(f'name = "{name}"\nuuid = "{uuid}"\n', encoding="utf-8")
+        project = root / "project"
+        project.mkdir()
+        (project / "Project.toml").write_text(f'[deps]\nPBASEX = "{PBASEX_UUID}"\n', encoding="utf-8")
+        (project / "Manifest.toml").write_text(
+            f'[[deps.PBASEX]]\npath = "../PBASEX"\nuuid = "{PBASEX_UUID}"\n', encoding="utf-8")
+        config = {
+            "root": str(root), "executable": "julia", "depot": "depot", "hgcm_checkout": "HGCM",
+            "pbasex_checkout": "PBASEX", "pbasex_project": "project",
+        }
+        self.server.julia = shared.ManagedJulia.load(config, protected=(self.datasets, self.alice.root))
+        with self.assertRaisesRegex(ValueError, "outside datasets"):
+            shared.ManagedJulia.load({**config, "root": str(self.datasets)}, protected=(self.datasets,))
+        with self.account(self.alice):
+            self.assertEqual(list(centroid.centroid_backend_choices()), ["picasso", "hgcm"])
+            self.assertNotIn("hgcm_repo", centroid.agent_operations()[0].description["parameters"])
+            self.assertNotIn("pbasex_repo", pes_julia.agent_operations()[0].description["parameters"])
+            self.assertEqual(pes_julia.resolve_pbasex_checkout(self.alice.root / "PBASEX", cwd=self.alice.root),
+                             root / "PBASEX")
+            for manual_only in (False, True):
+                self.server.manual_only = manual_only
+                manager = JobManager()
+                with patch.object(manager, "_schedule_locked"):
+                    cmd = [sys.executable, "-m", CENTROID_MODULE, "--backend=hgcm", f"--hgcm-repo={root / 'HGCM'}"]
+                    job = manager.submit(Job("managed HGCM", cmd))
+                    self.assertEqual(job.env["VMI_MANAGED_JULIA_EXE"], str(binary))
+                    self.assertEqual(job._managed_julia_root, root)
+                    self.assertEqual(job._shared_roots is None, manual_only)
+                    with self.assertRaisesRegex(shared.WorkspaceDenied, "server-managed"):
+                        manager.submit(Job("unexpected checkout", cmd[:-1] + [f"--hgcm-repo={self.alice.root}"]))
+                    with self.assertRaisesRegex(ValueError, "one --hgcm-repo"):
+                        manager.submit(Job("duplicate checkout", cmd + [cmd[-1]]))
+                    with self.assertRaises(shared.WorkspaceDenied):
+                        manager.submit(Job("runtime write", cmd, writes=[str(root / "HGCM" / "Project.toml")]))
+                    pbasex_cmd = [sys.executable, "-m", PBASEX_MODULE, "--pbasex-repo", str(root / "PBASEX")]
+                    pbasex_job = manager.submit(Job("managed pBASEX", pbasex_cmd))
+                    self.assertEqual(pbasex_job.env["VMI_MANAGED_PBASEX_PROJECT"], str(project))
+                    ordinary = manager.submit(Job("ordinary", [sys.executable, "-c", "pass"]))
+                    self.assertIsNone(ordinary._managed_julia_root)
+                    self.assertFalse(ordinary.env["VMI_MANAGED_JULIA_EXE"])
+
+    def _run_shared_recovery_scan(self, *, manual_only):
+        import h5py
+        import numpy as np
+
+        self.server.manual_only = manual_only
+        camera = self.datasets / "scan" / "185_ele"
+        camera.mkdir(parents=True)
+        y, x = np.mgrid[:109, :109]
+        image = 125 + 900 * np.exp(-((x - 33)**2 + (y - 54)**2) / 3)
+        image += 900 * np.exp(-((x - 64)**2 + (y - 54)**2) / 3)
+        with h5py.File(camera / "RAW-camera.h5", "w") as raw:
+            raw["raw/data"] = np.rint(image[None]).astype(np.uint16)
+        manager = JobManager()
+        with self.account(self.alice), patch.object(manager, "_schedule_locked"):
+            shared.settings_store().update({
+                "centroid.vmi_picasso.picasso_mode": "central_recovery",
+                "centroid.picasso_recovery.recovery_center_x": 54,
+                "centroid.picasso_recovery.recovery_center_y": 54,
+                "centroid.processing.enable_parallel": False,
+            })
+            job = electron_delay_scan.electron_scan_job(
+                camera.parent, self.alice.root / "runs", 5, 300, .001, center=(54, 54))
+            electron_delay_scan.save_scan_settings(job)
+            manager.submit(job)
+        stage, = job.stages
+        self.assertEqual(manager._run_cmd(job, stage.cmd, stage.cwd), 0, "\n".join(job.log))
+        self.assertFalse(any("Kept Standard PicassoSR results" in line for line in job.log), "\n".join(job.log))
+        with self.account(self.alice):
+            saved = electron_delay_scan.read_saved_scan(Path(job.extra["output"]))
+            self.assertEqual(saved["centroid_backend"], "picasso")
+            self.assertEqual(saved["picasso_mode"], "central_recovery")
+            spectrum = Path(saved["results"][0][2])
+            self.assertTrue(spectrum.is_file())
+            self.assertTrue((spectrum.parent / "vmi_2d_raw.npy").is_file())
+        with self.account(self.bob), self.assertRaises(shared.WorkspaceDenied):
+            shared.checked_path(spectrum)
+
+    def test_manual_only_shared_scan_runs_with_bundled_recovery_profile(self):
+        self._run_shared_recovery_scan(manual_only=True)
+
+    @unittest.skipUnless(sys.platform == "linux" and which("bwrap"), "Requires Linux and Bubblewrap")
+    def test_sandboxed_shared_scan_runs_with_bundled_recovery_profile(self):
+        self._run_shared_recovery_scan(manual_only=False)
 
     def test_traversal_other_user_and_shared_writes_are_rejected(self):
         with self.account(self.alice):

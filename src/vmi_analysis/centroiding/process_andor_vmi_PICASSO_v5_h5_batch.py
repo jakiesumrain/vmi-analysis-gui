@@ -588,6 +588,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
             if hgcm_signature is not None:
                 attrs.detection_backend = "hgcm"
                 attrs.hgcm_signature = hgcm_signature
+                if runtime_id := os.environ.get("VMI_MANAGED_JULIA_ID"):
+                    attrs.hgcm_runtime_id = runtime_id
                 attrs.hgcm_methods = ",".join(METHODS)
                 with open_worker(vmi_cfg, img_shape, dark_frame, ENABLE_MEDIAN_SUBTRACTION,
                                  Path(directory)) as worker:

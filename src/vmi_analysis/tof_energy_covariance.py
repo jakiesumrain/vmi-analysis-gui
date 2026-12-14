@@ -167,8 +167,9 @@ def run_position(folder, output, delay, settings):
                     settings_json=json.dumps(settings))
     if metadata["electron_backend"] == "pyabel":
         metadata["abel_method"] = settings.get("abel_method", "hansenlaw")
-    if "picasso_mode" in settings:
-        metadata["picasso_mode"] = settings["picasso_mode"]
+    for key in ("centroid_backend", "picasso_mode", "hgcm_central_recovery"):
+        if key in settings:
+            metadata[key] = settings[key]
     print(f"{delay:g} mm: {len(matched)}/{total} complete, usable shots "
           f"from {pairs.timing_count} ion–camera timestamp pairs. "
           f"Calculating {counts.shape[1]} × {electron.shape[1]} covariance cells.", flush=True)

@@ -143,7 +143,7 @@ def analysis_options(mode, *, alpha=None, resolution=1, rotation=0, regularizati
 
 
 def julia_executable():
-    binary = which("julia")
+    binary = os.environ.get("VMI_MANAGED_JULIA_EXE") or which("julia")
     if not binary:
         raise ValueError("Install Julia 1.10 or newer and add julia to the server's PATH.")
     return binary
@@ -181,10 +181,23 @@ def _julia_environment():
     return {**os.environ, "JULIA_LOAD_PATH": os.pathsep.join(("@", "@stdlib"))}
 
 
+def julia_flags():
+    flags = ["--startup-file=no"]
+    if os.environ.get("VMI_MANAGED_JULIA_EXE"):
+        flags.append("--compiled-modules=existing")
+    return flags
+
+
 def julia_runtime(repo=None, *, setup_output=None):
     binary = julia_executable()
     legacy = GENERATED_DIR / "pbasex-julia"
     repo = pbasex_repo_path(repo if repo is not None else _linked_repo(legacy))
+    if os.environ.get("VMI_MANAGED_JULIA_EXE"):
+        configured = os.environ.get("VMI_MANAGED_PBASEX_PROJECT")
+        project = Path(configured) if configured else None
+        if project is None or _linked_repo(project) != repo:
+            raise ValueError("The server-managed Julia project does not link this pBASEX checkout.")
+        return binary, project
     dependency_file = repo / "Project.toml"
     dependency_declarations = dependency_file.read_bytes()
 
@@ -309,7 +322,7 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
             quadrant_filter = parse_quadrants(options["quadrants"])
             arguments.append(",".join(str(int(selected)) for selected in quadrant_filter))
         script = Path(__file__).with_name("pes_julia_bridge.jl")
-        subprocess.run([binary, "--startup-file=no", f"--project={environment}", str(script),
+        subprocess.run([binary, *julia_flags(), f"--project={environment}", str(script),
                         *map(str, arguments)], env=_julia_environment(), check=True)
         pending.replace(output)
     print(f"Results saved to {output}")

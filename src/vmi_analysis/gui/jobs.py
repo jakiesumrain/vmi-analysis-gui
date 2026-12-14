@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from .resources import Access, canonical_path, job_access
 from . import shared
 from .job_sandbox import panel_command
+from .managed_julia import ENV_KEYS, command_checkout
 
 TERMINAL = {"done", "failed", "cancelled"}
 ACTIVE = {"queued", "running", "waiting"}
@@ -82,6 +83,7 @@ class Job:
     owner: str | None = None
     _launches_isolated_worker: bool = field(default=False, repr=False)
     _shared_roots: tuple[Path, Path, Path] | None = field(default=None, init=False, repr=False)
+    _managed_julia_root: Path | None = field(default=None, init=False, repr=False)
     checkpoint: Checkpoint | None = None
     _access: Access = field(default_factory=Access, repr=False)
     _proc: subprocess.Popen | None = field(default=None, repr=False)
@@ -114,6 +116,7 @@ class JobManager:
 
     def submit(self, job: Job) -> Job:
         account = shared.current_account()
+        managed_checkouts = set()
         if account:
             manual_only = shared.SERVER.manual_only
             if manual_only and (job._launches_isolated_worker or job.extra.get("agent_panel")):
@@ -132,14 +135,26 @@ class JobManager:
             if manual_only:
                 job.env.update(HOME=str(account.root), TMPDIR=str(account.root / '.cache'), PYTHONNOUSERSITE='1')
             commands = [stage.cmd for stage in job.stages] if job.stages is not None else [job.cmd]
+            job.env.update(dict.fromkeys(ENV_KEYS, ""))
             for command in commands:
                 if command is not None:
                     shared.check_command(command)
+                    if selection := command_checkout(command):
+                        package, path = selection
+                        checkout = shared.managed_checkout(package)
+                        if checkout is None or path != str(checkout):
+                            raise shared.WorkspaceDenied(f"Use the server-managed {package} checkout.")
+                        managed_checkouts.add(checkout)
+            if managed_checkouts:
+                runtime = shared.SERVER.julia
+                job.env.update(runtime.environment(managed_checkouts))
+                job._managed_julia_root = runtime.root
         access = job_access(job)
         if account:
             for path in access.reads:
-                shared.SERVER.path(account, path)
-                shared.SERVER.check_directory_entries(account, path)
+                if path not in managed_checkouts:
+                    shared.SERVER.path(account, path)
+                    shared.SERVER.check_directory_entries(account, path)
             for path in access.writes:
                 shared.SERVER.path(account, path, write=True)
                 shared.SERVER.check_directory_entries(account, path, write=True)
@@ -521,7 +536,8 @@ class JobManager:
         command = [str(c) for c in cmd]
         launch_cwd = cwd
         if job._shared_roots and not job._launches_isolated_worker:
-            command = panel_command(command, cwd, *job._shared_roots)
+            runtime = {"julia_root": job._managed_julia_root} if job._managed_julia_root else {}
+            command = panel_command(command, cwd, *job._shared_roots, **runtime)
             # Enter the requested working directory inside the namespace.
             launch_cwd = None
             kwargs["stdin"] = subprocess.DEVNULL

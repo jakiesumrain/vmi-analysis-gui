@@ -1323,6 +1323,11 @@ precomputed \texttt{.npy} input as PicassoSR. The per-frame median option
 estimates one offset on each frame. HGCM currently accepts background
 subtraction with the flat-field and circular-mask options turned off.
 
+In both shared-server modes, HGCM is available when the administrator
+has configured a managed checkout. Select HGCM in the same backend
+field. The server supplies the checkout, and the measured profile can
+come from your workspace or the shared datasets.
+
 \textbf{HGCM central flash recovery.} Use this experimental option to
 suppress unresolved low-energy structure around the center of the VMI
 image. It subtracts a smooth local background and refits flashes so that
@@ -2459,11 +2464,14 @@ that session. Export the peak table before closing the page.
 
 \subsubsection{Julia pBASEX}
 
-This local workflow uses Julia 1.10 or newer on the server's PATH.
-Select the folder that contains the local \emph{PBASEX-Julia checkout}.
-The first run prepares the Julia environment in the GUI cache and can
-download missing dependencies. Choose an existing HDF5 basis with the
-radial grid and Legendre orders for the inversion.
+On a local workbench, use Julia 1.10 or newer on the server's PATH and
+select the folder that contains the \emph{PBASEX-Julia checkout}. The
+first run prepares the Julia environment in the GUI cache and can
+download missing dependencies. In either shared-server mode, the
+administrator supplies the checkout and prepares its Julia environment
+before the workbench starts. Choose an existing HDF5 basis with the
+radial grid and Legendre orders for the inversion. In shared mode, choose
+the basis from your workspace or the shared datasets.
 
 \begin{enumerate}
   \item Select \code{image\_circularized\_counts.npy}. Enter the histogram
@@ -2779,9 +2787,12 @@ grid span must divide evenly by its bin width. Set the number of bootstrap
 draws and the block length in shots. Set the draw count to zero to skip
 uncertainty estimation.
 
-The scan uses the saved PicassoSR detection mode and recovery settings from
-the \hyperref[sec:centroiding]{Centroiding} panel. The result caption shows
-the detection mode alongside the inversion backend.
+Choose the \emph{Centroiding backend} under \emph{Electron centroiding}.
+The default is PicassoSR, which uses the saved PicassoSR detection mode.
+HGCM uses the saved settings from the \hyperref[sec:centroiding]{Centroiding}
+panel, including central flash recovery and its raw-frame center and
+radius. The result caption and saved map record the centroiding backend
+alongside the inversion backend.
 
 Select \emph{Run TOF covariance scan}. The scan reuses matching centroid
 checkpoints in the output directory. For each delay, it saves a

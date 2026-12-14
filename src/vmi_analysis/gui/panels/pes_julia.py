@@ -57,7 +57,7 @@ BLOCK_RESULT = "pes_julia_block_diagnostics"
 BLOCK_REPLICATES = 5000
 BLOCK_DIAGNOSTIC_PLOT_HEIGHT = 400
 DEFAULT_WINDOW_BATCH = 8
-LOCAL_MESSAGE = "Julia pBASEX requires a local server with a configured Julia environment."
+LOCAL_MESSAGE = "Ask the server administrator to configure a managed Julia pBASEX checkout."
 _PLOT_SCRIPT = (files("vmi_analysis.gui.assets") / "pes_julia.js").read_text(encoding="utf-8")
 _BOOTSTRAP = ("replicates", "confidence", "block_length", "seed", "window_batch")
 DEFAULT_FIT_BASELINE = "Linear"
@@ -67,9 +67,12 @@ def init_plots():
     ui.add_body_html(f"<script>{_PLOT_SCRIPT}</script>", shared=True)
 
 
-def _local():
-    if shared.SERVER:
+def resolve_pbasex_checkout(value, *, cwd):
+    if not shared.julia_backend_available("pbasex"):
         raise ValueError(LOCAL_MESSAGE)
+    if managed := shared.managed_checkout("pbasex"):
+        return managed
+    return pbasex_repo_path(_path(value, cwd=cwd, label="PBASEX-Julia checkout"))
 
 
 def _quadrant_description(quadrants):
@@ -98,7 +101,10 @@ def _job(name, module, arguments, reads, artifact, suffix, *, cwd):
 
 
 def _julia_job(name, mode, source, basis, repo, options, arguments, artifact, *, cwd, reads=()):
-    julia_executable()
+    if managed := shared.managed_checkout("pbasex"):
+        repo = managed
+    else:
+        julia_executable()
     args = [mode, source, basis, "--pbasex-repo", repo, *arguments]
     for key, value in options.items():
         if value is not None and key != "windows":
@@ -107,12 +113,11 @@ def _julia_job(name, mode, source, basis, repo, options, arguments, artifact, *,
 
 
 def spectrum_job(source, basis, pbasex_repo, **settings):
-    _local()
     cwd = shared.workspace_root()
+    repo = resolve_pbasex_checkout(pbasex_repo, cwd=cwd)
     options = analysis_options("counts", **settings)
     source = input_file(_path(source, cwd=cwd, label="integer count image"), (".npy",), "integer count image")
     basis = input_file(_path(basis, cwd=cwd, label="pBASEX basis"), HDF5_SUFFIXES, "pBASEX basis")
-    repo = pbasex_repo_path(_path(pbasex_repo, cwd=cwd, label="PBASEX-Julia checkout"))
     counts = np.load(source, mmap_mode="r", allow_pickle=False)
     if not isinstance(counts, np.ndarray) or counts.ndim != 2 or not counts.size or counts.dtype.kind not in "iu":
         raise ValueError("Choose a nonempty 2D integer count image.")
@@ -126,11 +131,14 @@ def spectrum_job(source, basis, pbasex_repo, **settings):
     job.extra["panel_form"] = {**{key: options[key] for key in _INVERSION}, "quadrants": options["quadrants"],
                                "counts": str(source),
                                "basis": str(basis), "pbasex_repo": str(repo)}
+    if shared.managed_checkout("pbasex"):
+        job.extra["panel_form"]["pbasex_runtime_id"] = shared.SERVER.julia.pbasex_id
     return job
 
 
 def peak_fit_job(parent, region, peaks=(), baseline="Constant", *, auto_profile="Gaussian", fit_archive=""):
-    _local()
+    if not shared.julia_backend_available("pbasex"):
+        raise ValueError(LOCAL_MESSAGE)
     spectrum = input_file(shared.checked_path(parent.extra[SPECTRUM]), (".csv",), "native spectrum")
     region, peaks, baseline = fit_settings(region, peaks, baseline, auto_profile=auto_profile)
     job = _job(FIT_JOB_NAME, "vmi_analysis.pes_julia_fit",
@@ -164,7 +172,8 @@ def _fit_panel_settings(job):
 
 def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
                     basis=None, window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False, **settings):
-    _local()
+    if not shared.julia_backend_available("pbasex"):
+        raise ValueError(LOCAL_MESSAGE)
     if not isinstance(mode, str) or mode not in MODES:
         raise ValueError("Choose an integer count image or shot-resolved checkpoint.")
     cwd = shared.workspace_root()
@@ -196,6 +205,8 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
                 peak["name"] = names[peak["peak"]]
         arguments = ("--fit-record", record_path)
         links = dict(spectrum_job_id=parent.id, fit_job_id=fit_job.id)
+    if shared.managed_checkout("pbasex") and form.get("pbasex_runtime_id") != shared.SERVER.julia.pbasex_id:
+        raise ValueError("Regenerate the spectrum and peak fit with this server's pBASEX runtime before bootstrapping.")
     basis = input_file(_path(form["basis"] if basis is None else basis, cwd=cwd, label="pBASEX basis"),
                        HDF5_SUFFIXES, "pBASEX basis")
     source = form["counts"]
@@ -293,6 +304,8 @@ def _measure_block_length(jobs, job, params):
 
 
 def agent_operations():
+    if not shared.julia_backend_available("pbasex"):
+        return ()
     def operation(key, name, summary, parameters, prepare, *outputs, measure=None):
         return PanelOperation(key, dict(panel="PES (PBASEX)", manual="PES → PBASEX", summary=summary,
                                         parameters=parameters, **({"measurements": {}} if measure else {})),
@@ -303,7 +316,9 @@ def agent_operations():
             "input": {"type": "path", "description": "Integer count image (.npy)."},
             "source_job_id": {"type": "job ID", "description": "Completed Circularize checkpoint job, alternative to input."},
             "basis": {"type": "path", "required": True},
-            "pbasex_repo": {"type": "path", "description": "Local PBASEX-Julia checkout.", "required": True},
+            **({} if shared.SERVER else {
+                "pbasex_repo": {"type": "path", "description": "Local PBASEX-Julia checkout.", "required": True}
+            }),
             "alpha": {"type": "number or null", "unit": "eV/detector pixel²"},
             "resolution": {"type": "number", "unit": "bins/detector pixel", "default": 1},
             "rotation": {"type": "integer", "choices": list(ROTATIONS), "unit": "degrees counterclockwise"},
@@ -656,7 +671,7 @@ def _show_block_diagnostics(jobs, job, apply):
 
 
 def build(jobs, *, status_slot, ask_agent=None):
-    if shared.SERVER:
+    if not shared.julia_backend_available("pbasex"):
         ui.label(LOCAL_MESSAGE).classes("vmi-subtitle")
         return
 
@@ -995,7 +1010,7 @@ def build(jobs, *, status_slot, ask_agent=None):
     def generate():
         report(generation_error, lambda: spectrum_job(
             generation_fields["counts"].value, generation_fields["basis"].value,
-            generation_fields["pbasex_repo"].value,
+            generation_fields["pbasex_repo"].value if "pbasex_repo" in generation_fields else None,
             quadrants=",".join(name for name, field in quadrant_fields.items() if field.value),
             **{key: generation_fields[key].value for key in _INVERSION}),
             spectrum_view)
@@ -1132,9 +1147,12 @@ def build(jobs, *, status_slot, ask_agent=None):
                    str(target / "image_circularized_counts.npy"), browse="file", filters=[".npy"]))
         form_field(generation_fields, "basis", path_input("Existing pBASEX basis (.h5)", browse="file",
                    filters=list(HDF5_SUFFIXES)))
-        sibling = WORKSPACE_ROOT.parent / "PBASEX-Julia"
-        form_field(generation_fields, "pbasex_repo", path_input("PBASEX-Julia checkout",
-                   str(sibling) if sibling.is_dir() else "", browse="dir"))
+        if shared.SERVER:
+            ui.label("Uses the server-managed PBASEX-Julia checkout.").classes("vmi-caption")
+        else:
+            sibling = WORKSPACE_ROOT.parent / "PBASEX-Julia"
+            form_field(generation_fields, "pbasex_repo", path_input("PBASEX-Julia checkout",
+                       str(sibling) if sibling.is_dir() else "", browse="dir"))
         theme.form_section("Inversion")
         with field_grid():
             for key, label, value in (

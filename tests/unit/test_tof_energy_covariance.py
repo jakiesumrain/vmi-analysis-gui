@@ -222,7 +222,8 @@ class TofEnergyCovarianceTests(unittest.TestCase):
                             alpha=1, resolution=1, basis=str(basis), band_min=22, band_max=28,
                             subtract_background=True, left_min=20, left_max=22, right_min=28, right_max=30,
                             ion_root=str(root / "ions"), electron_root=str(root / "camera"),
-                            source="clusters", zero_mm=5, replicates=40, block=1, seed=8)
+                            source="clusters", zero_mm=5, replicates=40, block=1, seed=8,
+                            centroid_backend="hgcm", hgcm_central_recovery=True)
             tof = np.array([7999., 8000., 8100., 8200., 8201., 8060.])
             position = PositionData(185., tof, np.array([0, 0, 0, 1, 1, 5], dtype=np.uint64), np.ones(6), [6])
             ids = np.arange(6)
@@ -251,6 +252,8 @@ class TofEnergyCovarianceTests(unittest.TestCase):
                 np.testing.assert_allclose(shots["electron_yields"], yields[kept, 3:])
                 np.testing.assert_allclose(shots["4d_yield"], yields[kept, 0] - 1.5 * (yields[kept, 1] + yields[kept, 2]))
                 self.assertEqual(file.attrs["matched"], 5)
+                self.assertEqual(file.attrs["centroid_backend"], "hgcm")
+                self.assertTrue(file.attrs["hgcm_central_recovery"])
                 self.assertEqual(file.attrs["delay_ps"], 1200.)
                 matrix = file["maps/gmd/covariance"][:]
                 interval = file["maps/gmd/hi"][:]

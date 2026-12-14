@@ -17,6 +17,7 @@ from ..centroid_plots import _style, style_delay_scan_fonts
 from ..jobs import TERMINAL
 from ..plot_deck import capture_figure, powerpoint_button
 from . import shot_covariance
+from .centroid import centroid_backend_choices, centroid_result_label
 from .common import field_grid, file_url
 from .ion_pipeline_options import ALGORITHMS, COUNT_SOURCES, WSL_FIELDS
 
@@ -53,7 +54,7 @@ def _prepare_agent(_jobs, params):
         "Ion scan root": cfg["ion_root"], "Electron scan root": cfg["electron_root"],
         "Run folder": job.extra["output"], "Delay maps": len(_map_artifacts(job)),
         "Count source": COUNT_SOURCES[cfg["source"]], "Electron inversion": shot_covariance.inversion_label(cfg),
-        "Electron centroiding": shot_covariance.PICASSO_MODES[cfg["picasso_mode"]],
+        "Electron centroiding": centroid_result_label(cfg),
         "TOF grid (min, max, width in ns)": [cfg[key] for key in ("map_tof_min", "map_tof_max", "map_tof_bin_width")],
         "Energy grid (min, max, width in eV)": [cfg[key] for key in ("map_energy_min", "map_energy_max", "map_bin_width")],
         "Resolved settings": {key: value for key, value in cfg.items() if key not in ("ion_root", "electron_root")},
@@ -98,6 +99,8 @@ def _map_measurement(_jobs, job, params):
 
 
 def agent_operations():
+    if shared.SERVER:
+        return ()
     parameters = {
         "ion": {"type": "path", "description": "Ion scan root with frame-numbered TPX3 delay subfolders"},
         "electron": {"type": "path", "description": "Camera HDF5 scan root with matching delay subfolders"},
@@ -106,6 +109,8 @@ def agent_operations():
         "repo": {"type": "path", "description": "PBASEX-Julia checkout. Required for pbasex."},
         "pattern": {"type": "string", "description": "Camera filename pattern"},
         "dataset": {"type": "string", "description": "Camera frame dataset within each HDF5 file"},
+        "centroid_backend": {"type": "string", "choices": list(centroid_backend_choices()),
+                             "description": "Electron centroiding. HGCM uses the saved HGCM settings from Centroiding."},
         "electron_backend": {"type": "string", "choices": list(shot_covariance.ELECTRON_BACKENDS)},
         "rotation": {"type": "integer", "unit": "degrees CCW", "choices": [0, 90, 180, 270]},
         "abel_method": {"type": "string", "choices": list(shot_covariance.ABEL_METHODS), "description": "PyAbel only"},
@@ -216,9 +221,9 @@ def render_results(output, entries):
         band = f"{meta['band_min']:g}–{meta['band_max']:g} eV"
         continuum = "above the local continuum" if meta["subtract_background"] else "including continuum"
         ion_unit = "clustered arrivals" if meta["source"] == "clusters" else "pixel hits"
-        mode_label = shot_covariance.PICASSO_MODES.get(meta.get("picasso_mode"), "")
+        mode_label = centroid_result_label(meta)
         context.set_text(f"{shot_covariance.inversion_label(meta)} · "
-                         + (f"{mode_label} · " if mode_label else "") +
+                         + (f"Electron centroiding · {mode_label} · " if mode_label else "") +
                          f"{meta['matched']:,}/{meta['total']:,} matched shots · {ion_unit}"
                          + (f" · 4d control {band}, {continuum}" if mode.value == "gmd_4d" else ""))
         return map_figure(path, mode.value, color_limit, highlight=highlight.value)
@@ -246,8 +251,8 @@ def render_results(output, entries):
             title = f"TOF × electron energy · {labels[index]}"
             for controls, label in MODES.items():
                 caption = f"{label} · {meta['matched']:,}/{meta['total']:,} matched shots"
-                if meta.get("picasso_mode") in shot_covariance.PICASSO_MODES:
-                    caption += f" · {shot_covariance.PICASSO_MODES[meta['picasso_mode']]}"
+                if detection := centroid_result_label(meta):
+                    caption += f" · {detection}"
                 if controls == "gmd_4d":
                     caption += f" · 4d band {meta['band_min']:g}–{meta['band_max']:g} eV"
                     caption += " above local continuum" if meta["subtract_background"] else " including continuum"

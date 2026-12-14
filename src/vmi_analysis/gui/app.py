@@ -548,10 +548,12 @@ def index(panel: str | None = None, pes_tab: str | None = None) -> None:
 
 
 def main(*, host: str = "0.0.0.0", launch_command: str = "uv run vmi-analysis") -> None:
+    global PANEL_OPERATIONS
     config_path = os.environ.get("VMI_SHARED_CONFIG")
     if config_path:
         host = "127.0.0.1"
         shared.install(config_path)
+        PANEL_OPERATIONS = build_registry()
     port = startup_port(host=host, launch_command=launch_command)
     from vmi_analysis.paths import prepare_workspace
     prepare_workspace()
