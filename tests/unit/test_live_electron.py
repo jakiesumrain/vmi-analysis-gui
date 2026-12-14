@@ -9,13 +9,17 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import h5py
+from nicegui import Client, ui
 import numpy as np
 import plotly.graph_objects as go
+from starlette.requests import Request
 
 from vmi_analysis import live_electron
+from vmi_analysis.gui import shared
+from vmi_analysis.gui.jobs import JobManager
 from vmi_analysis.gui.panels import electron_live
 from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker
 
@@ -213,6 +217,47 @@ class FramePlotTests(unittest.TestCase):
 
 
 class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(find_spec("zmq"), "Requires the live ZeroMQ extra")
+    async def test_shared_preview_uses_fixed_endpoint_and_stops_when_session_ends(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            datasets = root / "datasets"
+            datasets.mkdir()
+            basis = datasets / "basis.h5"
+            basis.touch()
+            server = shared.SharedServer(dict(mode="manual-only", datasets=str(datasets),
+                                              workspaces=str(root / "users"),
+                                              accounts={"alice": {"password_hash": shared.password_hash("fixture")}}))
+            server.julia = SimpleNamespace(hgcm=root / "hgcm", pbasex=root / "pbasex")
+            account = server.accounts["alice"]
+            account.settings["electron_live.basis"] = str(basis)
+            server.sessions["preview"] = (account, shared.monotonic() + 300)
+            request = Request({"type": "http", "path": "/_test_live_session", "headers": [],
+                               "query_string": b"", "vmi_session": "preview"})
+            client = Client(ui.page("/_test_live_session"), request=request)
+            self.addCleanup(client.delete)
+            worker = Mock(energy=None, settings=settings())
+            manager = JobManager()
+            self.addCleanup(manager.shutdown)
+            endpoint = "tcp://camera.local:5557"
+            with (client, patch.object(shared, "SERVER", server),
+                  patch.dict("os.environ", {electron_live.ENDPOINT_SETTING: endpoint}),
+                  patch.object(electron_live.theme, "run_button") as button,
+                  patch.object(electron_live.ui, "timer") as timer,
+                  patch.object(electron_live, "launch_worker", return_value=worker),
+                  patch.object(electron_live, "_start_receiver", new_callable=AsyncMock) as start_receiver):
+                electron_live.build(manager)
+                start = button.return_value.on_click.call_args.args[0]
+                refresh = timer.call_args.args[1]
+                await start()
+                active = start_receiver.call_args.args[0]
+                self.addAsyncCleanup(electron_live._close_feed, active)
+                start_receiver.assert_awaited_once_with(active, endpoint)
+                server.sessions.pop("preview")
+                await refresh()
+                worker.close.assert_called_once_with()
+                self.assertNotIn(id(active), electron_live._feeds)
+
     def test_discarding_a_buffer_reports_the_frames_left_in_it(self):
         buffer = electron_live.FrameBuffer(2)
         self.assertTrue(buffer.offer(memoryview(b"first")))

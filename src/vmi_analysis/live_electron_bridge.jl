@@ -59,12 +59,12 @@ function process_frame!(frame, workspace, settings, tallies, spectra, histogram,
     return PBASEX.spectrum(spectra)
 end
 
-function read_flash_fit(args)
+function read_flash_fit(input, args)
     amplitude, separation, passes, saturation, subpixels, warm_start = args
     # The Python sender converts HDF5 rows/columns to Julia's x/y order via the byte layout.
-    columns = Int(read(stdin, UInt32))
-    rows = Int(read(stdin, UInt32))
-    profile = read!(stdin, Matrix{Float64}(undef, columns, rows))
+    columns = Int(read(input, UInt32))
+    rows = Int(read(input, UInt32))
+    profile = read!(input, Matrix{Float64}(undef, columns, rows))
     options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
                passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
     gradient_warm_start = parse(Bool, warm_start)
@@ -77,6 +77,7 @@ end
 
 function run_frames(args)
     ENDIAN_BOM == 0x04030201 || error("Live frames require a little-endian Julia host.")
+    calibration = startswith(last(args), "--calibration-fd=") ? split(pop!(args), "="; limit=2)[2] : nothing
     # Workbenches already running may still request the original reply format.
     report_quadrants = last(args) == "--quadrant-histograms"
     report_quadrants && pop!(args)
@@ -91,8 +92,13 @@ function run_frames(args)
     center = (parse(Int, center_x), parse(Int, center_y))
     rotation = parse(Int, rotation)
     quadrant_filter = parse.(Int, split(quadrants, ','))
-    flash_fit = overlap_method == "profile" ? read_flash_fit(flash_args) : nothing
-    dark_frame = use_dark_frame ? read!(stdin, Matrix{Float64}(undef, side, side)) : nothing
+    function read_calibration(input)
+        flash_fit = overlap_method == "profile" ? read_flash_fit(input, flash_args) : nothing
+        dark_frame = use_dark_frame ? read!(input, Matrix{Float64}(undef, side, side)) : nothing
+        return flash_fit, dark_frame
+    end
+    flash_fit, dark_frame = isnothing(calibration) ? read_calibration(stdin) :
+                            open(read_calibration, "/proc/self/fd/" * calibration)
     fit = let basis = BASISData(basis_file; make_images=false)
         PrecomputedCentroidSpectrum(basis, (side, side);
             center, rotation, alpha=parse(Float64, alpha), reg=parse(Float64, reg), quadrant_filter)

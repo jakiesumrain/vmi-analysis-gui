@@ -658,6 +658,22 @@ sensitive host files out of its reach. Keep the app, configuration, and host
 tools outside the data and workspace directories. To restore sandboxed
 mode, remove \code{mode} or set it to \code{"sandboxed"} and restart.
 
+\subsubsection{Enable Live Electron}
+\label{sec:live-electron-shared}
+
+On the shared server, install the receiver with \code{uv sync --extra live}
+and configure both HGCM and Julia pBASEX in the managed Julia installation.
+Set the camera publisher address in the server environment. For a local
+publisher on port 5557, use:
+\begin{verbatim}
+export VMI_ELECTRON_LIVE_ENDPOINT=tcp://127.0.0.1:5557
+\end{verbatim}
+Send one square, row-major image of little-endian UInt16 pixels per message.
+Open \emph{Electron} $\rightarrow$ \emph{Live Electron Frame}, select the
+pBASEX basis and frame size, then click \emph{Start receiving}. Each active
+preview has its own worker and running totals. In sandboxed mode the server
+receives the frames and passes them to the isolated Julia worker.
+
 \subsubsection{Enable Live TPX3 on the acquisition computer}
 \label{sec:live-tpx3-shared}
 
@@ -869,7 +885,11 @@ Use these links to find a panel from its sidebar group.
 \begin{description}[leftmargin=0pt,style=nextline]
   \item[Electron / Acquire]
     \emph{Live Electron Frame} shows the centroid histogram and energy spectrum
-    for each received frame and their running totals in the local workbench.
+    for each received frame and their running totals. In both shared modes,
+    the administrator sets the camera publisher address using
+    \code{VMI\_ELECTRON\_LIVE\_ENDPOINT} and provides managed HGCM and Julia
+    pBASEX checkouts. Select a pBASEX basis from your workspace or the shared
+    datasets and enter the camera frame size.
     Under \emph{HGCM centroiding}, leave \emph{Dark frame} blank to estimate
     one background level per frame. To subtract a fixed background pixel by
     pixel, select a same-size \texttt{.npy} image from \emph{Dark Frame}.
