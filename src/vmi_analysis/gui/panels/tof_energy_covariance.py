@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from nicegui import ui
+from nicegui import background_tasks, ui
 import numpy as np
 import plotly.graph_objects as go
 
@@ -220,14 +220,19 @@ def map_figure(path, mode, color_limit, *, highlight=False):
     return style_delay_scan_fonts(figure)
 
 
-def render_results(output, entries):
+def _prepare_map_view(output, entries):
+    color_limit = max((float(meta["max_abs_covariance"]) for _, meta in entries), default=0.) or 1.
+    initial = map_figure(entries[0][0], "gmd", color_limit) if entries else None
+    return output, entries, color_limit, initial
+
+
+def render_results(output, entries, color_limit, initial):
     theme.form_section("TOF × electron-energy partial covariance")
     if not entries:
         ui.label("No completed delay maps are available.").classes("vmi-caption")
         return
     ui.label(str(output)).classes("vmi-caption break-all")
     labels = {i: f"{meta['delay_ps']:.8g} ps · {meta['delay_mm']:.8g} mm" for i, (_, meta) in enumerate(entries)}
-    color_limit = max(float(meta["max_abs_covariance"]) for _, meta in entries) or 1.
     with field_grid():
         delay = ui.select(labels, value=0, label="Recorded delay").props("outlined dense")
         mode = ui.select(MODES, value="gmd", label="Covariance controls").props("outlined dense")
@@ -237,8 +242,7 @@ def render_results(output, entries):
     if not any(meta["replicates"] for _, meta in entries):
         highlight.disable()
 
-    def selected_figure():
-        path, meta = entries[delay.value]
+    def describe(meta, controls):
         band = f"{meta['band_min']:g}–{meta['band_max']:g} eV"
         continuum = "above the local continuum" if meta["subtract_background"] else "including continuum"
         ion_unit = "clustered arrivals" if meta["source"] == "clusters" else "pixel hits"
@@ -246,13 +250,28 @@ def render_results(output, entries):
         context.set_text(f"{shot_covariance.inversion_label(meta)} · "
                          + (f"Electron centroiding · {mode_label} · " if mode_label else "") +
                          f"{meta['matched']:,}/{meta['total']:,} matched shots · {ion_unit}"
-                         + (f" · 4d control {band}, {continuum}" if mode.value == "gmd_4d" else ""))
-        return map_figure(path, mode.value, color_limit, highlight=highlight.value)
+                         + (f" · 4d control {band}, {continuum}" if controls == "gmd_4d" else ""))
 
-    chart = shot_covariance.covariance_plot(selected_figure(), x_unit="ns", y_unit="eV", default_height=560)
+    describe(entries[0][1], "gmd")
+    chart = shot_covariance.covariance_plot(initial, x_unit="ns", y_unit="eV", default_height=560)
+    request = 0
 
-    def redraw():
-        shot_covariance.replace_plot_traces(chart, selected_figure())
+    async def redraw():
+        nonlocal request
+        request += 1
+        current = request
+        path, meta = entries[delay.value]
+        controls = mode.value
+        context.set_text("Loading covariance map…")
+        try:
+            figure = await asyncio.to_thread(map_figure, path, controls, color_limit, highlight=highlight.value)
+        except (OSError, ValueError, KeyError) as exc:
+            if current == request and not chart.is_deleted:
+                context.set_text(f"Could not load covariance map: {exc}")
+            return
+        if current == request and not chart.is_deleted:
+            shot_covariance.replace_plot_traces(chart, figure)
+            describe(meta, controls)
 
     for control in (delay, mode, highlight):
         control.on_value_change(redraw)
@@ -289,10 +308,28 @@ def render_results(output, entries):
 
 def show_results(job):
     output = Path(job.extra["output"])
-    render_results(output, _archive_entries(output))
+    with ui.column().classes("w-full") as target:
+        status = ui.label("Loading covariance maps…").classes("vmi-caption").props("role=status")
+
+    def prepare():
+        return _prepare_map_view(output, _archive_entries(output))
+
+    async def load():
+        try:
+            prepared = await asyncio.to_thread(prepare)
+        except (OSError, ValueError, KeyError) as exc:
+            if not target.is_deleted:
+                status.set_text(f"Could not load covariance maps: {exc}")
+            return
+        if not target.is_deleted:
+            status.delete()
+            with target:
+                render_results(*prepared)
+
+    background_tasks.create(load(), name="tof-covariance-load-maps")
 
 
-def show_saved(view, fields):
+async def show_saved(view, fields):
     if view.job is not None and view.job.status not in TERMINAL:
         ui.notify("Wait for the current scan to finish before loading saved results.", type="info")
         return
@@ -302,10 +339,17 @@ def show_saved(view, fields):
             raise ValueError("Choose the output directory for this scan.")
         sources = {key + "_root": shared.checked_path(value) for key in ("ion", "electron")
                    if (value := (fields[key].value or "").strip())}
-        output, entries = find_saved_maps(shared.checked_path(directory), sources)
+        directory = shared.checked_path(directory)
+
+        def prepare():
+            return _prepare_map_view(*find_saved_maps(directory, sources))
+
+        prepared = await asyncio.to_thread(prepare)
+        if view.results.is_deleted or (view.job is not None and view.job.status not in TERMINAL):
+            return
         view.results.clear()
         with view.results:
-            render_results(output, entries)
+            render_results(*prepared)
         view.open_console()
     except (OSError, ValueError, KeyError) as exc:
         ui.notify(str(exc), type="warning")
