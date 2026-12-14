@@ -2,12 +2,40 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from vmi_analysis.centroiding.checkpoint_cache import cached_checkpoint
+import h5py
+
+from vmi_analysis.centroiding.checkpoint_cache import cached_checkpoint, camera_input_signature
+from vmi_analysis.centroiding.frame_roster import PROCESSED, ROSTER, matches_source_frames, write_frame_roster
 from vmi_analysis.centroiding.options import load_settings
 from vmi_analysis.gui.resources import command_access
 
 
 class CentroidCheckpointCacheTests(unittest.TestCase):
+    def test_camera_signature_depends_on_file_identity_and_image_dataset(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "RAW-1.h5"
+            source.write_bytes(b"first")
+            signature = camera_input_signature([source], "raw/data")
+            self.assertEqual(camera_input_signature([source], "/raw/data"), signature)
+            self.assertNotEqual(camera_input_signature([source], "other/data"), signature)
+            source.write_bytes(b"changed camera data")
+            self.assertNotEqual(camera_input_signature([source], "raw/data"), signature)
+
+    def test_legacy_camera_check_requires_absolute_ordered_frame_roster(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source = root / "RAW-1.h5"
+            frames = [(source, 0), (source, 1)]
+            with h5py.File(root / "checkpoint.h5", "w") as saved:
+                self.assertFalse(matches_source_frames(saved, frames))
+                write_frame_roster(saved, frames, [PROCESSED, PROCESSED])
+                self.assertTrue(matches_source_frames(saved, frames))
+                self.assertFalse(matches_source_frames(saved, frames[::-1]))
+                self.assertFalse(matches_source_frames(saved, frames[:1]))
+                saved[f"{ROSTER}/source_file"][:] = [source.name, source.name]
+                self.assertFalse(matches_source_frames(saved, frames))
+
     def test_reuse_depends_on_localizations_and_input_identity(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

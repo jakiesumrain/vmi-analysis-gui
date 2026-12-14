@@ -147,6 +147,39 @@ class PackageLayoutTests(unittest.TestCase):
             metadata, _ = load_plot_data(output / TUNING_DATA)
             self.assertEqual(metadata["frame_index"], 4)
 
+    def test_standard_centroid_reuse_checks_camera_recording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            output = folder / "results"
+            y, x = np.indices((32, 32))
+            for name, center in (("earlier", 12.4), ("selected", 18.4)):
+                source = folder / name
+                source.mkdir()
+                frame = 100 + 500 * np.exp(-((x - center)**2 + (y - 15.2)**2) / 3)
+                with h5py.File(source / "RAW-fixture.h5", "w") as raw:
+                    raw["raw/data"] = frame[None].astype(np.uint16)
+            command = ["-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch",
+                       "--output-dir", str(output), "--min-net-gradient", "20",
+                       "--fitting-method", "lq", "--no-parallel", "--no-abel"]
+            earlier = [*command, "--h5-dir", str(folder / "earlier")]
+            selected = [*command, "--h5-dir", str(folder / "selected")]
+            self.run_command(earlier, folder)
+            checkpoint = output / "vmi_results_raw.h5"
+            histogram = output / "vmi_2d_raw.npy"
+
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    with h5py.File(checkpoint, "r+" if legacy else "r") as saved:
+                        self.assertIn("camera_input_signature", saved.attrs)
+                        if legacy:
+                            del saved.attrs["camera_input_signature"]
+                    self.assertIn("[Resume] Found checkpoint", self.run_command(earlier, folder).stdout)
+                    outputs = [path.read_bytes() for path in (checkpoint, histogram)]
+                    rejected = self.run_command(selected, folder, returncode=1)
+                    self.assertIn("matches the selected camera files and frames. Choose a new checkpoint filename.",
+                                  rejected.stderr)
+                    self.assertEqual([path.read_bytes() for path in (checkpoint, histogram)], outputs)
+
     def test_zero_hit_centroid_run_exports_all_processed_shots(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

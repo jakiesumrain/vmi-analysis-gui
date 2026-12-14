@@ -12,6 +12,12 @@ def input_identity(path):
     return str(path), stat.st_size, stat.st_mtime_ns
 
 
+def camera_input_signature(files, dataset):
+    """Fingerprint the camera files and image dataset of a standard checkpoint."""
+    payload = [dataset.lstrip("/"), [input_identity(path) for path in files]]
+    return sha256(json.dumps(payload).encode()).hexdigest()
+
+
 def localization_signature(files, config, *, background, dark_file=None, flat_file=None):
     processing = config["processing"]
     detection = {key: config[key] for key in (

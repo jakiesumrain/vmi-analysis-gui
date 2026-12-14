@@ -35,7 +35,9 @@ from random import randrange
 from tempfile import TemporaryDirectory
 import pandas as pd
 import numpy as np
-from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, ROSTER, SKIPPED, write_frame_roster
+from vmi_analysis.centroiding.frame_roster import (
+    FAILED, PROCESSED, ROSTER, SKIPPED, matches_source_frames, write_frame_roster,
+)
 from vmi_analysis.imaging.abel_methods import ABEL_METHODS, transform_options
 from vmi_analysis.imaging.centering import brightest_pixel
 from vmi_analysis.paths import CENTROID_DIR
@@ -86,10 +88,10 @@ except ImportError:
 # ==============================================================================
 
 if __package__:
-    from .checkpoint_cache import cached_checkpoint, localization_signature
+    from .checkpoint_cache import cached_checkpoint, camera_input_signature, localization_signature
     from .options import PICASSO_MODES, central_recovery, configured_output, parse_centroid_args
 else:
-    from checkpoint_cache import cached_checkpoint, localization_signature
+    from checkpoint_cache import cached_checkpoint, camera_input_signature, localization_signature
     from options import PICASSO_MODES, central_recovery, configured_output, parse_centroid_args
 
 CLI_ARGS = parse_centroid_args()
@@ -508,7 +510,8 @@ def process_h5_file_batch(args):
 # ==============================================================================
 
 def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path,
-                                 *, hgcm_signature=None, recovery_signature=None, img_shape=None):
+                                 *, hgcm_signature=None, recovery_signature=None, camera_signature=None,
+                                 img_shape=None):
     """Write localizations from one HDF5 file at a time.
 
     Streams per-file results directly to an HDF5 checkpoint to avoid holding
@@ -579,6 +582,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
         with pd.HDFStore(staged, mode="w", complevel=1) as store:
             attrs = store.root._v_attrs
             attrs.background_subtraction = _background_mode(dark_frame)
+            if camera_signature is not None:
+                attrs.camera_input_signature = camera_signature
             if recovery_signature is not None:
                 attrs.picasso_mode = vmi_cfg["picasso_mode"]
                 attrs.picasso_signature = recovery_signature
@@ -1230,6 +1235,7 @@ def main():
     checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
     hgcm_digest = None
     recovery_digest = None
+    camera_digest = None
     picasso_inputs = dict(background=background_mode, dark_file=DARK_FILE if dark_frame is not None else None,
                           flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None)
     if USE_HGCM:
@@ -1237,6 +1243,8 @@ def main():
         hgcm_digest = sha256(identity.encode()).hexdigest()
     elif RECOVER_CENTER:
         recovery_digest = localization_signature(h5_files, vmi_cfg, **picasso_inputs)
+    else:
+        camera_digest = camera_input_signature(h5_files, H5_DATASET)
     if CLI_ARGS.checkpoint_cache is not None:
         if USE_HGCM:
             checkpoint_path = CLI_ARGS.checkpoint_cache / hgcm_digest[:16] / CHECKPOINT_FILE
@@ -1273,6 +1281,17 @@ def main():
             if not USE_HGCM and saved_recovery != recovery_digest:
                 raise SystemExit(f"[Error] PicassoSR mode, settings, or inputs changed for {checkpoint_path}. "
                                  "Choose a new checkpoint filename.")
+            if camera_digest is not None:
+                saved_camera = checkpoint.attrs.get("camera_input_signature")
+                if isinstance(saved_camera, bytes):
+                    saved_camera = saved_camera.decode("ascii", errors="replace")
+                if saved_camera is None:
+                    verified = matches_source_frames(checkpoint, frame_info)
+                else:
+                    verified = isinstance(saved_camera, str) and saved_camera == camera_digest
+                if not verified:
+                    raise SystemExit(f"[Error] Cannot verify that {checkpoint_path} matches the selected camera files "
+                                     "and frames. Choose a new checkpoint filename.")
             saved_limit = checkpoint.attrs.get("frame_limit", 0)
             saved_frames = checkpoint.attrs.get("limited_frames_attempted",
                                                 checkpoint.attrs.get("limited_frames_processed"))
@@ -1291,6 +1310,7 @@ def main():
         run_batch_processing_picasso(frame_info, total_frames, dark_frame,
                                      flat_field_normalized, checkpoint_path,
                                      hgcm_signature=hgcm_digest, recovery_signature=recovery_digest,
+                                     camera_signature=camera_digest,
                                      img_shape=img_shape)
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):

@@ -1437,8 +1437,9 @@ relative value is resolved under \code{centroiding/\allowbreak{}}, so the defaul
 \addlinespace
 \emph{Checkpoint filename} & text, \code{vmi\_\allowbreak{}results\_\allowbreak{}raw.\allowbreak{}h5} &
 \code{vmi\_\allowbreak{}picasso.checkpoint\_\allowbreak{}file} & \code{-\allowbreak{}-\allowbreak{}checkpoint-\allowbreak{}file} & Name inside
-the output directory. If the file exists, the batch \emph{skips localisation}
-and rebuilds the histogram and summary from it (see the pitfalls). \\
+the output directory. A matching checkpoint lets the batch skip localisation
+and rebuild the histogram and summary. Choose a new checkpoint filename if
+Standard PicassoSR cannot verify the selected camera files and frames. \\
 \addlinespace
 \emph{Box size (odd)} & number, 5 & \code{vmi\_\allowbreak{}picasso.\allowbreak{}box\_\allowbreak{}size} &
 \emph{-\allowbreak{}-\allowbreak{}box-\allowbreak{}size} & Picasso box side in camera pixels: local-maximum search
