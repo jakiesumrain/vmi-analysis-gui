@@ -14,7 +14,9 @@ from .circularization.checkpoint import correct_checkpoint
 from .centroiding.frame_roster import PROCESSED, successful_shots
 from .ion_pipeline import MM_PER_PS
 from .ion_pipeline_backend import decode
+from .ion_luna import input_files
 from .imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, quadrant_transform_options
+from .paths import read_scope
 from .pes_julia import julia_runtime, julia_flags, _julia_environment, uniform_windows
 from .shot_pairing import pair_shots
 
@@ -167,8 +169,8 @@ def summarize_windows(rows, ids, segments, replicates, block, seed):
     return results
 
 
-def matched_shots(output, row):
-    path = output / row["electron_folder"] / "shots.csv"
+def matched_shots(output, row, *, check_path=Path.resolve):
+    path = check_path(output / row["electron_folder"] / "shots.csv")
     try:
         with path.open(encoding="utf-8", newline="") as file:
             shots = [shot for shot in csv.DictReader(file) if shot["included"] == "1"]
@@ -225,7 +227,7 @@ def yields_at_reference(rows, *, gmd2=YIELD_REFERENCE_GMD2, band=YIELD_REFERENCE
     return results
 
 
-def saved_yields(output, rows, *, replicates, block, seed):
+def saved_yields(output, rows, *, replicates, block, seed, check_path=Path.resolve):
     """Return yield fits and pooled control histograms for the saved covariance shot set."""
     results = []
     controls = []
@@ -234,7 +236,7 @@ def saved_yields(output, rows, *, replicates, block, seed):
         result = dict(row)
         results.append(result)
         try:
-            shots = matched_shots(output, row)
+            shots = matched_shots(output, row, check_path=check_path)
         except (OSError, ValueError, KeyError):
             continue
         if shots is None:
@@ -257,7 +259,7 @@ def saved_yields(output, rows, *, replicates, block, seed):
     return yields_at_reference(results), histograms
 
 
-def restore_standard_errors(output, rows, *, replicates, block, seed):
+def restore_standard_errors(output, rows, *, replicates, block, seed, check_path=Path.resolve):
     """Reconstruct errors for legacy summaries from their saved matched shots."""
     restored = [dict(row) for row in rows]
     for row in restored:
@@ -265,7 +267,7 @@ def restore_standard_errors(output, rows, *, replicates, block, seed):
                    and np.isfinite(float(row[key + "_lo"]))]
         if not missing:
             continue
-        shots = matched_shots(output, row)
+        shots = matched_shots(output, row, check_path=check_path)
         if shots is None:
             continue
         result = summarize(*shots, replicates, block, seed)
@@ -307,8 +309,9 @@ def electron_yields(camera, scratch, settings, windows, *, selected_shots=None):
     return roster, data[:, 1:]
 
 
-def decode_ion_shots(folder, delay, output, settings, pairs):
-    position = decode(folder, delay, output, dict(settings, keep_dumps=False))
+def decode_ion_shots(folder, delay, output, settings, pairs, *, inputs=None):
+    position = decode(folder, delay, output, dict(settings, keep_dumps=False),
+                      **({"inputs": inputs["ion_inputs"]} if inputs else {}))
     segments = np.repeat(np.arange(len(position.segment_lengths)), position.segment_lengths)
     if (len(position.gmd2_na) != len(pairs.ion_numbers) or not np.array_equal(segments, pairs.ion_segment)
             or not np.array_equal(position.gmd2_na[pairs.gmd_index], pairs.gmd2_na)):
@@ -316,9 +319,13 @@ def decode_ion_shots(folder, delay, output, settings, pairs):
     return position
 
 
-def matched_camera_yields(folder, output, settings, windows):
+def matched_camera_yields(folder, output, settings, windows, *, inputs=None):
     manifest = output / "checkpoint.json"
+    if inputs:
+        manifest = inputs["checkpoint_scope"](manifest)
     camera = json.loads(manifest.read_text(encoding="utf-8"))
+    if inputs:
+        camera["path"] = str(inputs["checkpoint_scope"](camera["path"]))
     with h5py.File(camera["path"], "r") as file:
         processed = successful_shots(file)
         roster = file["frame_roster"]
@@ -326,6 +333,8 @@ def matched_camera_yields(folder, output, settings, windows):
         rows = roster["frame_in_file"][:]
         ids = roster["id"][:]
         status = roster["status"][:]
+    if inputs:
+        sources = [str(inputs["camera_scope"](source)) for source in sources]
     lookup = {(Path(source).resolve(), int(row)): (int(shot), int(outcome))
               for source, row, shot, outcome in zip(sources, rows, ids, status, strict=True)}
     if len(lookup) != len(ids) or len(ids) != camera["acquisition_frames"]:
@@ -333,7 +342,8 @@ def matched_camera_yields(folder, output, settings, windows):
 
     pairs = pair_shots(folder, sources, shift=settings["gmd_shift"],
                        meta_key=settings.get("camera_meta", "raw/meta"),
-                       data_key=settings.get("camera_dataset", "raw/data"))
+                       data_key=settings.get("camera_dataset", "raw/data"),
+                       **({"ion_inputs": inputs["ion_inputs"]} if inputs else {}))
     raw_keys = {(frame.file, frame.row) for frame in pairs.camera_frames}
     if raw_keys != lookup.keys():
         raise ValueError("Raw camera frames differ from the checkpoint acquisition roster.")
@@ -355,11 +365,14 @@ def matched_camera_yields(folder, output, settings, windows):
     return pairs, selected, matched_ids, yields
 
 
-def run_position(folder, output, delay, settings):
+def run_position(folder, output, delay, settings, *, inputs=None):
     windows = windows_for(settings)
     map_windows = energy_windows(settings)
-    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows + map_windows)
-    position = decode_ion_shots(folder, delay, output, settings, pairs)
+    if inputs is not None:
+        validate_energy_coverage(settings, windows + map_windows)
+    scope = {"inputs": inputs} if inputs else {}
+    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows + map_windows, **scope)
+    position = decode_ion_shots(folder, delay, output, settings, pairs, **scope)
     gate = (position.tof_ns >= settings["tof_min"]) & (position.tof_ns <= settings["tof_max"])
     total = len(pairs.ion_numbers)
     counts = np.bincount(position.frame_index[gate], minlength=total)
@@ -407,6 +420,31 @@ def write_rows(path, rows):
         writer.writerows(rows)
 
 
+def shared_position_arguments(parser):
+    parser.add_argument("--camera-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--checkpoint-cache", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--managed-pbasex", type=Path, help=argparse.SUPPRESS)
+
+
+def position_inputs(args):
+    """Limit nested paths in the checkpoint and raw inputs to the reserved position directories."""
+    if args.camera_dir is None:
+        return None
+    if args.checkpoint_cache is None:
+        raise ValueError("The shared scan needs its checkpoint cache path.")
+    if args.settings.get("electron_backend", "pbasex") == "pbasex":
+        if args.managed_pbasex is None:
+            raise ValueError("This covariance scan needs the server-managed pBASEX checkout.")
+        args.settings["repo"] = str(args.managed_pbasex)
+        basis = Path(args.settings["basis"])
+        if basis.resolve() != basis:
+            raise ValueError("The pBASEX basis changed paths. Submit the scan again.")
+    ion_scope = read_scope(roots=[args.ion])
+    return dict(ion_inputs=[ion_scope(path) for path in input_files(args.ion)],
+                camera_scope=read_scope(roots=[args.camera_dir]),
+                checkpoint_scope=read_scope(roots=[args.output, args.checkpoint_cache]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
@@ -415,12 +453,14 @@ def main():
     position.add_argument("output", type=Path)
     position.add_argument("delay", type=float)
     position.add_argument("settings", type=json.loads)
+    shared_position_arguments(position)
     collect = commands.add_parser("collect")
     collect.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.mode == "position":
+        inputs = position_inputs(args)
         (args.output / "settings.json").write_text(json.dumps(args.settings, indent=2), encoding="utf-8")
-        run_position(args.ion, args.output, args.delay, args.settings)
+        run_position(args.ion, args.output, args.delay, args.settings, inputs=inputs)
     else:
         for name in ("covariance.csv", ENERGY_CSV):
             rows = []

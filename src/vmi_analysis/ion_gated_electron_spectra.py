@@ -12,6 +12,7 @@ import h5py
 import numpy as np
 
 from .centroiding.frame_roster import PROCESSED, successful_shots
+from .paths import read_scope
 from .pes_julia import pbasex_repo_path, uniform_windows
 from .shot_covariance import electron_yields, validate_energy_coverage
 from .tof_energy_covariance import ARCHIVE, FORMAT, MAX_MAP_CELLS, archives, summarize_maps
@@ -53,20 +54,6 @@ def archive_candidates(path):
     if not candidates:
         raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
     return candidates
-
-
-def read_scope(*, roots=(), paths=()):
-    """Resolve referenced files within the roots or exact inputs supplied by the launcher."""
-    roots = tuple(map(Path, roots))
-    paths = frozenset(map(Path, paths))
-
-    def resolve(path):
-        path = Path(path).resolve()
-        if path not in paths and not any(path.is_relative_to(root) for root in roots):
-            raise ValueError(f"The covariance input is outside the authorized files: {path}")
-        return path
-
-    return resolve
 
 
 def parse_gates(text):

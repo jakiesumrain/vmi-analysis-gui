@@ -12,7 +12,7 @@ from .ion_pipeline import MM_PER_PS
 from .pes_julia import uniform_windows
 from .shot_covariance import (
     COVARIANCE_KEYS, band_signal, bootstrap_shots, decode_ion_shots, energy_windows, four_d_windows,
-    matched_camera_yields, validate_energy_coverage,
+    matched_camera_yields, position_inputs, shared_position_arguments, validate_energy_coverage,
 )
 
 
@@ -29,6 +29,16 @@ def archives(output, *, candidates=None):
             if file.attrs.get("format") == FORMAT:
                 entries.append((path, dict(file.attrs)))
     return sorted(entries, key=lambda entry: (entry[1]["delay_mm"], entry[0].parent.name))
+
+
+def read_map(path, mode):
+    if mode not in COVARIANCE_KEYS:
+        raise ValueError("Choose gmd or gmd_4d for covariance controls.")
+    with h5py.File(path, "r") as file:
+        if file.attrs.get("format") != FORMAT:
+            raise ValueError("Choose a TOF–electron covariance archive.")
+        return {"tof_edges_ns": file["axes/tof_edges_ns"][:], "electron_edges_ev": file["axes/electron_edges_ev"][:],
+                **{key: file[f"maps/{mode}/{key}"][:] for key in ("covariance", "se", "lo", "hi")}}
 
 
 def map_grids(settings):
@@ -134,13 +144,14 @@ def write_archive(path, metadata, axes, shots):
         temporary.unlink(missing_ok=True)
 
 
-def run_position(folder, output, delay, settings):
+def run_position(folder, output, delay, settings, *, inputs=None):
     tof_edges, electron_windows = map_grids(settings)
     control_windows = four_d_windows(settings)
     windows = control_windows + electron_windows
     validate_energy_coverage(settings, windows)
-    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows)
-    position = decode_ion_shots(folder, delay, output, settings, pairs)
+    scope = {"inputs": inputs} if inputs else {}
+    pairs, matched, ids, yields = matched_camera_yields(folder, output, settings, windows, **scope)
+    position = decode_ion_shots(folder, delay, output, settings, pairs, **scope)
     counts = ion_tof_histograms(position, tof_edges)
     electron = yields[:, len(control_windows):]
     band = band_signal(yields, control_windows, band_index=0)
@@ -197,17 +208,34 @@ def main():
     position.add_argument("output", type=Path)
     position.add_argument("delay", type=float)
     position.add_argument("settings", type=json.loads)
+    shared_position_arguments(position)
     reuse = commands.add_parser("recalculate", help="Use matched shot arrays from an existing archive.")
     reuse.add_argument("source", type=Path)
     reuse.add_argument("destination", type=Path)
     reuse.add_argument("--replicates", type=int)
     reuse.add_argument("--block", type=int)
     reuse.add_argument("--seed", type=int)
+    catalog = commands.add_parser("catalog", help="List metadata for the selected covariance archives.")
+    catalog.add_argument("archives", nargs="+", type=Path)
+    view = commands.add_parser("view", help="Read axes and values for one covariance map.")
+    view.add_argument("archive", type=Path)
+    view.add_argument("controls", choices=COVARIANCE_KEYS)
     args = parser.parse_args()
     if args.command == "position":
-        run_position(args.ion, args.output, args.delay, args.settings)
-    else:
+        run_position(args.ion, args.output, args.delay, args.settings, inputs=position_inputs(args))
+    elif args.command == "recalculate":
         recalculate(args.source, args.destination, replicates=args.replicates, block=args.block, seed=args.seed)
+    else:
+        try:
+            if args.command == "catalog":
+                entries = archives(None, candidates=args.archives)
+                data = [(str(path), meta) for path, meta in entries]
+            else:
+                data = read_map(args.archive, args.controls)
+            print(json.dumps(data, default=lambda value: value.decode("utf-8") if isinstance(value, bytes)
+                             else value.tolist()))
+        except (OSError, KeyError, ValueError) as exc:
+            parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":

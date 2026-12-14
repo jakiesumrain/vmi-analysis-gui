@@ -1,12 +1,13 @@
 """Experimental electron–ion partial covariance across delay positions."""
 
+import asyncio
 import csv
 import json
 from math import isfinite
 from pathlib import Path
 import sys
 
-from nicegui import run, ui
+from nicegui import ui
 import plotly.graph_objects as go
 
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
@@ -79,6 +80,14 @@ def inversion_label(cfg):
     return label
 
 
+def inversion_choices():
+    return ELECTRON_BACKENDS if shared.julia_backend_available("pbasex") else {"pyabel": ELECTRON_BACKENDS["pyabel"]}
+
+
+def scan_defaults():
+    return {**SCAN_DEFAULTS, "electron_backend": "pyabel"} if shared.SERVER else SCAN_DEFAULTS
+
+
 def ion_gate_label(cfg):
     low, high = cfg.get("tof_min"), cfg.get("tof_max")
     if low is None or high is None:
@@ -105,17 +114,16 @@ def pair_positions(ions, electrons):
 
 
 def scan_job(values, *, tof_map=False):
-    if shared.SERVER:
-        raise ValueError("The covariance workflow requires a local server.")
-    backend = values.get("electron_backend", "pbasex")
-    if backend not in ELECTRON_BACKENDS:
-        raise ValueError("Choose a supported electron inversion backend.")
+    backend = values.get("electron_backend", scan_defaults()["electron_backend"])
+    if backend not in inversion_choices():
+        raise ValueError("Choose an available electron inversion backend. Shared pBASEX requires a managed checkout.")
     snapshot = centroid_settings()
     vmi = snapshot["vmi_picasso"]
     detection = scan_centroid_metadata(vmi, values.get("centroid_backend", SCAN_DEFAULTS["centroid_backend"]))
     picasso = vmi["backend"] == "picasso"
     paths = {}
-    julia_inputs = ("basis", "repo") if backend == "pbasex" else ()
+    managed_repo = shared.managed_checkout("pbasex") if backend == "pbasex" else None
+    julia_inputs = (("basis",) if managed_repo else ("basis", "repo")) if backend == "pbasex" else ()
     for key in ("ion", "electron", "output", *julia_inputs):
         if not values.get(key) or not values[key].strip():
             raise ValueError(f"Choose the {key} path.")
@@ -129,9 +137,12 @@ def scan_job(values, *, tof_map=False):
     cfg.update(electron_backend=backend, subtract_background=boolean(values["subtract_background"]),
                rotation=integer(values["rotation"], "rotation"))
     if backend == "pbasex":
-        julia_executable()
-        cfg.update(repo=str(pbasex_repo_path(paths["repo"])),
+        if managed_repo is None:
+            julia_executable()
+        cfg.update(repo=str(managed_repo or pbasex_repo_path(paths["repo"])),
                    basis=str(input_file(paths["basis"], HDF5_SUFFIXES, "pBASEX basis")))
+        if managed_repo:
+            cfg["pbasex_runtime_id"] = shared.SERVER.julia.pbasex_id
     else:
         cfg.update(abel_method=values.get("abel_method", "hansenlaw"),
                    symmetry_axis=values.get("symmetry_axis", "none"))
@@ -157,7 +168,8 @@ def scan_job(values, *, tof_map=False):
         raise ValueError("Center, regularization, gradient, delay limit and seed must be nonnegative.")
     if cfg["rotation"] not in (0, 90, 180, 270) or cfg["alpha"] <= 0 or cfg["resolution"] < 1:
         raise ValueError("Choose a quarter-turn rotation and positive calibration and histogram resolution.")
-    validate_energy_coverage(cfg, windows)
+    if not managed_repo:
+        validate_energy_coverage(cfg, windows)
     if cfg["block"] < 1 or cfg["replicates"] < 0 or cfg["replicates"] == 1:
         raise ValueError("Use a positive block length and either zero or at least two bootstrap draws.")
     if picasso and (cfg["box"] < 3 or cfg["box"] % 2 == 0):
@@ -191,6 +203,7 @@ def scan_job(values, *, tof_map=False):
     vmi["gmd"]["enable_gmd_weighting"] = False
     command = [sys.executable, "-m", "vmi_analysis.tof_energy_covariance"] if tof_map else MODULE
     for index, (delay, ion, electron) in enumerate(pairs, 1):
+        ion, electron = shared.checked_path(ion), shared.checked_path(electron)
         if not any(f.is_file() for f in electron.glob(pattern)):
             raise ValueError(f"No camera files match {pattern} in {electron}.")
         destination = output / electron.name
@@ -198,10 +211,16 @@ def scan_job(values, *, tof_map=False):
             job.extra[f"covariance_map_{index}"] = str(destination / ARCHIVE)
         set_scan_centroid_destination(vmi, electron, destination, stem)
         centroid = centroid_job(snapshot, checkpoint_only=True)
+        checkpoint_cache = cache / electron.name
         job.stages.append(Stage(f"{delay:g} mm · Centroid electrons",
-                                centroid.cmd + ["--checkpoint-cache", str(cache/electron.name)], centroid.cwd))
+                                centroid.cmd + ["--checkpoint-cache", str(checkpoint_cache)], centroid.cwd))
+        args = [*command, "position", str(ion), str(destination), str(delay), json.dumps(cfg)]
+        if shared.SERVER:
+            args.extend(("--camera-dir", str(electron), "--checkpoint-cache", str(checkpoint_cache)))
+        if managed_repo:
+            args.extend(("--managed-pbasex", str(managed_repo)))
         job.stages.append(Stage(f"{delay:g} mm · Match shots and calculate covariance",
-                                [*command, "position", str(ion), str(destination), str(delay), json.dumps(cfg)], job.cwd))
+                                args, job.cwd))
     if not tof_map:
         job.stages.append(Stage("Collect delay scan", [*MODULE, "collect", str(output)], job.cwd))
     return job
@@ -426,8 +445,9 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
         status = ui.label("Loading yields from matched shots…").classes("vmi-caption").props("role=status")
 
     async def load():
-        results = await run.io_bound(saved_yields, output, rows, replicates=cfg["replicates"],
-                                     block=cfg.get("block", 1), seed=cfg.get("seed", 42))
+        results = await asyncio.to_thread(saved_yields, output, rows, replicates=cfg["replicates"],
+                                          block=cfg.get("block", 1), seed=cfg.get("seed", 42),
+                                          check_path=shared.checked_path)
         if target.is_deleted or results is None:
             return
         data, histograms = results
@@ -512,6 +532,7 @@ def show_yield_results(output, rows, cfg, low_band, ion_unit, slides, on_ready):
 
 
 def show_energy_results(path, cfg, slides):
+    path = shared.checked_path(path)
     theme.form_section("Partial covariance by electron energy and delay")
     if not path.is_file():
         ui.label("Run the scan with energy bins to generate the maps and traces.").classes("vmi-caption")
@@ -566,7 +587,7 @@ def show_results(job):
 
 
 def read_covariance_rows(path):
-    with path.open(encoding="utf-8", newline="") as stream:
+    with shared.checked_path(path).open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
 
 
@@ -578,7 +599,7 @@ def read_saved_scan(output):
     if any(not name or Path(name).name != name or name in (".", "..") for name in folders):
         raise ValueError("The saved covariance CSV contains an invalid delay folder.")
     for row in rows:
-        path = output / row["electron_folder"] / "settings.json"
+        path = shared.checked_path(output / row["electron_folder"] / "settings.json")
         if path.is_file():
             cfg = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(cfg, dict) or not {"source", "zero_mm", "replicates"}.issubset(cfg):
@@ -668,8 +689,8 @@ def render_results(output, rows, cfg):
             sigma_status.set_text("Recalculating bootstrap errors from saved shots…")
             sigma_status.set_visibility(True)
             try:
-                rows = await run.io_bound(restore_standard_errors, output, rows,
-                                          **{key: cfg[key] for key in ("replicates", "block", "seed")})
+                rows = await asyncio.to_thread(restore_standard_errors, output, rows, check_path=shared.checked_path,
+                                               **{key: cfg[key] for key in ("replicates", "block", "seed")})
                 legacy_pending = False
             except (OSError, ValueError, KeyError) as exc:
                 ui.notify(f"Could not calculate bootstrap errors: {exc}", type="warning")
@@ -711,9 +732,6 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
     summary = ("Map shot-to-shot covariance between ion TOF and electron energy at each delay." if tof_map else
                "Measure covariance between gated ion counts and electron yield at each delay.")
     theme.panel_header(job_name, summary, view=view)
-    if shared.SERVER:
-        ui.label("This covariance panel runs on a local server.").classes("vmi-caption")
-        return
     store = shared.settings_store()
     settings_key = TOF_SETTINGS_KEY if tof_map else "shot_covariance"
     number_fields = TOF_NUMBERS if tof_map else NUMBERS
@@ -721,7 +739,8 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
     def save(control, key):
         inherited = f"shot_covariance.{key}"
         if tof_map and key not in ENERGY_FIELDS and key != "centroid_backend" and inherited in store:
-            control.value = store[inherited]
+            if key != "electron_backend" or store[inherited] in inversion_choices():
+                control.value = store[inherited]
         fields[key] = persist(control, f"{settings_key}.{key}")
         return fields[key]
 
@@ -771,14 +790,22 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
         ui.label("Other detection settings come from Centroiding. Matching checkpoints in the output "
                  "directory are reused.").classes("vmi-caption")
         theme.form_section("Electron inversion")
-        backend = save(ui.select(ELECTRON_BACKENDS, value=SCAN_DEFAULTS["electron_backend"], label="Inversion backend")
-                       .classes("w-full").props("outlined dense"), "electron_backend")
+        choices = inversion_choices()
+        backend = ui.select(choices, value=scan_defaults()["electron_backend"], label="Inversion backend") \
+            .classes("w-full").props("outlined dense")
+        if "pbasex" in choices:
+            save(backend, "electron_backend")
+        else:
+            backend.disable()
         sibling = Path(shared.workspace_root()).parent / "PBASEX-Julia"
         with field_grid().bind_visibility_from(backend, "value", lambda value: value == "pbasex"):
             save(path_input("pBASEX basis (.h5)", store.get("pes_julia.basis", ""), browse="file",
                             filters=list(HDF5_SUFFIXES)), "basis")
-            save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
-                            str(sibling) if sibling.is_dir() else ""), browse="dir"), "repo")
+            if shared.SERVER:
+                ui.label("Uses the server-managed PBASEX-Julia checkout.").classes("vmi-caption")
+            else:
+                save(path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
+                                str(sibling) if sibling.is_dir() else ""), browse="dir"), "repo")
         numbers("center_x", "center_y", "resolution")
         with field_grid(3):
             for key in ("alpha", "reg"):

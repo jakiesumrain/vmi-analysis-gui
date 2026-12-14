@@ -9,6 +9,7 @@ from pathlib import Path
 CENTROID_MODULE = "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch"
 PBASEX_MODULE = "vmi_analysis.pes_julia"
 GATED_SPECTRA_MODULE = "vmi_analysis.ion_gated_electron_spectra"
+COVARIANCE_MODULES = {"vmi_analysis.shot_covariance", "vmi_analysis.tof_energy_covariance"}
 ENV_KEYS = ("VMI_MANAGED_JULIA_EXE", "VMI_MANAGED_PBASEX_PROJECT", "VMI_MANAGED_JULIA_ID")
 
 
@@ -113,6 +114,6 @@ def command_checkout(command):
         return "hgcm", value("--hgcm-repo")
     if command[2] == PBASEX_MODULE:
         return "pbasex", value("--pbasex-repo")
-    if command[2] == GATED_SPECTRA_MODULE and (repo := value("--managed-pbasex")):
+    if (command[2] == GATED_SPECTRA_MODULE or command[2] in COVARIANCE_MODULES) and (repo := value("--managed-pbasex")):
         return "pbasex", repo
     return None

@@ -348,10 +348,21 @@ def correct_collection(source, output, options, *, windows):
     print(f"Acquisition collection ready: {collection}", flush=True)
 
 
+def validate_timewalk_seed(path):
+    try:
+        with h5py.File(path, "r") as file:
+            matrix = file.get("TimewalkMatrix")
+            if not isinstance(matrix, h5py.Dataset) or not matrix.size:
+                raise ValueError("The timewalk seed needs a nonempty /TimewalkMatrix dataset.")
+    except OSError as exc:
+        raise ValueError("Could not read the timewalk seed HDF5 file.") from exc
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--validate-timewalk-seed", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--apply-timewalk-correction", action="store_true",
                         help="Apply a timewalk correction to the input HDF5 and write a separate HDF5 file.")
     parser.add_argument("--metadata-output", type=Path,
@@ -370,6 +381,14 @@ def main(argv=None):
             parser.add_argument(f"--{option.flag}", choices=option.choices or None,
                                 type=int if type(option.default) is int else str)
     options = parser.parse_args(argv)
+    if options.validate_timewalk_seed is not None:
+        try:
+            validate_timewalk_seed(options.validate_timewalk_seed)
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        return
+    if options.input is None or options.output is None:
+        parser.error("--input and --output are required.")
     values = {key.replace("_", "-"): value for key, value in vars(options).items()}
     source = options.input.expanduser().resolve()
     matrix = options.timewalk_file.expanduser().resolve() if options.timewalk_file else None

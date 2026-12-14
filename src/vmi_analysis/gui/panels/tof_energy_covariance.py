@@ -1,20 +1,23 @@
 """Ion workbench panel and Agent operation for TOF–electron covariance."""
 
+import asyncio
 from functools import partial
+import json
 from pathlib import Path
+import sys
 
-import h5py
-from nicegui import run, ui
+from nicegui import ui
 import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_pipeline_backend import LUNA_DEFAULTS
-from vmi_analysis.tof_energy_covariance import archives
+from vmi_analysis.tof_energy_covariance import ARCHIVE, archives, read_map
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, number, resolve_path
 from ..centroid_plots import _style, style_delay_scan_fonts
 from ..jobs import TERMINAL
+from ..panel_probe import run_panel_probe
 from ..plot_deck import capture_figure, powerpoint_button
 from . import shot_covariance
 from .centroid import centroid_backend_choices, centroid_result_label
@@ -24,6 +27,7 @@ from .ion_pipeline_options import ALGORITHMS, COUNT_SOURCES, WSL_FIELDS
 
 JOB_NAME = shot_covariance.TOF_JOB_NAME
 MODES = {"gmd": "GMD2 only", "gmd_4d": "GMD2 + 4d yield"}
+MODULE = [sys.executable, "-m", "vmi_analysis.tof_energy_covariance"]
 
 
 def _map_artifacts(job):
@@ -31,9 +35,7 @@ def _map_artifacts(job):
 
 
 def _prepare_agent(_jobs, params):
-    if shared.SERVER:
-        raise ValueError("The covariance workflow requires a local server.")
-    defaults = {**LUNA_DEFAULTS, **shot_covariance.SCAN_DEFAULTS, "source": "clusters",
+    defaults = {**LUNA_DEFAULTS, **shot_covariance.scan_defaults(), "source": "clusters",
                 **{key: default for key, (_, default) in shot_covariance.TOF_NUMBERS.items()}}
     store = shared.settings_store()
     values = {**defaults, **{key: store.get(f"{shot_covariance.TOF_SETTINGS_KEY}.{key}", "") for key in WSL_FIELDS},
@@ -43,7 +45,9 @@ def _prepare_agent(_jobs, params):
             raise ValueError(f"Enter a valid {key.replace('_', ' ')}.")
     paths = ["ion", "electron", "output"]
     if values["electron_backend"] == "pbasex":
-        paths += ["basis", "repo"]
+        paths.append("basis")
+        if not shared.SERVER:
+            paths.append("repo")
     for key in paths:
         if not values.get(key):
             raise ValueError(f"Choose the {key} path.")
@@ -63,7 +67,7 @@ def _prepare_agent(_jobs, params):
 
 
 def _map_measurement(_jobs, job, params):
-    entries = archives(shared.checked_path(job.extra["output"], cwd=job.cwd))
+    entries = _archive_entries(shared.checked_path(job.extra["output"], cwd=job.cwd))
     if not params:
         return {"delays": [
             {"delay_mm": float(meta["delay_mm"]), "delay_ps": float(meta["delay_ps"]),
@@ -80,17 +84,17 @@ def _map_measurement(_jobs, job, params):
     if entry is None:
         raise ValueError("Choose a recorded stage position in mm from the completed run.")
     path, meta = entry
-    with h5py.File(path, "r") as file:
-        bins, bounds = [], []
-        for axis, key in (("tof_edges_ns", "tof_ns"), ("electron_edges_ev", "energy_ev")):
-            edges = file[f"axes/{axis}"][:]
-            coordinate = number(params[key])
-            if not edges[0] <= coordinate <= edges[-1]:
-                raise ValueError(f"Choose {key} within the saved map grid.")
-            index = min(int(np.searchsorted(edges, coordinate, side="right")) - 1, len(edges) - 2)
-            bins.append(index)
-            bounds.append(edges[index:index + 2].tolist())
-        cell = {key: float(file[f"maps/{controls}/{key}"][tuple(bins)]) for key in ("covariance", "se", "lo", "hi")}
+    data = _map_arrays(path, controls)
+    bins, bounds = [], []
+    for axis, key in (("tof_edges_ns", "tof_ns"), ("electron_edges_ev", "energy_ev")):
+        edges = data[axis]
+        coordinate = number(params[key])
+        if not edges[0] <= coordinate <= edges[-1]:
+            raise ValueError(f"Choose {key} within the saved map grid.")
+        index = min(int(np.searchsorted(edges, coordinate, side="right")) - 1, len(edges) - 2)
+        bins.append(index)
+        bounds.append(edges[index:index + 2].tolist())
+    cell = {key: float(data[key][tuple(bins)]) for key in ("covariance", "se", "lo", "hi")}
     cell = {key: value if np.isfinite(value) else None for key, value in cell.items()}
     return {"archive": str(path), "delay_mm": delay, "delay_ps": float(meta["delay_ps"]),
             "controls": controls, "matched_shots": int(meta["matched"]), "tof_bin_ns": bounds[0],
@@ -99,7 +103,7 @@ def _map_measurement(_jobs, job, params):
 
 
 def agent_operations():
-    if shared.SERVER:
+    if not shared.agent_enabled():
         return ()
     parameters = {
         "ion": {"type": "path", "description": "Ion scan root with frame-numbered TPX3 delay subfolders"},
@@ -111,7 +115,7 @@ def agent_operations():
         "dataset": {"type": "string", "description": "Camera frame dataset within each HDF5 file"},
         "centroid_backend": {"type": "string", "choices": list(centroid_backend_choices()),
                              "description": "Electron centroiding. HGCM uses the saved HGCM settings from Centroiding."},
-        "electron_backend": {"type": "string", "choices": list(shot_covariance.ELECTRON_BACKENDS)},
+        "electron_backend": {"type": "string", "choices": list(shot_covariance.inversion_choices())},
         "rotation": {"type": "integer", "unit": "degrees CCW", "choices": [0, 90, 180, 270]},
         "abel_method": {"type": "string", "choices": list(shot_covariance.ABEL_METHODS), "description": "PyAbel only"},
         "symmetry_axis": {"type": "string", "choices": ["none", "vertical", "horizontal", "both"],
@@ -130,14 +134,17 @@ def agent_operations():
         "wsl_distribution": {"type": "string", "description": "Optional Windows WSL distribution. Uses the saved setting if omitted."},
         "wsl_executable": {"type": "string", "description": "Optional LUNA executable in WSL. Uses the saved setting if omitted."},
     }
+    if shared.SERVER:
+        for key in ("repo", *WSL_FIELDS):
+            parameters.pop(key, None)
     for key, (label, default) in shot_covariance.TOF_NUMBERS.items():
         parameters[key] = {"type": "integer" if key in shot_covariance.INTEGERS else "number",
                            "default": default, "description": label}
-    for key, value in (LUNA_DEFAULTS | shot_covariance.SCAN_DEFAULTS | {"source": "clusters"}).items():
+    for key, value in (LUNA_DEFAULTS | shot_covariance.scan_defaults() | {"source": "clusters"}).items():
         parameters[key]["default"] = value
     description = {
         "panel": JOB_NAME,
-        "summary": "Use a local server to pair ion and electron shots across a scan and calculate TOF versus "
+        "summary": "Pair ion and electron shots across a scan and calculate TOF versus "
                    "electron energy partial covariance maps for GMD2 and GMD2 plus 4d yield.",
         "parameters": parameters,
         "measurements": {
@@ -153,12 +160,28 @@ def agent_operations():
                            artifacts=_map_artifacts, measure_result=_map_measurement),)
 
 
+def _archive_entries(directory):
+    if not shared.SERVER:
+        return archives(directory)
+    paths = [str(shared.checked_path(path)) for path in directory.glob(f"*/{ARCHIVE}")]
+    if not paths:
+        return []
+    return [(Path(path), meta) for path, meta in json.loads(run_panel_probe([*MODULE, "catalog", *paths]))]
+
+
+def _map_arrays(path, mode):
+    if not shared.SERVER:
+        return read_map(path, mode)
+    result = json.loads(run_panel_probe([*MODULE, "view", str(shared.checked_path(path)), mode]))
+    return {key: np.asarray(values) for key, values in result.items()}
+
+
 def find_saved_maps(directory, sources):
     candidates = sorted((path for path in directory.iterdir()
                          if path.is_dir() and path.name.startswith(shot_covariance.TOF_RUN_PREFIX)),
                         key=lambda path: path.stat().st_mtime_ns, reverse=True)
     for output in (directory, *candidates):
-        entries = archives(output)
+        entries = _archive_entries(shared.checked_path(output))
         if entries and (output == directory or all(
                 Path(entries[0][1][key]).resolve() == path for key, path in sources.items())):
             return output, entries
@@ -166,11 +189,9 @@ def find_saved_maps(directory, sources):
 
 
 def map_figure(path, mode, color_limit, *, highlight=False):
-    with h5py.File(path, "r") as file:
-        tof = file["axes/tof_edges_ns"][:]
-        energy = file["axes/electron_edges_ev"][:]
-        group = file[f"maps/{mode}"]
-        value, error, low, high = (group[key][:].T for key in ("covariance", "se", "lo", "hi"))
+    data = _map_arrays(path, mode)
+    tof, energy = data["tof_edges_ns"], data["electron_edges_ev"]
+    value, error, low, high = (data[key].T for key in ("covariance", "se", "lo", "hi"))
     x = np.broadcast_to(tof[:-1], value.shape)
     x_end = np.broadcast_to(tof[1:], value.shape)
     y = np.broadcast_to(energy[:-1, None], value.shape)
@@ -237,7 +258,7 @@ def render_results(output, entries):
         control.on_value_change(redraw)
 
     async def capture_map(path, controls, ranges, mark_intervals):
-        figure = await run.io_bound(map_figure, path, controls, color_limit, highlight=mark_intervals)
+        figure = await asyncio.to_thread(map_figure, path, controls, color_limit, highlight=mark_intervals)
         figure.update_layout(ranges)
         figure.update_traces(customdata=None, hovertemplate=None, selector=dict(type="heatmap"))
         return await capture_figure(figure)
@@ -268,7 +289,7 @@ def render_results(output, entries):
 
 def show_results(job):
     output = Path(job.extra["output"])
-    render_results(output, archives(output))
+    render_results(output, _archive_entries(output))
 
 
 def show_saved(view, fields):

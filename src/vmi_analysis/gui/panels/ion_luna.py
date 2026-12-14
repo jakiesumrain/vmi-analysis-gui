@@ -5,7 +5,6 @@ from functools import partial
 from pathlib import Path
 import sys
 
-import h5py
 from nicegui import ui
 
 from vmi_analysis.agent_backend import CLUSTERING_SKILL
@@ -18,6 +17,7 @@ from ..shared import checked_path, workspace_root
 from .. import shared, theme
 from ..agent_panels import PanelOperation, SkillLaunch, boolean, resolve_path
 from ..jobs import Job, JobManager, Stage
+from ..panel_probe import run_panel_probe
 from ..resources import command_access, overlaps
 from .common import (REPO_ROOT, JobView, action_bar, adopt_agent_form, check_grid, field_grid, num_input,
                      open_folder_button, path_input, persist)
@@ -250,13 +250,8 @@ def _prepare_timewalk_workflow(registry, jobs, params):
         if initial_seed.suffix.lower() not in HDF5_TYPES or not initial_seed.is_file():
             raise ValueError("Choose an existing timewalk seed HDF5 file.")
         with jobs.preview_read_access([initial_seed]):
-            try:
-                with h5py.File(initial_seed, "r") as file:
-                    matrix = file.get("TimewalkMatrix")
-                    if not isinstance(matrix, h5py.Dataset) or not matrix.size:
-                        raise ValueError("The timewalk seed needs a nonempty /TimewalkMatrix dataset.")
-            except OSError as exc:
-                raise ValueError("Could not read the timewalk seed HDF5 file.") from exc
+            run_panel_probe([sys.executable, "-m", "vmi_analysis.ion_luna", "--validate-timewalk-seed",
+                             str(initial_seed)])
 
     # Reject the same raw frames even if a file is also specified via its parent directory.
     selected_files = set()

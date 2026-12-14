@@ -5,9 +5,7 @@ import csv
 from functools import partial
 import io
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 
 from nicegui import background_tasks, ui
@@ -20,8 +18,8 @@ from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPL
 
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, style_delay_scan_fonts
-from ..job_sandbox import panel_command
 from ..jobs import Job, ResourceBusyError
+from ..panel_probe import run_panel_probe
 from ..plot_deck import capture_figure, powerpoint_button
 from ..settings import ION_GATED_SPECTRA_KEY as SETTINGS_KEY, ION_GATED_SPECTRA_VIEW_DEFAULTS
 from .common import JobView, action_bar, field_grid, num_input, path_input, persist, plot_range_fields, relayout_axis
@@ -53,17 +51,7 @@ def _inspect(sources, gates=None, energy_bin_width=None):
         command.append(f"--energy-bin-width={energy_bin_width}")
     if managed := shared.managed_checkout("pbasex"):
         command.append(f"--managed-pbasex={managed}")
-    env = {**os.environ, "VMI_WORKSPACE_DIR": str(account.root), "VMI_SHARED_CONFIG": "",
-           "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1"}
-    cwd = str(account.root)
-    if not server.manual_only:
-        command = panel_command(command, cwd, *roots)
-        cwd = None
-    result = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            capture_output=True, encoding="utf-8", timeout=60)
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or "Could not inspect the covariance archives.")
-    return json.loads(result.stdout)
+    return json.loads(run_panel_probe(command))
 
 
 def source_details(path):
@@ -383,7 +371,7 @@ def build(jobs):
                     path = shared.checked_path(value, cwd=shared.workspace_root())
                     with jobs.preview_read_access([path]):
                         found, details = await asyncio.to_thread(source_details, path)
-                except (OSError, ValueError, KeyError, ResourceBusyError, subprocess.TimeoutExpired) as exc:
+                except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
                     message = str(exc)
             if value != source_text() or archive.is_deleted:
                 return
@@ -417,7 +405,7 @@ def build(jobs):
                 return
             with form:
                 view.attach(jobs.submit(job))
-        except (OSError, ValueError, KeyError, ResourceBusyError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
             if not form.is_deleted:
                 with form:
                     ui.notify(str(exc), type="warning")

@@ -79,7 +79,9 @@ class TofEnergyCovarianceTests(unittest.TestCase):
             self.assertIsNone(value["bootstrap_se"])
             with self.assertRaisesRegex(ValueError, "within the saved map grid"):
                 registry.measure(jobs, job.id, {**cell, "energy_ev": 3})
-            with patch.object(shared, "SERVER", object()), self.assertRaisesRegex(ValueError, "local server"):
+            with (patch.object(shared, "SERVER", object()),
+                  patch.object(shared, "current_account", side_effect=shared.WorkspaceDenied("Sign in")),
+                  self.assertRaisesRegex(ValueError, "Sign in")):
                 registry.prepare(jobs, "tof_energy_covariance", params)
 
     def test_gated_spectra_accept_a_file_delay_folder_or_run_folder(self):

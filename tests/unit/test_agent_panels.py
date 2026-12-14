@@ -1294,6 +1294,7 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(failed.status, "failed")
         self.assertEqual([stage.status for stage in failed.stages], ["done", "failed", "cancelled", "cancelled"])
 
+    @patch("vmi_analysis.gui.panel_probe.panel_command", new=lambda command, *_: command)
     def test_timewalk_workflow_can_extend_a_master_without_overwriting_it(self):
         for name in ("first", "second"):
             _write_prefixed_frame(self.datasets / f"{name}.tpx3")
@@ -1377,6 +1378,7 @@ class AgentPanelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"Skipped all.+last_restart \(3 segments\)"):
             self.registry.prepare(self.jobs, operation, params | {"recordings": [item["input"] for item in skipped]})
 
+    @patch("vmi_analysis.gui.panel_probe.panel_command", new=lambda command, *_: command)
     def test_agent_authorizes_one_timewalk_batch_before_preflight(self):
         for name, clocks in (("scan11/first", (100, 200)), ("scan11/nested/second", (200, 300)),
                              ("scan12", (200, 100))):
@@ -1454,6 +1456,7 @@ class AgentPanelTests(unittest.TestCase):
             submit.assert_called_once()
             self.assertIn("Approve and run", clicks)
 
+    @patch("vmi_analysis.gui.panel_probe.panel_command", new=lambda command, *_: command)
     def test_timewalk_authorization_checks_settings_paths_and_replacement(self):
         for name in ("inside", "outside"):
             _write_prefixed_frame(self.datasets / f"{name}.tpx3")
