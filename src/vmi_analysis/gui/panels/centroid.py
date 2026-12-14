@@ -1,4 +1,4 @@
-"""Panel: Picasso centroiding with saved fields and explicit CLI inputs."""
+"""Electron centroiding panel with saved fields and explicit CLI inputs."""
 
 from importlib.resources import files
 from copy import deepcopy
@@ -13,7 +13,7 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, HGCM_RECOVERY_CENTER_KEYS, centroid_cli_args, load_settings, section as _section,
+    ABEL_CENTER_KEYS, DEFAULT_CONFIG, centroid_cli_args, load_settings, section as _section,
     selected_quadrants, validate_checkpoint_filename, validate_settings,
 )
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
@@ -27,7 +27,9 @@ from ..jobs import Job, JobManager
 from .. import shared, theme
 from ..centroid_plots import (COLORMAPS, PLOT_HEIGHT, RESULT_COLORMAP_DEFAULTS,
                               linear_axis_limits, log_count_limits, tuning_figure, summary_figure, plot_options)
-from ..settings import centroid_panel_options, centroid_settings, storage_key, output_dir as _output_dir
+from ..settings import (
+    RETIRED_HGCM_RECOVERY_KEYS, centroid_panel_options, centroid_settings, storage_key, output_dir as _output_dir,
+)
 from .abel_quadrants import abel_quadrant_fields
 from .common import (JobView, REPO_ROOT, action_bar, adopt_agent_form, field_grid, file_url,
                      num_input, open_folder_button, path_input, persist, zoomable_image,
@@ -81,10 +83,6 @@ FIELDS = [
     ("hgcm", "hgcm_saturation", "float", "Saturation level (ADU, blank = off)"),
     ("hgcm", "hgcm_gradient_warm_start", "bool", "Gradient warm start"),
     ("hgcm", "hgcm_split_min_rms_gain", "float", "Split minimum RMS gain (ADU, blank = off)"),
-    ("hgcm", "hgcm_central_recovery", "bool", "Central flash recovery (experimental)"),
-    ("hgcm", "hgcm_recovery_center_x", "float", "Recovery center X (zero-based column)"),
-    ("hgcm", "hgcm_recovery_center_y", "float", "Recovery center Y (zero-based row)"),
-    ("hgcm", "hgcm_recovery_radius", "float", "Recovery radius (pixels)"),
     ("processing", "enable_parallel", "bool", "Parallel processing"),
     ("processing", "num_cores", "int", "CPU cores"),
     ("processing", "enable_dark_subtraction", "bool", "Dark subtraction"),
@@ -143,23 +141,17 @@ def centroid_backend_choices():
 
 
 def scan_centroid_backend_field(save):
-    backend = ui.select(centroid_backend_choices(), label="Centroiding backend", value="picasso") \
+    choices = centroid_backend_choices()
+    backend = ui.select(choices, label="Centroiding backend", value="picasso") \
         .classes("w-full").props("outlined dense")
-    if not shared.julia_backend_available("hgcm"):
-        backend.disable()
-    else:
+    if "hgcm" in choices:
         save(backend, "centroid_backend")
+        ui.label("Uses saved HGCM settings from Centroiding.").classes("vmi-caption") \
+            .bind_visibility_from(backend, "value", lambda value: value == "hgcm")
+    else:
+        backend.disable()
     ui.label("Standard PicassoSR").classes("vmi-caption") \
         .bind_visibility_from(backend, "value", lambda value: value == "picasso")
-    if shared.julia_backend_available("hgcm"):
-        store = shared.settings_store()
-        recovery_key = storage_key("hgcm", "hgcm_central_recovery")
-        store.setdefault(recovery_key, False)
-        ui.label().classes("vmi-caption").bind_text_from(
-            store, recovery_key,
-            lambda enabled: f"Uses saved HGCM settings from Centroiding. Central flash recovery is "
-                            f"{'on' if enabled else 'off'}.",
-        ).bind_visibility_from(backend, "value", lambda value: value == "hgcm")
     return backend
 
 
@@ -168,7 +160,7 @@ def scan_centroid_metadata(vmi, backend):
         raise ValueError("Choose a supported centroiding backend for this workbench.")
     vmi["backend"] = backend
     if backend == "hgcm":
-        metadata = {"centroid_backend": backend, "hgcm_central_recovery": vmi["hgcm"]["hgcm_central_recovery"]}
+        metadata = {"centroid_backend": backend}
         if shared.managed_checkout("hgcm"):
             metadata["hgcm_runtime_id"] = shared.SERVER.julia.hgcm_id
         return metadata
@@ -195,14 +187,14 @@ def set_scan_centroid_destination(vmi, source, destination, checkpoint_stem):
 
 def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
     cwd = centroid_dir(CENTROID_DIR)
+    snapshot = deepcopy(snapshot)
     vmi = snapshot["vmi_picasso"]
+    vmi["picasso_mode"] = "standard"
+    defaults = _section(DEFAULT_CONFIG, "hgcm")
+    vmi["hgcm"].update({key: defaults[key] for key in RETIRED_HGCM_RECOVERY_KEYS})
     managed = shared.managed_checkout("hgcm") if vmi["backend"] == "hgcm" else None
     if vmi["backend"] == "hgcm" and shared.SERVER and managed is None:
         raise ValueError("HGCM requires a server-managed checkout in shared mode.")
-    if managed or vmi["picasso_mode"] != "standard":
-        snapshot = deepcopy(snapshot)
-        vmi = snapshot["vmi_picasso"]
-        vmi["picasso_mode"] = "standard"
     if managed:
         vmi["hgcm"]["hgcm_repo"] = str(managed)
     processing = vmi["processing"]
@@ -280,10 +272,6 @@ def agent_operations():
         if choices:
             parameters[key]["choices"] = choices
     parameters["backend"]["choices"] = list(centroid_backend_choices())
-    if shared.julia_backend_available("hgcm"):
-        parameters["hgcm_central_recovery"]["description"] += (
-            ". Suppress unresolved low-energy structure in the central image. Supply both recovery center coordinates."
-        )
     parameters["h5_pattern"]["description"] = "Filename-only glob in the HDF5 directory"
     parameters["h5_dir"]["description"] = "Required directory containing camera HDF5 files"
     parameters["output_dir"]["description"] = "Output directory. Defaults to centroiding/vmi_output in the workspace."
@@ -434,12 +422,6 @@ def build(jobs: JobManager) -> None:
                 if key == "hgcm_split_min_rms_gain":
                     wid.tooltip("Compare one profile with two for each fitted candidate. "
                                 "Accept two profiles only when the fit improves by at least this amount.")
-                if key == "hgcm_central_recovery":
-                    wid.tooltip("Suppress unresolved low-energy structure by subtracting a smooth background "
-                                "and refitting near the center. Check the 2D image for a central hollow.")
-                if key in (*HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius"):
-                    wid.min = 0
-                    wid.bind_visibility_from(widgets["hgcm", "hgcm_central_recovery", "bool"], "value")
                 if key == "enable_median_subtraction":
                     wid.bind_enabled_from(widgets[(section, "enable_dark_subtraction", "bool")], "value", not_)
                     wid.tooltip("Subtract the 3σ-clipped median of each frame.")
@@ -588,8 +570,7 @@ def _save(widgets) -> bool:
                 sec[key] = None
             elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation",
                                                    "hgcm_split_min_rms_gain", "mask_center_x",
-                                                   "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS,
-                                                   *HGCM_RECOVERY_CENTER_KEYS):
+                                                   "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS):
                 sec[key] = None
             else:
                 sec[key] = (int(v or 0) if kind == "int"

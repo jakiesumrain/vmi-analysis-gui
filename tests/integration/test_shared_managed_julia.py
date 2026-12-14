@@ -79,6 +79,7 @@ class ManagedJuliaIntegrationTests(unittest.TestCase):
             local_env = runtime.environment({runtime.hgcm, runtime.pbasex})
             vmi["hgcm"]["hgcm_output_dir"] = str(root / "local-centroids")
             local_hgcm = centroid.centroid_job(config)
+            self.assertNotIn("--hgcm-central-recovery", local_hgcm.cmd)
             with patch.dict(os.environ, local_env):
                 local_pes = pes_julia.spectrum_job(counts_path, basis, runtime.pbasex, center_x=21, center_y=21,
                                                     resolution=2)
@@ -104,6 +105,7 @@ class ManagedJuliaIntegrationTests(unittest.TestCase):
                 with self.subTest(mode=mode), account_mode(mode) as account:
                     vmi["hgcm"].update(hgcm_repo="stale local preference", hgcm_output_dir=str(account.root / mode))
                     hgcm = centroid.centroid_job(config)
+                    self.assertNotIn("--hgcm-central-recovery", hgcm.cmd)
                     pes = pes_julia.spectrum_job(counts_path, basis, None, center_x=21, center_y=21, resolution=2)
                     archive = account.root / "fit.json"
                     archive.write_text(json.dumps(dict(schema=ARCHIVE_SCHEMA,

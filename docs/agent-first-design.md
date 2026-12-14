@@ -42,8 +42,8 @@ Centroiding proposals default to Standard PicassoSR. On a shared server,
 use `/workspace` or `/datasets` paths. TOF–Electron Covariance defaults to
 Standard PicassoSR. Set
 `centroid_backend` to `hgcm` to use the HGCM settings saved in Centroiding.
-The proposal shows the selected backend and whether HGCM central recovery
-is enabled. [Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
+The proposal shows the selected backend.
+[Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
 
 `circularize_checkpoint` takes a raw Centroiding checkpoint path or a completed
 Centroiding job ID. It requires the histogram shape, center, and both output

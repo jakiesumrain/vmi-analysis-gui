@@ -21,9 +21,24 @@ from vmi_analysis.gmd2_shot_counts import _electron_frames
 from vmi_analysis.gui.panels import electron_delay_scan, shot_covariance, tof_energy_covariance
 from vmi_analysis.gui.panels.centroid import _prepare_agent, agent_operations, centroid_job, centroid_result_label
 from vmi_analysis.gui.resources import command_access, job_access
+from vmi_analysis.gui.settings import centroid_settings, storage_key
 
 
 class HGCMCentroidingTests(unittest.TestCase):
+    def test_saved_gui_settings_ignore_retired_hgcm_recovery(self):
+        with TemporaryDirectory() as directory:
+            legacy = Path(directory) / "config.toml"
+            legacy.write_text("[vmi_picasso.hgcm]\nhgcm_central_recovery = true\n"
+                              "hgcm_recovery_radius = 18.0\nhgcm_threshold = 33.0\n", encoding="utf-8")
+            defaults = load_settings()["vmi_picasso"]["hgcm"]
+            saved = {storage_key("hgcm", "hgcm_central_recovery"): True,
+                     storage_key("hgcm", "hgcm_recovery_center_x"): 60.0,
+                     storage_key("hgcm", "hgcm_recovery_center_y"): 59.0,
+                     storage_key("hgcm", "hgcm_recovery_radius"): 24.0}
+            for store in ({}, dict(saved)):
+                hgcm = centroid_settings(store, legacy)["vmi_picasso"]["hgcm"]
+                self.assertEqual(hgcm, {**defaults, "hgcm_threshold": 33.0})
+
     def test_scan_backend_is_explicit_and_hgcm_reuses_centroid_settings(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -65,16 +80,17 @@ class HGCMCentroidingTests(unittest.TestCase):
                 covariance = shot_covariance.scan_job({**values, "box": None, "gradient": None})
                 tof, review = tof_energy_covariance._prepare_agent(None, values)
 
-            self.assertEqual(review["Electron centroiding"], "HGCM (Julia) · Central flash recovery on")
+            self.assertEqual(review["Electron centroiding"], "HGCM (Julia)")
             self.assertEqual(tof.extra["panel_form"]["centroid_backend"], "hgcm")
             for job in (scan, covariance, tof):
                 args = parse_centroid_args(job.stages[0].cmd[3:])
                 vmi = args.settings["vmi_picasso"]
                 self.assertEqual(vmi["backend"], "hgcm")
                 self.assertEqual(vmi["hgcm"]["hgcm_threshold"], 36.)
-                self.assertTrue(vmi["hgcm"]["hgcm_central_recovery"])
-                self.assertEqual(vmi["hgcm"]["hgcm_recovery_center_x"], 75.)
-                self.assertEqual(vmi["hgcm"]["hgcm_recovery_radius"], 20.)
+                self.assertFalse(vmi["hgcm"]["hgcm_central_recovery"])
+                self.assertIsNone(vmi["hgcm"]["hgcm_recovery_center_x"])
+                self.assertNotIn("--hgcm-central-recovery", job.stages[0].cmd)
+                self.assertNotIn("hgcm_central_recovery", job.extra.get("settings", job.extra))
                 destination = Path(job.extra["output"]) / camera.name
                 self.assertEqual(Path(configured_output(args.settings)), destination)
                 self.assertTrue({repo, profile} <= job_access(job).reads)
@@ -130,37 +146,35 @@ class HGCMCentroidingTests(unittest.TestCase):
             self.assertIn(Path(job.extra["checkpoint"]), access.writes)
             operation, = agent_operations()
             self.assertIn("hgcm", operation.description["parameters"]["backend"]["choices"])
-            approved, summary = _prepare_agent(None, {
+            agent_inputs = {
                 "backend": "hgcm", "h5_dir": vmi["h5_dir"], "hgcm_repo": str(repo),
                 "hgcm_output_dir": vmi["hgcm"]["hgcm_output_dir"], "hgcm_profile": str(profile),
                 "hgcm_split_min_rms_gain": 4.0, "reuse_checkpoint": True,
-            })
+            }
+            approved, summary = _prepare_agent(None, agent_inputs)
             self.assertEqual(approved.cmd, job.cmd)
             self.assertEqual(summary["Centroiding backend"], "HGCM (Julia)")
 
             hgcm = vmi["hgcm"]
-            self.assertFalse(hgcm["hgcm_central_recovery"])
             self.assertNotIn("hgcm_adaptive_profile", operation.description["parameters"])
-            signatures = set()
-            for recovery in (False, True):
-                with self.subTest(recovery=recovery):
-                    new_options = dict(hgcm_central_recovery=recovery, hgcm_recovery_center_x=80.5,
-                                       hgcm_recovery_center_y=79, hgcm_recovery_radius=21.5)
-                    hgcm.update(new_options)
-                    manual = centroid_job(settings)
-                    parsed = parse_centroid_args(manual.cmd[3:]).settings["vmi_picasso"]
-                    self.assertEqual({key: parsed["hgcm"][key] for key in new_options}, new_options)
-                    signatures.add(checkpoint_signature(parsed, [], "none", None))
-                    agent, _ = _prepare_agent(None, {
-                        "backend": "hgcm", "h5_dir": vmi["h5_dir"], "hgcm_repo": str(repo),
-                        "hgcm_output_dir": hgcm["hgcm_output_dir"], "hgcm_profile": str(profile),
-                        "hgcm_split_min_rms_gain": 4.0, "reuse_checkpoint": True, **new_options,
-                    })
-                    self.assertEqual(agent.cmd, manual.cmd)
-            self.assertEqual(len(signatures), 2)
+            recovery = dict(hgcm_central_recovery=True, hgcm_recovery_center_x=80.5,
+                            hgcm_recovery_center_y=79, hgcm_recovery_radius=21.5)
+            self.assertTrue(recovery.keys().isdisjoint(operation.description["parameters"]))
+            hgcm.update(recovery)
+            manual = centroid_job(settings)
+            self.assertEqual(manual.cmd, job.cmd)
+            self.assertTrue(hgcm["hgcm_central_recovery"])
+            self.assertFalse(any(f"hgcm.{key}" in manual.extra["panel_form"] for key in recovery))
+            agent, _ = _prepare_agent(None, {**agent_inputs, **recovery})
+            self.assertEqual(agent.cmd, job.cmd)
+
+            direct = parse_centroid_args(centroid_cli_args(settings)).settings["vmi_picasso"]
+            self.assertEqual({key: direct["hgcm"][key] for key in recovery}, recovery)
+            self.assertNotEqual(checkpoint_signature(direct, [], "none", None),
+                                checkpoint_signature(parsed["vmi_picasso"], [], "none", None))
             hgcm["hgcm_recovery_center_x"] = None
             with self.assertRaisesRegex(ValueError, "HGCM recovery center"):
-                centroid_job(settings)
+                centroid_cli_args(settings)
 
     def test_hgcm_events_keep_zero_based_coordinates_and_empty_successful_shots(self):
         with TemporaryDirectory() as directory:

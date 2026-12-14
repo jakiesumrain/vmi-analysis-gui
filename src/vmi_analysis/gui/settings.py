@@ -2,13 +2,14 @@
 
 from pathlib import Path
 
-from vmi_analysis.centroiding.options import configured_output, load_settings, options, section
+from vmi_analysis.centroiding.options import HGCM_RECOVERY_CENTER_KEYS, configured_output, load_settings, options, section
 
 from vmi_analysis.paths import CENTROID_DIR
 from . import shared
 from .shared import centroid_dir, checked_path, settings_store
 LEGACY_CONFIG = CENTROID_DIR / "config.toml"
 MIGRATED_KEY = "centroid.settings_migrated"
+RETIRED_HGCM_RECOVERY_KEYS = ("hgcm_central_recovery", *HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius")
 ION_GATED_SPECTRA_KEY = "ion_gated_electron_spectra"
 ION_GATED_SPECTRA_VIEW_DEFAULTS = {
     "controls": "gmd",
@@ -28,7 +29,7 @@ def storage_key(group, key):
 def centroid_panel_options():
     """Yield settings exposed by the Centroiding form and its Agent operation."""
     return ((group, key, default) for group, key, default in options()
-            if group != "picasso_recovery" and key != "picasso_mode")
+            if group != "picasso_recovery" and key not in ("picasso_mode", *RETIRED_HGCM_RECOVERY_KEYS))
 
 
 def centroid_settings(store=None, legacy_path=None):

@@ -1348,21 +1348,6 @@ has configured a managed checkout. Select HGCM in the same backend
 field. The server supplies the checkout, and the measured profile can
 come from your workspace or the shared datasets.
 
-\textbf{HGCM central flash recovery.} Use this experimental option to
-suppress unresolved low-energy structure around the center of the VMI
-image. It subtracts a smooth local background and refits flashes so that
-the center can retain detections. Recovery can still suppress or shift
-genuine central flashes. Compare the same data with recovery off and on
-and inspect the 2D image for a hollow. Use the resulting central region
-only for qualitative inspection.
-
-The option is off by default and requires HGCM.jl PR~\#16 or newer.
-It works with either overlap method in Tuning and Batch mode. Enter the
-zero-based X (column) and Y (row) of the center in the raw frame and a
-radius in pixels (default 26). With the same fitter and background,
-recovery preserves the original detections at or beyond the radius.
-The command-line flag is \code{-{}-hgcm-central-recovery}.
-
 On the command line, select \code{--backend hgcm} and
 \code{--hgcm-repo} with the checkout path. HGCM defaults to
 \code{centroiding/vmi\_output\_hgcm}. Its checkpoints
@@ -2787,9 +2772,9 @@ uncertainty estimation.
 
 Choose the \emph{Centroiding backend} under \emph{Electron centroiding}.
 The default is Standard PicassoSR.
-HGCM uses the saved settings from the \hyperref[sec:centroiding]{Centroiding}
-panel, including central flash recovery and its raw-frame center and
-radius. The result caption and saved map record the centroiding backend
+HGCM uses the saved detector settings from the
+\hyperref[sec:centroiding]{Centroiding} panel. The result caption and
+saved map record the centroiding backend
 alongside the inversion backend.
 
 Select \emph{Run TOF covariance scan}. The scan reuses matching centroid
