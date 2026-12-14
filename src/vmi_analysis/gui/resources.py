@@ -134,6 +134,10 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         write(directory / f"dark_{method}_info.txt")
     elif module == "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch":
         read(value("--h5-dir"))
+        if value("--picasso-mode") == "central_recovery" and value("--backend") != "hgcm":
+            from vmi_analysis.centroiding.picasso_recovery import DEFAULT_PROFILE
+
+            read(value("--recovery-profile") or str(DEFAULT_PROFILE))
         if value("--backend") == "hgcm":
             read(value("--hgcm-repo"))
             if value("--hgcm-overlap-method", "profile") == "profile":

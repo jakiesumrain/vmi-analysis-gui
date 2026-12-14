@@ -12,7 +12,7 @@ def input_identity(path):
     return str(path), stat.st_size, stat.st_mtime_ns
 
 
-def cached_checkpoint(directory, filename, files, config, *, background, dark_file=None, flat_file=None):
+def localization_signature(files, config, *, background, dark_file=None, flat_file=None):
     processing = config["processing"]
     detection = {key: config[key] for key in (
         "h5_dataset", "box_size", "min_net_gradient", "camera_baseline", "camera_sensitivity", "camera_gain",
@@ -30,5 +30,16 @@ def cached_checkpoint(directory, filename, files, config, *, background, dark_fi
         "dark": input_identity(dark_file) if dark_file else None,
         "flat_field": input_identity(flat_file) if flat_file else None,
     }
-    key = sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()[:16]
-    return Path(directory) / key / Path(filename).name
+    if config.get("picasso_mode") == "central_recovery":
+        from vmi_analysis.centroiding.picasso_recovery import RECOVERY_VERSION, profile_path
+
+        recovery = config["picasso_recovery"]
+        payload["central_recovery"] = {
+            **recovery, "recovery_profile": input_identity(profile_path(recovery)),
+            "version": RECOVERY_VERSION,
+        }
+    return sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()[:16]
+
+
+def cached_checkpoint(directory, filename, files, config, **inputs):
+    return Path(directory) / localization_signature(files, config, **inputs) / Path(filename).name

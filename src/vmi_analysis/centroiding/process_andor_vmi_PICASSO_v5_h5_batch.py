@@ -86,16 +86,20 @@ except ImportError:
 # ==============================================================================
 
 if __package__:
-    from .checkpoint_cache import cached_checkpoint
-    from .options import configured_output, parse_centroid_args
+    from .checkpoint_cache import cached_checkpoint, localization_signature
+    from .options import PICASSO_MODES, central_recovery, configured_output, parse_centroid_args
 else:
-    from checkpoint_cache import cached_checkpoint
-    from options import configured_output, parse_centroid_args
+    from checkpoint_cache import cached_checkpoint, localization_signature
+    from options import PICASSO_MODES, central_recovery, configured_output, parse_centroid_args
 
 CLI_ARGS = parse_centroid_args()
 CONFIG = CLI_ARGS.settings
 vmi_cfg = CONFIG["vmi_picasso"]
 USE_HGCM = vmi_cfg["backend"] == "hgcm"
+RECOVER_CENTER = central_recovery(vmi_cfg)
+PICASSO_LABEL = PICASSO_MODES[vmi_cfg["picasso_mode"]] if not USE_HGCM else ""
+if RECOVER_CENTER:
+    from vmi_analysis.centroiding.picasso_recovery import CentralRecovery, profile_path
 if USE_HGCM:
     from vmi_analysis.centroiding.hgcm_backend import HGCM_COLUMNS, METHODS, checkpoint_signature, detect_file, open_worker
 proc_cfg = CONFIG["vmi_picasso"]["processing"]
@@ -346,6 +350,35 @@ def _camera_info():
         'Qe': CAMERA_QE,
     }
 
+
+def _recovery_metadata():
+    metadata = {"picasso_mode": vmi_cfg["picasso_mode"]}
+    if RECOVER_CENTER:
+        settings = vmi_cfg["picasso_recovery"]
+        metadata["picasso_recovery"] = {**settings, "recovery_profile": str(profile_path(settings).resolve())}
+    return metadata
+
+
+def _picasso_mle(ids, spots):
+    try:
+        fits = gaussmle.gaussmle(spots, MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD)
+    except ZeroDivisionError:
+        if not RECOVER_CENTER:
+            raise
+        # A singular standard spot must not discard the recovered frame.
+        surviving = []
+        for i, spot in enumerate(spots):
+            try:
+                fit = gaussmle.gaussmle(spot[None], MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD)
+            except ZeroDivisionError:
+                continue
+            surviving.append((i, fit))
+        if not surviving:
+            return None
+        ids = ids.iloc[[i for i, _ in surviving]].reset_index(drop=True)
+        fits = [np.concatenate(column) for column in zip(*(fit for _, fit in surviving))]
+    return gaussmle.locs_from_fits(ids, *fits, spots.shape[1])
+
 def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
     """Run identify + fit on a multi-frame movie in one batch call.
 
@@ -365,20 +398,23 @@ def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
         # picassosr >= 0.11 returns (locs, info) by default (return_info=True)
         if isinstance(ids, tuple):
             ids = ids[0]
-        if len(ids) == 0:
-            return None
+        locs = None
         # Extract spot patches and convert to photons.
-        spots = localize.get_spots(movie, ids, box_size, _camera_info())
-        if FITTING_METHOD == "lq":
-            theta = gausslq.fit_spots(spots)
-            locs = gausslq.locs_from_fits(ids, theta, box_size, em=False)
-        else:
-            theta, CRLBs, likelihoods, iterations = gaussmle.gaussmle(
-                spots, MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD
-            )
-            locs = gaussmle.locs_from_fits(
-                ids, theta, CRLBs, likelihoods, iterations, box_size
-            )
+        camera = _camera_info()
+        if len(ids):
+            spots = localize.get_spots(movie, ids, box_size, camera)
+            if FITTING_METHOD == "lq":
+                theta = gausslq.fit_spots(spots)
+                locs = gausslq.locs_from_fits(ids, theta, box_size, em=False)
+            else:
+                locs = _picasso_mle(ids, spots)
+        if RECOVER_CENTER:
+            recovery = CentralRecovery(vmi_cfg["picasso_recovery"], movie.shape[1:])
+            groups = [recovery.outside(locs)]
+            groups.extend(recovery.detect(frame, index, camera, MLE_CONVERGENCE, MLE_MAX_ITERATIONS)
+                          for index, frame in enumerate(movie))
+            groups = [group for group in groups if group is not None and len(group)]
+            locs = pd.concat(groups, ignore_index=True).sort_values("frame", kind="stable") if groups else None
     except Exception:
         if strict:
             raise
@@ -386,6 +422,8 @@ def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
 
     # 4. Filter degenerate fits (sx or sy near zero -- failed convergence)
     #    (LQ is less prone to this, but guard anyway)
+    if locs is None:
+        return None
     min_sigma = 0.3
     valid = (locs['sx'].values > min_sigma) & (locs['sy'].values > min_sigma)
     if not valid.any():
@@ -479,7 +517,7 @@ def process_h5_file_batch(args):
 # ==============================================================================
 
 def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_field_normalized, checkpoint_path,
-                                 *, hgcm_signature=None, img_shape=None):
+                                 *, hgcm_signature=None, recovery_signature=None, img_shape=None):
     """Write localizations from one HDF5 file at a time.
 
     Streams per-file results directly to an HDF5 checkpoint to avoid holding
@@ -513,7 +551,7 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
         idx += stop
 
     n_files = len(h5_batch_args)
-    algorithm = "HGCM" if hgcm_signature is not None else "Picasso batch mode (MLE + Net Gradient)"
+    algorithm = "HGCM" if hgcm_signature is not None else PICASSO_LABEL
     print(f"[Batch] Processing {n_files} HDF5 files ({total_frames} frames) with {algorithm}...")
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -550,6 +588,10 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
         with pd.HDFStore(staged, mode="w", complevel=1) as store:
             attrs = store.root._v_attrs
             attrs.background_subtraction = _background_mode(dark_frame)
+            if recovery_signature is not None:
+                attrs.picasso_mode = vmi_cfg["picasso_mode"]
+                attrs.picasso_signature = recovery_signature
+                attrs.picasso_recovery = json.dumps(_recovery_metadata()["picasso_recovery"])
             if FRAME_LIMIT:
                 attrs.frame_limit = FRAME_LIMIT
             if hgcm_signature is not None:
@@ -580,7 +622,8 @@ def run_batch_processing_picasso(frame_info, total_frames, dark_frame, flat_fiel
                 store.remove("localizations", start=0, stop=1)
         with h5py.File(staged, "r+") as checkpoint:
             write_frame_roster(checkpoint, frame_info, outcomes)
-        if (CLI_ARGS.checkpoint_cache is not None or hgcm_signature is not None) and not np.any(outcomes == PROCESSED):
+        if ((CLI_ARGS.checkpoint_cache is not None or hgcm_signature is not None or RECOVER_CENTER)
+                and not np.any(outcomes == PROCESSED)):
             raise SystemExit("[Error] No camera frames were successfully processed.")
         staged.replace(checkpoint_path)
 
@@ -887,7 +930,7 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
     detector_settings = (
         {"backend": "hgcm", "hgcm_threshold": vmi_cfg["hgcm"]["hgcm_threshold"],
          "hgcm_overlap_area": vmi_cfg["hgcm"]["hgcm_overlap_area"]}
-        if USE_HGCM else {"box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT}
+        if USE_HGCM else {"box_size": BOX_SIZE, "min_net_gradient": MIN_NET_GRADIENT, **_recovery_metadata()}
     )
     save_plot_data(os.path.join(OUTPUT_DIR, SUMMARY_DATA), {
         "n_events": int(n_events), "n_frames": int(n_frames),
@@ -934,7 +977,7 @@ def plot_final_summary(vmi_2d, vmi_3d, n_events, n_frames, energy=None, pes=None
     ax4.axis('off')
 
     ev_per_frame = n_events / max(n_frames, 1)
-    name = "HGCM" if USE_HGCM else "PICASSO"
+    name = "HGCM" if USE_HGCM else PICASSO_LABEL
     detector_text = (
         f"HGCM threshold: {vmi_cfg['hgcm']['hgcm_threshold']:g} ADU\n"
         f"    Overlap area: {vmi_cfg['hgcm']['hgcm_overlap_area']} pixels"
@@ -1020,8 +1063,9 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
         corrected = corrected / flat_field_normalized
 
     # Single-frame Picasso call (float64 — no clamp, no uint16 round-trip)
+    fit_options = {"strict": True} if RECOVER_CENTER else {}
     locs = _run_picasso_batch(
-        corrected[np.newaxis, :, :], BOX_SIZE, MIN_NET_GRADIENT
+        corrected[np.newaxis, :, :], BOX_SIZE, MIN_NET_GRADIENT, **fit_options
     )
 
     print(f"[Tuning] Box size: {BOX_SIZE} pixels")
@@ -1047,6 +1091,7 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
         "min_net_gradient": MIN_NET_GRADIENT, "fitting_method": FITTING_METHOD,
         "bins_photons": TUNING_BINS_PHOTONS, "bins_net_gradient": TUNING_BINS_NET_GRADIENT,
         "bins_precision": TUNING_BINS_PRECISION,
+        **_recovery_metadata(),
     }, frame=corrected, **columns)
 
     # Visualization
@@ -1059,7 +1104,7 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
     if locs is not None and len(locs) > 0:
         ax1.plot(locs['x'], locs['y'], 'ro', markersize=10, fillstyle='none',
                 markeredgewidth=0.8)
-    ax1.set_title(f"Tuning Check: {len(locs) if locs is not None else 0} events\nPicasso MLE + Net Gradient",
+    ax1.set_title(f"Tuning Check: {len(locs) if locs is not None else 0} events\n{PICASSO_LABEL}",
                   fontsize=12, fontweight='bold')
     ax1.set_xlabel("X (pixels)")
     ax1.set_ylabel("Y (pixels)")
@@ -1076,10 +1121,13 @@ def run_tuning_check(frame_info, dark_frame, flat_field_normalized):
 
     ax3 = axes[2]
     if locs is not None and len(locs) > 0:
-        ax3.hist(locs['net_gradient'], bins=TUNING_BINS_NET_GRADIENT, alpha=0.7, edgecolor='black', color='green')
+        gradient = locs['net_gradient'].to_numpy()
+        ax3.hist(gradient[np.isfinite(gradient)], bins=TUNING_BINS_NET_GRADIENT,
+                 alpha=0.7, edgecolor='black', color='green')
         ax3.axvline(MIN_NET_GRADIENT, color='red', linestyle='--',
                    label=f"Threshold = {MIN_NET_GRADIENT}")
-    ax3.set_title("Net Gradient Distribution\n(Pile-up Detection)")
+    ax3.set_title("Standard PicassoSR net gradient" if RECOVER_CENTER else
+                  "Net Gradient Distribution\n(Pile-up Detection)")
     ax3.set_xlabel("Net Gradient")
     ax3.set_ylabel("Count")
     ax3.legend()
@@ -1143,7 +1191,7 @@ def main():
         print(f"[Config] HGCM threshold: {vmi_cfg['hgcm']['hgcm_threshold']:g} ADU "
               f"({vmi_cfg['hgcm']['hgcm_overlap_method']})")
     else:
-        print(f"[Config] BOX_SIZE={BOX_SIZE}, MIN_NET_GRADIENT={MIN_NET_GRADIENT}")
+        print(f"[Config] {PICASSO_LABEL} · BOX_SIZE={BOX_SIZE}, MIN_NET_GRADIENT={MIN_NET_GRADIENT}")
     print(f"[Config] Dark subtraction: {'ON' if ENABLE_DARK_SUBTRACTION else 'OFF'}")
     print(f"[Config] GMD weighting: {'ON' if ENABLE_GMD_WEIGHTING else 'OFF'}")
     print(f"[Config] Parallel: {'ON' if ENABLE_PARALLEL else 'OFF'} ({NUM_CORES} cores)")
@@ -1154,6 +1202,11 @@ def main():
 
     dark_frame = load_dark_frame() if ENABLE_DARK_SUBTRACTION else None
     h5_files, frame_info, img_shape, n_total_frames = load_frames_and_metadata()
+    if RECOVER_CENTER:
+        try:
+            CentralRecovery(vmi_cfg["picasso_recovery"], img_shape)
+        except ValueError as exc:
+            raise SystemExit(f"[Central flash recovery] {exc}") from exc
     if dark_frame is not None and dark_frame.shape != img_shape:
         raise SystemExit(f"[Dark] Dark frame shape {dark_frame.shape} does not match camera frame shape {img_shape}.")
     create_output_dir()
@@ -1179,17 +1232,20 @@ def main():
     # CHECKPOINT_FILE (never accumulates a list of DataFrames in RAM).
     checkpoint_path = Path(OUTPUT_DIR) / CHECKPOINT_FILE
     hgcm_digest = None
+    recovery_digest = None
+    picasso_inputs = dict(background=background_mode, dark_file=DARK_FILE if dark_frame is not None else None,
+                          flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None)
     if USE_HGCM:
         identity = checkpoint_signature(vmi_cfg, h5_files, background_mode, DARK_FILE if dark_frame is not None else None)
         hgcm_digest = sha256(identity.encode()).hexdigest()
+    elif RECOVER_CENTER:
+        recovery_digest = localization_signature(h5_files, vmi_cfg, **picasso_inputs)
     if CLI_ARGS.checkpoint_cache is not None:
         if USE_HGCM:
             checkpoint_path = CLI_ARGS.checkpoint_cache / hgcm_digest[:16] / CHECKPOINT_FILE
         else:
             checkpoint_path = cached_checkpoint(
-                CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, background=background_mode,
-                dark_file=DARK_FILE if dark_frame is not None else None,
-                flat_file=FLAT_FIELD_FILE if flat_field_normalized is not None else None,
+                CLI_ARGS.checkpoint_cache, CHECKPOINT_FILE, h5_files, vmi_cfg, **picasso_inputs,
             )
         print(f"[Checkpoint] {checkpoint_path}")
     total_frames = min(FRAME_LIMIT, n_total_frames) if FRAME_LIMIT else n_total_frames
@@ -1214,6 +1270,12 @@ def main():
             if USE_HGCM and saved_signature != hgcm_digest:
                 raise SystemExit(f"[Error] HGCM settings or inputs changed for {checkpoint_path}. "
                                  "Choose a new checkpoint or clear the current checkpoint.")
+            saved_recovery = checkpoint.attrs.get("picasso_signature")
+            if isinstance(saved_recovery, bytes):
+                saved_recovery = saved_recovery.decode("utf-8")
+            if not USE_HGCM and saved_recovery != recovery_digest:
+                raise SystemExit(f"[Error] PicassoSR mode, settings, or inputs changed for {checkpoint_path}. "
+                                 "Choose a new checkpoint filename.")
             saved_limit = checkpoint.attrs.get("frame_limit", 0)
             saved_frames = checkpoint.attrs.get("limited_frames_attempted",
                                                 checkpoint.attrs.get("limited_frames_processed"))
@@ -1231,14 +1293,16 @@ def main():
     else:
         run_batch_processing_picasso(frame_info, total_frames, dark_frame,
                                      flat_field_normalized, checkpoint_path,
-                                     hgcm_signature=hgcm_digest, img_shape=img_shape)
+                                     hgcm_signature=hgcm_digest, recovery_signature=recovery_digest,
+                                     img_shape=img_shape)
     with h5py.File(checkpoint_path, "r") as checkpoint:
         if ROSTER in checkpoint and not np.any(checkpoint[f"{ROSTER}/status"][:] == PROCESSED):
             raise SystemExit("[Error] No camera frames were successfully processed.")
     if CLI_ARGS.checkpoint_only:
         with (Path(OUTPUT_DIR) / "checkpoint.json").open("x", encoding="utf-8") as stream:
             json.dump(dict(path=str(checkpoint_path.resolve()), camera_shape=img_shape,
-                           acquisition_frames=n_total_frames), stream)
+                           acquisition_frames=n_total_frames,
+                           **({} if USE_HGCM else _recovery_metadata())), stream)
         return
     # The checkpoint exists on disk — downstream steps read it in chunks.
 

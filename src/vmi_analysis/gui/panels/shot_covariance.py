@@ -25,7 +25,7 @@ from ..centroid_plots import SERIES_COLORS, _style, style_delay_scan_fonts
 from ..jobs import TERMINAL, Job, ResourceBusyError, Stage
 from ..plot_deck import powerpoint_button
 from ..settings import centroid_settings
-from .centroid import centroid_job
+from .centroid import PICASSO_MODES, centroid_job, inherited_picasso_mode
 from .common import (JobView, action_bar, adopt_agent_form, bind_plot_range, check_grid, field_grid, file_url,
                      num_input, path_input, persist, plot_range_fields)
 from .electron_delay_scan import electron_positions
@@ -171,6 +171,9 @@ def scan_job(values, *, tof_map=False):
     snapshot = centroid_settings()
     snapshot["vmi_picasso"]["backend"] = "picasso"
     vmi = snapshot["vmi_picasso"]
+    cfg["picasso_mode"] = vmi["picasso_mode"]
+    if vmi["picasso_mode"] == "central_recovery":
+        cfg["picasso_recovery"] = vmi["picasso_recovery"]
     cfg["camera_meta"] = vmi["h5_meta"]
     if tof_map:
         job.extra["panel_form"] = {**values, **{key: cfg[key] for key in values.keys() & cfg.keys()},
@@ -640,6 +643,8 @@ def render_results(output, rows, cfg):
     caption = (f"{ion_gate_label(cfg)} · {inversion_label(cfg)} · Low electrons {low[0]:g}–{low[1]:g} eV · "
                f"4d control {band[0]:g}–{band[1]:g} eV"
                + (" above local continuum" if cfg["subtract_background"] else " including continuum"))
+    if cfg.get("picasso_mode") in PICASSO_MODES:
+        caption += f" · {PICASSO_MODES[cfg['picasso_mode']]}"
     electron_unit = "integrated" if cfg.get("electron_backend") == "pyabel" else "fitted"
     ui.label(f"{caption} · Covariance units are {ion_unit} × {electron_unit} electron yield.").classes("vmi-caption")
     sigma, interval = uncertainty_fields(cfg["replicates"], show_sigma=False, show_interval=True)
@@ -755,6 +760,7 @@ def build(jobs, *, tof_map=False, results_builder=show_results, saved_results=sh
                  "Electron and ion shots are matched by hardware timestamps.").classes("vmi-caption")
         options_form(save, default_source="clusters")
         theme.form_section("Electron centroiding")
+        inherited_picasso_mode()
         with field_grid():
             save(ui.input("Camera HDF5 pattern", value=SCAN_DEFAULTS["pattern"]).props("outlined dense"), "pattern")
             save(ui.input("Frame dataset", value=SCAN_DEFAULTS["dataset"]).props("outlined dense"), "dataset")

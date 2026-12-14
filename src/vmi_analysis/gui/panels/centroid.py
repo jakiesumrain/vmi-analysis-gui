@@ -12,7 +12,8 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
+    ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, central_recovery,
+    centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
     validate_settings,
 )
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
@@ -44,6 +45,7 @@ OUTPUT_NAMES = (TUNING_PNG, SUMMARY_PNG, TUNING_DATA, SUMMARY_DATA, RAW_IMAGE, A
 # (section path, key, kind, label) — kind: str/int/float/bool/select:opts
 FIELDS = [
     ("vmi_picasso", "backend", "select:picasso,hgcm", "Centroiding backend"),
+    ("vmi_picasso", "picasso_mode", "select:standard,central_recovery", "PicassoSR detection"),
     ("vmi_picasso", "h5_dir", "dir", "HDF5 directory"),
     ("vmi_picasso", "h5_pattern", "str", "HDF5 pattern"),
     ("vmi_picasso", "h5_dataset", "str", "Frame dataset"),
@@ -63,6 +65,13 @@ FIELDS = [
     ("vmi_picasso", "mle_method", "select:sigma,sigmaxy", "MLE method"),
     ("vmi_picasso", "fitting_method", "select:mle,lq", "Fitting method"),
     ("vmi_picasso", "tuning_frame_index", "int", "Tuning frame index (blank = random)"),
+    ("picasso_recovery", "recovery_center_x", "float", "Detector center X (zero-based column)"),
+    ("picasso_recovery", "recovery_center_y", "float", "Detector center Y (zero-based row)"),
+    ("picasso_recovery", "recovery_radius", "float", "Recovery radius (pixels)"),
+    ("picasso_recovery", "recovery_profile", "file:.h5,.hdf5", "Measured flash profile (blank = bundled)"),
+    ("picasso_recovery", "recovery_profile_dataset", "str", "HDF5 profile dataset"),
+    ("picasso_recovery", "recovery_min_amplitude", "float", "Minimum matched amplitude (ADU)"),
+    ("picasso_recovery", "recovery_min_separation", "float", "Minimum seed separation (pixels)"),
     ("hgcm", "hgcm_repo", "dir", "HGCM.jl checkout"),
     ("hgcm", "hgcm_output_dir", "dir", "HGCM output directory"),
     ("hgcm", "hgcm_threshold", "float", "Threshold above background (ADU)"),
@@ -111,7 +120,7 @@ ADVANCED_KEYS = {
     "camera_baseline", "camera_sensitivity", "camera_gain", "camera_qe",
     "mle_convergence", "mle_max_iterations", "mle_method", "fitting_method",
 }
-PICASSO_KEYS = ADVANCED_KEYS | {"box_size", "min_net_gradient"}
+PICASSO_KEYS = ADVANCED_KEYS | {"box_size", "min_net_gradient", "picasso_mode"}
 PROFILE_KEYS = {"hgcm_profile", "hgcm_profile_dataset", "hgcm_min_amplitude", "hgcm_min_separation",
                 "hgcm_fit_passes", "hgcm_subpixels", "hgcm_saturation", "hgcm_gradient_warm_start",
                 "hgcm_split_min_rms_gain"}
@@ -128,6 +137,14 @@ def _artifacts(job):
     if job.extra.get("tuning_only"):
         return tuple(TUNING_FILES)
     return ("checkpoint", *BATCH_FILES, *(key for key in ABEL_FILES if key in job.extra.get("generated_abel", ())))
+
+
+def inherited_picasso_mode():
+    key = storage_key("vmi_picasso", "picasso_mode")
+    store = settings_store()
+    store.setdefault(key, "standard")
+    return ui.label().classes("vmi-caption").bind_text_from(
+        store, key, lambda mode: f"Electron centroiding · {PICASSO_MODES[mode]}")
 
 
 def centroid_job(snapshot, *, reuse_checkpoint=True):
@@ -153,6 +170,16 @@ def centroid_job(snapshot, *, reuse_checkpoint=True):
             inputs.append(("HGCM checkout", hgcm_repo_path(cwd / Path(hgcm["hgcm_repo"]).expanduser())))
         if hgcm["hgcm_overlap_method"] == "profile":
             inputs.append(("flash profile", input_file(cwd / profile_path(hgcm), HDF5_SUFFIXES, "flash profile")))
+    elif central_recovery(vmi):
+        from vmi_analysis.centroiding.picasso_recovery import profile_path
+        from vmi_analysis.pes_julia import HDF5_SUFFIXES, input_file
+
+        recovery = vmi["picasso_recovery"]
+        profile = profile_path(recovery)
+        if recovery["recovery_profile"].strip():
+            profile = checked_path(profile, cwd=cwd)
+            args = [f"--recovery-profile={profile}" if arg.startswith("--recovery-profile=") else arg for arg in args]
+        inputs.append(("flash profile", input_file(profile, HDF5_SUFFIXES, "flash profile")))
     tuning = processing["tuning_only"]
     paths = TUNING_FILES if tuning else BATCH_FILES | ABEL_FILES
     extra = {key: str(validate_distinct_output(
@@ -229,6 +256,8 @@ def agent_operations():
 
 def _prepare_agent(_jobs, params):
     snapshot = load_settings()
+    saved = centroid_settings()["vmi_picasso"]
+    snapshot["vmi_picasso"].update(picasso_mode=saved["picasso_mode"], picasso_recovery=saved["picasso_recovery"])
     for group, key, default in options():
         if key not in params:
             continue
@@ -282,7 +311,8 @@ def _prepare_agent(_jobs, params):
         job = centroid_job(snapshot, reuse_checkpoint=reuse)
     except OverflowError as exc:
         raise ValueError("Enter finite Centroiding settings.") from exc
-    summary = {"Centroiding backend": "HGCM (Julia)" if vmi["backend"] == "hgcm" else "PicassoSR",
+    summary = {"Centroiding backend": "HGCM (Julia)" if vmi["backend"] == "hgcm" else
+               PICASSO_MODES[vmi["picasso_mode"]],
                "Mode": "Single-frame tuning" if proc["tuning_only"] else "Batch",
                "Output directory": job.extra["output_dir"]}
     if not proc["tuning_only"]:
@@ -295,6 +325,8 @@ def _prepare_agent(_jobs, params):
     labels = {key: label for _, key, _, label in FIELDS}
     for group, key, _ in options():
         if (group == "hgcm" and vmi["backend"] != "hgcm") or (key in PICASSO_KEYS and vmi["backend"] == "hgcm"):
+            continue
+        if group == "picasso_recovery" and not central_recovery(vmi):
             continue
         if key in ("backend", "output_dir", "hgcm_output_dir", "tuning_only", "checkpoint_file", "meta_column_gmd", "symmetry_axis") \
                 or key.startswith("quadrant_"):
@@ -329,7 +361,9 @@ def build(jobs: JobManager) -> None:
                 if section != group or key == "backend" or (key in ADVANCED_KEYS) != advanced:
                     continue
                 value = _section(doc, section).get(key, "")
-                wid = persist(_make_widget(kind, label, value), storage_key(section, key))
+                widget = (ui.select(PICASSO_MODES, value=value, label=label).props("outlined dense")
+                          if key == "picasso_mode" else _make_widget(kind, label, value))
+                wid = persist(widget, storage_key(section, key))
                 widgets[(section, key, kind)] = wid
                 if key in PICASSO_KEYS or key == "output_dir":
                     wid.bind_visibility_from(backend, "value", lambda value: value == "picasso")
@@ -342,6 +376,8 @@ def build(jobs: JobManager) -> None:
                 if key == "hgcm_split_min_rms_gain":
                     wid.tooltip("Compare one profile with two for each fitted candidate. "
                                 "Accept two profiles only when the fit improves by at least this amount.")
+                if key in (*RECOVERY_CENTER_KEYS, "recovery_radius", "recovery_min_amplitude", "recovery_min_separation"):
+                    wid.min = 0
                 if key == "enable_median_subtraction":
                     wid.bind_enabled_from(widgets[(section, "enable_dark_subtraction", "bool")], "value", not_)
                     wid.tooltip("Subtract the 3σ-clipped median of each frame.")
@@ -387,6 +423,15 @@ def build(jobs: JobManager) -> None:
         widgets["vmi_picasso", "backend", "select:picasso,hgcm"] = backend
         backend.set_visibility(not shared.SERVER)
         render_fields("vmi_picasso", "Paths and detection")
+        mode = widgets["vmi_picasso", "picasso_mode", "select:standard,central_recovery"]
+        with ui.column().classes("w-full").bind_visibility_from(backend, "value", lambda value: value == "picasso"):
+            with ui.column().classes("w-full").bind_visibility_from(mode, "value",
+                                                                  lambda value: value == "central_recovery"):
+                render_fields("picasso_recovery", "Central flash recovery")
+                ui.label(
+                    "Use the center in the raw camera frame. Central spots use a 7 × 7 Gaussian MLE fit. "
+                    "Electron Delay Scan and both electron covariance panels inherit this mode."
+                ).classes("vmi-caption")
         with ui.expansion("Advanced Options", icon="tune").classes("w-full").props(section_toggle_props) \
                 .bind_visibility_from(backend, "value", lambda value: value == "picasso"):
             render_fields("vmi_picasso", advanced=True)
@@ -487,7 +532,8 @@ def _save(widgets) -> bool:
                 sec[key] = None
             elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation",
                                                    "hgcm_split_min_rms_gain", "mask_center_x",
-                                                   "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS):
+                                                   "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS,
+                                                   *RECOVERY_CENTER_KEYS):
                 sec[key] = None
             else:
                 sec[key] = (int(v or 0) if kind == "int"

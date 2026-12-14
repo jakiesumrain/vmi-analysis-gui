@@ -14,10 +14,13 @@ from vmi_analysis.imaging.abel_methods import (
 
 QUADRANT_KEYS = tuple(f"quadrant_{name}" for name in QUADRANT_ORDER)
 ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
+PICASSO_MODES = {"standard": "Standard PicassoSR", "central_recovery": "Central flash recovery (experimental)"}
+RECOVERY_CENTER_KEYS = ("recovery_center_x", "recovery_center_y")
 
 
 DEFAULT_CONFIG = {"vmi_picasso": {
     "backend": "picasso",
+    "picasso_mode": "standard",
     "h5_dir": "", "h5_pattern": "RAW-*.h5", "h5_dataset": "raw/data",
     "h5_meta": "raw/meta", "meta_column_gmd": 1, "gmd_map_path": "",
     "dark_file": "",
@@ -27,6 +30,9 @@ DEFAULT_CONFIG = {"vmi_picasso": {
     "mle_convergence": 0.1, "mle_max_iterations": 50, "mle_method": "sigma",
     "fitting_method": "mle", "tuning_frame_index": None,
     "tuning_bins_photons": 40, "tuning_bins_net_gradient": 40, "tuning_bins_precision": 40,
+    "picasso_recovery": {**dict.fromkeys(RECOVERY_CENTER_KEYS), "recovery_radius": 26.0,
+                        "recovery_profile": "", "recovery_profile_dataset": "profile",
+                        "recovery_min_amplitude": 48.0, "recovery_min_separation": 2.5},
     "hgcm": {"hgcm_repo": "", "hgcm_output_dir": "vmi_output_hgcm", "hgcm_threshold": 28.0,
              "hgcm_min_area": 2, "hgcm_overlap_area": 40, "hgcm_overlap_method": "profile",
              "hgcm_merge_radius": 1.5, "hgcm_profile": "", "hgcm_profile_dataset": "profile",
@@ -96,6 +102,10 @@ def _inverts(vmi):
     return vmi["histogram"]["enable_abel"] and not vmi["processing"]["tuning_only"]
 
 
+def central_recovery(vmi):
+    return vmi["backend"] == "picasso" and vmi["picasso_mode"] == "central_recovery"
+
+
 def validate_settings(config, require_input=False):
     vmi = config["vmi_picasso"]
     if require_input and not str(vmi["h5_dir"]).strip():
@@ -103,7 +113,8 @@ def validate_settings(config, require_input=False):
     if not str(configured_output(config)).strip() or not str(vmi["checkpoint_file"]).strip():
         raise ValueError("Output directory and checkpoint filename must not be empty")
     for group, key, default in options():
-        if group == "hgcm" and vmi["backend"] != "hgcm":
+        if ((group == "hgcm" and vmi["backend"] != "hgcm")
+                or (group == "picasso_recovery" and not central_recovery(vmi))):
             continue
         value = section(config, group)[key]
         if value is None:
@@ -136,6 +147,18 @@ def validate_settings(config, require_input=False):
             raise ValueError("Enter a positive split minimum RMS gain or leave it blank to skip the pair test.")
     elif vmi["box_size"] < 3 or vmi["box_size"] % 2 != 1:
         raise ValueError("Box size must be an odd integer of at least 3")
+    if vmi["backend"] == "picasso" and vmi["picasso_mode"] not in PICASSO_MODES:
+        raise ValueError("Choose a PicassoSR detection mode.")
+    if central_recovery(vmi):
+        recovery = vmi["picasso_recovery"]
+        center = [recovery[key] for key in RECOVERY_CENTER_KEYS]
+        if any(type(value) not in (int, float) or value < 0 for value in center):
+            raise ValueError("Enter both zero-based detector center coordinates for central flash recovery.")
+        for key in ("recovery_radius", "recovery_min_amplitude", "recovery_min_separation"):
+            if type(recovery[key]) not in (int, float) or recovery[key] <= 0:
+                raise ValueError(f"{key.replace('_', ' ').capitalize()} must be positive.")
+        if not recovery["recovery_profile_dataset"].strip():
+            raise ValueError("Enter the HDF5 flash profile dataset.")
     if vmi["histogram"]["resolution_factor"] < 1 or vmi["processing"]["num_cores"] < 1:
         raise ValueError("Histogram resolution and CPU cores must be positive integers")
     if vmi["processing"]["frame_limit"] < 0:
@@ -185,7 +208,8 @@ def parse_centroid_args(argv=None):
     parser.add_argument("--require-new-checkpoint", action="store_true",
                         help="Fail if the batch checkpoint already exists.")
     choices = {"mle_method": ["sigma", "sigmaxy"], "fitting_method": ["mle", "lq"],
-               "backend": ["picasso", "hgcm"], "hgcm_overlap_method": ["gradient", "profile"]}
+               "backend": ["picasso", "hgcm"], "hgcm_overlap_method": ["gradient", "profile"],
+               "picasso_mode": list(PICASSO_MODES)}
     for group, key, default in options():
         if key in QUADRANT_KEYS:
             continue
@@ -256,6 +280,9 @@ def centroid_cli_args(config):
         if key in QUADRANT_KEYS:
             continue
         if (not hgcm and (group == "hgcm" or key == "backend")) or key == "hgcm_output_dir":
+            continue
+        if (key == "picasso_mode" and hgcm
+                or group == "picasso_recovery" and not central_recovery(config["vmi_picasso"])):
             continue
         value = section(config, group)[key]
         if key == "output_dir":

@@ -15,7 +15,7 @@ import numpy as np
 import plotly.graph_objects as go
 from pybaselines import Baseline
 
-from vmi_analysis.centroiding.options import ABEL_CENTER_KEYS, QUADRANT_KEYS, validate_abel_center
+from vmi_analysis.centroiding.options import ABEL_CENTER_KEYS, PICASSO_MODES, QUADRANT_KEYS, validate_abel_center
 from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, parse_quadrants, quadrant_transform_options
@@ -32,7 +32,7 @@ from ..jobs import Job, ResourceBusyError, Stage, TERMINAL
 from ..plot_deck import capture_plot, powerpoint_button
 from ..settings import centroid_settings
 from .abel_quadrants import abel_quadrant_fields
-from .centroid import centroid_job
+from .centroid import centroid_job, inherited_picasso_mode
 from .common import (JobView, action_bar, bind_plot_range, field_grid, file_url, num_input, path_input, persist,
                      plot_range_fields, relayout_axis)
 from .ion_delay_scan import positive_gmd2
@@ -184,6 +184,9 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
                      results=results, alpha=alpha, axis_options=axis_options,
                      center=center, rotation=angle, checkpoint_dir=str(cache), backend=backend,
                      quadrants=list(quadrants))
+    job.extra["picasso_mode"] = vmi["picasso_mode"]
+    if vmi["picasso_mode"] == "central_recovery":
+        job.extra["picasso_recovery"] = vmi["picasso_recovery"]
     if pyabel:
         job.extra.update(abel_method=abel_method, daun_nonnegative=daun_nonnegative, symmetry_axis=symmetry_axis)
     else:
@@ -644,6 +647,10 @@ def render_results(settings):
     axis_options = settings.get("axis_options", {"x": {}, "y": {}})
     slides = []
     dataset_name = Path(settings.get("source") or settings["saved_directory"]).name
+    detection = PICASSO_MODES.get(settings.get("picasso_mode"), "")
+    if detection:
+        ui.label(f"Electron centroiding · {detection}").classes("vmi-caption")
+    slide_context = f"{dataset_name} · {detection}" if detection else dataset_name
     with ui.row().classes("w-full items-center gap-2") as export_actions:
         powerpoint_button("electron-delay-scan", slides, dataset_name=dataset_name)
     summary = ui.column().classes("w-full gap-3")
@@ -679,14 +686,14 @@ def render_results(settings):
                 if calibrated:
                     windows = electron_window_yields(*samples, asls=baseline)
                 if histogram_chart is not None:
-                    slides.append((title, f"{dataset_name} · Raw histogram and photoelectron spectrum",
+                    slides.append((title, f"{slide_context} · Raw histogram and photoelectron spectrum",
                                    partial(_capture_delay_plots, histogram_chart, chart)))
                 else:
-                    slides.append((title, f"{dataset_name} · Photoelectron spectrum", chart))
+                    slides.append((title, f"{slide_context} · Photoelectron spectrum", chart))
             else:
                 if histogram is not None:
                     histogram_chart = ui.plotly(plot_options(histogram)).classes("w-full vmi-electron-delay-histogram")
-                    slides.append((title, f"{dataset_name} · Raw electron histogram", histogram_chart))
+                    slides.append((title, f"{slide_context} · Raw electron histogram", histogram_chart))
                 message = ("No spectrum was produced at this delay. See the console for the stage output."
                            if has_input else "No matching electron HDF5 files at this delay.")
                 ui.label(message).classes("vmi-caption")
@@ -756,6 +763,7 @@ def build(jobs):
             box_size = save(num_input("Box size (odd)", 5, min=3, step=2), "box_size")
             gradient = save(num_input("Min net gradient", 300, step="any"), "min_net_gradient")
             alpha = save(num_input("α (eV/pixel²; blank = uncalibrated)", 0.00071605727, step="any"), "alpha")
+        inherited_picasso_mode()
         theme.form_section("Abel inversion")
         choices = {"pyabel": "PyAbel"} if shared.SERVER else INVERSION_BACKENDS
         backend = save(ui.select(choices, value="pyabel", label="Inversion backend")

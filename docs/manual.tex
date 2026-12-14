@@ -1309,6 +1309,22 @@ Thresholding, denoising, and GMD weighting apply only to the accumulation job.
 \label{sec:centroiding}
 
 \paragraph{Centroiding backend.}
+\textbf{PicassoSR central flash recovery} is an experimental detection mode.
+Select it under PicassoSR detection and enter the detector center as
+zero-based X (column) and Y (row) in the raw camera frame. The recovery radius
+defaults to 26 pixels. Choose a measured flash profile from the same detector
+settings, or leave the file blank to use the bundled profile. The matcher
+defaults to a 48 ADU cutoff and a 2.5 pixel minimum seed separation. Central
+spots use a 7 by 7 Gaussian MLE fit. Use Tuning mode to inspect the positions.
+The mode can change near-zero peak positions and yields.
+
+Electron Delay Scan, Electron--Ion Covariance, and TOF--Electron Covariance
+inherit the saved PicassoSR mode. The CLI equivalents are
+\code{--picasso-mode central\_recovery}, \code{--recovery-center-x}, and
+\code{--recovery-center-y}. Explicitly named checkpoints must match the
+detection mode and recovery settings. Choose a new checkpoint filename when
+switching modes in the same output directory.
+
 PicassoSR is the default. On a local workbench, select \emph{HGCM} to use
 an HGCM.jl checkout with Julia 1.10 or newer. HGCM accepts UInt16 frames
 and uses its own threshold above background (ADU), minimum connected

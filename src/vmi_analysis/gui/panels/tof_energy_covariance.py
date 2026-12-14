@@ -53,6 +53,7 @@ def _prepare_agent(_jobs, params):
         "Ion scan root": cfg["ion_root"], "Electron scan root": cfg["electron_root"],
         "Run folder": job.extra["output"], "Delay maps": len(_map_artifacts(job)),
         "Count source": COUNT_SOURCES[cfg["source"]], "Electron inversion": shot_covariance.inversion_label(cfg),
+        "Electron centroiding": shot_covariance.PICASSO_MODES[cfg["picasso_mode"]],
         "TOF grid (min, max, width in ns)": [cfg[key] for key in ("map_tof_min", "map_tof_max", "map_tof_bin_width")],
         "Energy grid (min, max, width in eV)": [cfg[key] for key in ("map_energy_min", "map_energy_max", "map_bin_width")],
         "Resolved settings": {key: value for key, value in cfg.items() if key not in ("ion_root", "electron_root")},
@@ -215,7 +216,9 @@ def render_results(output, entries):
         band = f"{meta['band_min']:g}–{meta['band_max']:g} eV"
         continuum = "above the local continuum" if meta["subtract_background"] else "including continuum"
         ion_unit = "clustered arrivals" if meta["source"] == "clusters" else "pixel hits"
+        mode_label = shot_covariance.PICASSO_MODES.get(meta.get("picasso_mode"), "")
         context.set_text(f"{shot_covariance.inversion_label(meta)} · "
+                         + (f"{mode_label} · " if mode_label else "") +
                          f"{meta['matched']:,}/{meta['total']:,} matched shots · {ion_unit}"
                          + (f" · 4d control {band}, {continuum}" if mode.value == "gmd_4d" else ""))
         return map_figure(path, mode.value, color_limit, highlight=highlight.value)
@@ -243,6 +246,8 @@ def render_results(output, entries):
             title = f"TOF × electron energy · {labels[index]}"
             for controls, label in MODES.items():
                 caption = f"{label} · {meta['matched']:,}/{meta['total']:,} matched shots"
+                if meta.get("picasso_mode") in shot_covariance.PICASSO_MODES:
+                    caption += f" · {shot_covariance.PICASSO_MODES[meta['picasso_mode']]}"
                 if controls == "gmd_4d":
                     caption += f" · 4d band {meta['band_min']:g}–{meta['band_max']:g} eV"
                     caption += " above local continuum" if meta["subtract_background"] else " including continuum"
