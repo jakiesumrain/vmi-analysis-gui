@@ -143,9 +143,11 @@ export JULIA_DEPOT_PATH="/opt/vmi-julia/depot:"
 ```
 
 Keep the prepared project, lockfile, and depot with the release. Restart
-the app after updating the managed runtime. The app validates that the
-pBASEX project links the configured checkout. Jobs use the prepared depot
-offline and the sandbox mounts the managed directory read-only. Users
+the app after updating the managed runtime. The app fingerprints the project
+and manifest selected by the configured Julia binary, including
+version-specific manifests. It verifies that the active pBASEX manifest
+links the configured checkout. Jobs use the prepared depot offline and
+the sandbox mounts the managed directory read-only. Users
 can choose a measured flash profile or a pBASEX basis from their own
 workspace or the shared datasets. Centroiding offers HGCM, Electron Delay
 Scan offers HGCM and Julia pBASEX, and PES → PBASEX uses the same managed

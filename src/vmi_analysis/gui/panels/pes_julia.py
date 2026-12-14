@@ -5,11 +5,9 @@ from html import escape
 from importlib.resources import files
 import io
 import json
-from math import isclose
 from pathlib import Path
 import sys
 
-import h5py
 from nicegui import ui
 import numpy as np
 import plotly.graph_objects as go
@@ -213,12 +211,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     if mode == "shots":
         source = input_file(_path(shots, cwd=cwd, label="matching shot-resolved checkpoint"),
                             HDF5_SUFFIXES, "shot-resolved checkpoint")
-        with jobs.preview_read_access([source]), h5py.File(source, "r") as checkpoint:
-            geometry = checkpoint.get("geometry")
-            if (geometry is None or "x_edges" not in geometry or "y_edges" not in geometry
-                    or [len(geometry["y_edges"]) - 1, len(geometry["x_edges"]) - 1] != image_shape
-                    or not isclose(geometry.attrs.get("resolution_factor", 0), form["resolution"])):
-                raise ValueError("The checkpoint must match the count image's histogram shape and resolution.")
+        arguments += ("--expected-image-shape", *image_shape, "--resolution", form["resolution"])
     options = analysis_options(mode, **{key: form[key] for key in _INVERSION}, quadrants=form.get("quadrants"),
                                windows=[peak["window"] for peak in peaks],
                                window_batch=window_batch, **settings)

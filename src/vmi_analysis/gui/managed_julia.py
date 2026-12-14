@@ -19,6 +19,10 @@ def _digest(root, paths):
     return digest.hexdigest()
 
 
+def _depot_environment(depot):
+    return {"JULIA_DEPOT_PATH": str(depot) + os.pathsep, "JULIA_PKG_OFFLINE": "true"}
+
+
 @dataclass(frozen=True)
 class ManagedJulia:
     root: Path
@@ -33,7 +37,7 @@ class ManagedJulia:
     @classmethod
     def load(cls, config, *, protected):
         from vmi_analysis.centroiding.hgcm_backend import hgcm_repo_path
-        from vmi_analysis.pes_julia import _linked_repo, pbasex_repo_path
+        from vmi_analysis.pes_julia import _linked_repo, julia_project_files, pbasex_repo_path
 
         if not isinstance(config, dict) or not {"root", "executable", "depot"} <= config.keys():
             raise ValueError("Managed Julia requires root, executable, and depot paths.")
@@ -57,30 +61,37 @@ class ManagedJulia:
         hgcm = hgcm_repo_path(entry("hgcm_checkout")) if "hgcm_checkout" in config else None
         pbasex = pbasex_repo_path(entry("pbasex_checkout")) if "pbasex_checkout" in config else None
         project = entry("pbasex_project") if "pbasex_project" in config else None
-        if (pbasex is None) != (project is None) or (project is not None and _linked_repo(project) != pbasex):
+        if (pbasex is None) != (project is None):
             raise ValueError("The managed pBASEX project must link the configured pBASEX checkout.")
         if hgcm is None and pbasex is None:
             raise ValueError("Configure at least one managed Julia checkout.")
 
-        def identity(repo, *extra):
-            if repo is None:
-                return None
-            paths = [executable, repo / "Project.toml", *sorted((repo / "src").rglob("*.jl")), *extra]
-            manifest = repo / "Manifest.toml"
-            if manifest.is_file():
-                paths.append(manifest)
-            return _digest(root, paths)
+        def active_files(environment):
+            files = julia_project_files(executable, environment, env=_depot_environment(depot))
+            if any(not path.is_relative_to(root) or not path.resolve().is_relative_to(root) or not path.is_file()
+                   for path in files if path is not None):
+                raise ValueError("The active Julia project and manifest must be files inside the managed Julia root.")
+            return files
 
-        return cls(root, executable, depot, hgcm, pbasex, project, identity(hgcm),
-                   identity(pbasex, project / "Project.toml", project / "Manifest.toml") if project else None)
+        def identity(repo, files):
+            return _digest(root, [executable, repo / "Project.toml", *(repo / "src").rglob("*.jl"),
+                                  *(path for path in files if path is not None)])
+
+        hgcm_id = identity(hgcm, active_files(hgcm)) if hgcm else None
+        pbasex_id = None
+        if project is not None:
+            files = active_files(project)
+            if _linked_repo(project, project_files=files) != pbasex:
+                raise ValueError("The active managed pBASEX manifest must link the configured pBASEX checkout.")
+            pbasex_id = identity(pbasex, files)
+        return cls(root, executable, depot, hgcm, pbasex, project, hgcm_id, pbasex_id)
 
     def environment(self, checkouts):
         return {
             "VMI_MANAGED_JULIA_EXE": str(self.executable),
             "VMI_MANAGED_PBASEX_PROJECT": str(self.pbasex_project) if self.pbasex in checkouts else "",
             "VMI_MANAGED_JULIA_ID": self.hgcm_id if self.hgcm in checkouts else "",
-            "JULIA_DEPOT_PATH": str(self.depot) + os.pathsep,
-            "JULIA_PKG_OFFLINE": "true",
+            **_depot_environment(self.depot),
         }
 
 

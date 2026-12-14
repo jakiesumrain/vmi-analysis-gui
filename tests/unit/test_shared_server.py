@@ -142,7 +142,7 @@ class SharedServerTests(unittest.TestCase):
                 centroid.centroid_job(settings)
 
     def test_managed_julia_mount_and_checkout_paths_come_from_server_config(self):
-        from vmi_analysis.pes_julia import PBASEX_UUID
+        from vmi_analysis import pes_julia as bridge
         from vmi_analysis.live_electron import HGCM_UUID
 
         root = self.root / "julia-runtime"
@@ -151,21 +151,36 @@ class SharedServerTests(unittest.TestCase):
         binary.write_text("fixture", encoding="utf-8")
         binary.chmod(0o755)
         (root / "depot").mkdir()
-        for name, uuid in (("HGCM", HGCM_UUID), ("PBASEX", PBASEX_UUID)):
+        for name, uuid in (("HGCM", HGCM_UUID), ("PBASEX", bridge.PBASEX_UUID)):
             repo = root / name
             (repo / "src").mkdir(parents=True)
             (repo / "src" / f"{name}.jl").touch()
             (repo / "Project.toml").write_text(f'name = "{name}"\nuuid = "{uuid}"\n', encoding="utf-8")
         project = root / "project"
         project.mkdir()
-        (project / "Project.toml").write_text(f'[deps]\nPBASEX = "{PBASEX_UUID}"\n', encoding="utf-8")
-        (project / "Manifest.toml").write_text(
-            f'[[deps.PBASEX]]\npath = "../PBASEX"\nuuid = "{PBASEX_UUID}"\n', encoding="utf-8")
+        (project / "JuliaProject.toml").write_text(f'[deps]\nPBASEX = "{bridge.PBASEX_UUID}"\n', encoding="utf-8")
+        (project / "Manifest.toml").write_text("# Inactive manifest\n", encoding="utf-8")
+        manifest = project / "JuliaManifest-v1.12.toml"
+        manifest_contents = f'[[deps.PBASEX]]\npath = "../PBASEX"\nuuid = "{bridge.PBASEX_UUID}"\n'
+        manifest.write_text(manifest_contents, encoding="utf-8")
         config = {
             "root": str(root), "executable": "julia", "depot": "depot", "hgcm_checkout": "HGCM",
             "pbasex_checkout": "PBASEX", "pbasex_project": "project",
         }
-        self.server.julia = shared.ManagedJulia.load(config, protected=(self.datasets, self.alice.root))
+        def active_files(_binary, environment, *, env):
+            if environment == project:
+                return project / "JuliaProject.toml", manifest
+            return environment / "Project.toml", None
+
+        with patch.object(bridge, "julia_project_files", side_effect=active_files):
+            self.server.julia = shared.ManagedJulia.load(config, protected=(self.datasets, self.alice.root))
+            (project / "Manifest.toml").write_text("# Edited inactive manifest\n", encoding="utf-8")
+            self.assertEqual(shared.ManagedJulia.load(config, protected=()).pbasex_id, self.server.julia.pbasex_id)
+            manifest.write_text(manifest_contents + "# Edited active manifest\n", encoding="utf-8")
+            self.assertNotEqual(shared.ManagedJulia.load(config, protected=()).pbasex_id, self.server.julia.pbasex_id)
+            manifest.write_text(manifest_contents.replace("../PBASEX", "../HGCM"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "active managed pBASEX manifest"):
+                shared.ManagedJulia.load(config, protected=())
         with self.assertRaisesRegex(ValueError, "outside datasets"):
             shared.ManagedJulia.load({**config, "root": str(self.datasets)}, protected=(self.datasets,))
         with self.account(self.alice):
