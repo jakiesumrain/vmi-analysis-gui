@@ -176,11 +176,14 @@ def tuning_figure(path):
     precision = precision[np.isfinite(precision)]
     _histogram(fig, photons, meta["bins_photons"], "Photons (integrated intensity)", 1, 2,
                SERIES_COLORS[0], np.median(photons) if photons.size else None)
-    _histogram(fig, gradient, meta["bins_net_gradient"], "Net gradient", 2, 1,
+    recovered = meta.get("picasso_mode") == "central_recovery"
+    _histogram(fig, gradient, meta["bins_net_gradient"], "Standard net gradient" if recovered else "Net gradient", 2, 1,
                SERIES_COLORS[2], meta["min_net_gradient"])
     _histogram(fig, precision, meta["bins_precision"], "Precision (pixels)", 2, 2, SERIES_COLORS[1],
                np.median(precision) if precision.size else None)
-    return _style(fig, f"Tuning check · frame {meta['frame_index']} · {escape(meta['fitting_method'].upper())}")
+    method = ("Central flash recovery (experimental)" if recovered
+              else escape(meta["fitting_method"].upper()))
+    return _style(fig, f"Tuning check · frame {meta['frame_index']} · {method}")
 
 
 def _hgcm_tuning_figure(meta, arrays):
@@ -243,6 +246,8 @@ def summary_figure(path):
     detector = ([f"HGCM threshold: {meta['hgcm_threshold']:g} ADU", f"Overlap area: {meta['hgcm_overlap_area']} pixels"]
                 if meta.get("backend") == "hgcm"
                 else [f"Box size: {meta['box_size']} pixels", f"Min net gradient: {meta['min_net_gradient']}"])
+    if meta.get("picasso_mode") == "central_recovery":
+        detector.insert(0, "Central flash recovery (experimental)")
     lines = [f"Frames: {meta['n_frames']:,}", f"Events: {meta['n_events']:,}",
              f"Events/frame: {meta['n_events'] / max(meta['n_frames'], 1):.1f}",
              *detector,

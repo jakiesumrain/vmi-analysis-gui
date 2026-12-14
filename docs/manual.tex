@@ -1309,7 +1309,8 @@ Thresholding, denoising, and GMD weighting apply only to the accumulation job.
 \label{sec:centroiding}
 
 \paragraph{Centroiding backend.}
-PicassoSR is the default. On a local workbench, select \emph{HGCM} to use
+\emph{Standard PicassoSR} is the default detection mode. On a local
+workbench, select \emph{HGCM} to use
 an HGCM.jl checkout with Julia 1.10 or newer. HGCM accepts UInt16 frames
 and uses its own threshold above background (ADU), minimum connected
 area, and overlap controls. Profile fitting uses the bundled template
@@ -1329,6 +1330,37 @@ store zero-based detector coordinates and the same shot roster used by
 Binning, Circularize, and shot-paired diagnostics. Additional columns
 store the HGCM detector signal in ADU, group area in pixels, and method.
 Single-frame tuning shows these quantities and the spot overlay.
+
+\paragraph{Central flash recovery.}
+Under \emph{Paths and detection}, set \emph{PicassoSR detection} to
+\emph{Central flash recovery (experimental)}. Enter the detector center
+as zero-based X (column) and Y (row) in the raw camera frame. Set the Abel
+center independently in the histogram settings. The recovery radius defaults
+to 26 pixels.
+
+Choose a measured HDF5 flash profile from the same detector settings or leave
+the file blank to use the bundled profile. On a shared server, select a custom
+profile from your workspace or the shared datasets. The HDF5 dataset defaults
+to \code{profile}. The matcher defaults to a minimum
+amplitude of 48 ADU and a minimum seed separation of 2.5 pixels. Recovered
+spots use a 7 by 7 Gaussian MLE fit. Use \emph{Tuning mode only} to inspect
+the spot overlay on a single frame before a batch run.
+
+The raw histogram keeps the Standard PicassoSR centroids at and outside the
+recovery boundary. If the central fit fails on a frame, the console reports
+that the frame kept its Standard PicassoSR detections. Recovered spots can
+change near-zero spectral peak positions and yields.
+
+Recovery tuning and batch files go in the \code{picasso-central-recovery}
+subfolder of the selected output directory. Enter a checkpoint filename in
+that subfolder. \emph{Clear outputs} stops if the proposed checkpoint
+points to the measured flash profile. To rerun with changed recovery settings
+or an older recovery checkpoint, choose a fresh filename or clear that
+checkpoint. Scan workflows keep separate checkpoint cache entries for the two
+modes. Select \emph{Standard PicassoSR} to return to standard detection.
+
+The CLI equivalents are \code{--picasso-mode central\_recovery},
+\code{--recovery-center-x}, and \code{--recovery-center-y}.
 
 \textbf{Purpose.} Localise electron spots in the selected frames, build
 the 2D VMI histogram, optionally invert it, and produce the photoelectron
@@ -2731,6 +2763,10 @@ optional continuum sidebands used for the second covariance map. Each
 grid span must divide evenly by its bin width. Set the number of bootstrap
 draws and the block length in shots. Set the draw count to zero to skip
 uncertainty estimation.
+
+The scan uses the saved PicassoSR detection mode and recovery settings from
+the \hyperref[sec:centroiding]{Centroiding} panel. The result caption shows
+the detection mode alongside the inversion backend.
 
 Select \emph{Run TOF covariance scan}. The scan reuses matching centroid
 checkpoints in the output directory. For each delay, it saves a

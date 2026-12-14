@@ -8,6 +8,7 @@ from vmi_analysis.centroiding.binning_options import (
     DEFAULT_THRESHOLDS, DEFAULT_WEIGHT_MODE, DEFAULT_WEIGHT_POWER, binning_artifact_names, parse_thresholds,
     weight_suffix,
 )
+from vmi_analysis.centroiding.options import RECOVERY_OUTPUT_SUBDIR
 from vmi_analysis.centroiding.plot_data import (ABEL_IMAGE, RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA,
                                                 SUMMARY_PNG, TUNING_DATA, TUNING_PNG)
 from vmi_analysis.ion_acquisition import collection_reads, manifest_path
@@ -134,6 +135,10 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         write(directory / f"dark_{method}_info.txt")
     elif module == "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch":
         read(value("--h5-dir"))
+        recovery = value("--picasso-mode") == "central_recovery" and value("--backend") != "hgcm"
+        if recovery:
+            # The bundled default is part of the installed, read-only runtime.
+            read(value("--recovery-profile"))
         if value("--backend") == "hgcm":
             read(value("--hgcm-repo"))
             if value("--hgcm-overlap-method", "profile") == "profile":
@@ -147,6 +152,8 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         if "--flat-field" in args:
             read(value("--flat-field-file"))
         directory = Path(value("--output-dir", "vmi_output"))
+        if recovery and ("--checkpoint-only" not in args or "--tuning-only" in args):
+            directory /= RECOVERY_OUTPUT_SUBDIR
         if "--tuning-only" in args:
             write(directory / TUNING_DATA)
             write(directory / TUNING_PNG)
