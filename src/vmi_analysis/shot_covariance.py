@@ -15,7 +15,7 @@ from .centroiding.frame_roster import PROCESSED, successful_shots
 from .ion_pipeline import MM_PER_PS
 from .ion_pipeline_backend import decode
 from .imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, quadrant_transform_options
-from .pes_julia import julia_runtime, _julia_environment, uniform_windows
+from .pes_julia import julia_runtime, julia_flags, _julia_environment, uniform_windows
 from .shot_pairing import pair_shots
 
 
@@ -295,9 +295,9 @@ def electron_yields(camera, scratch, settings, windows, *, selected_shots=None):
     window_file = scratch / "windows.tsv"
     window_file.write_text("".join(f"{low}\t{high}\n" for low, high in windows), encoding="ascii")
     julia, project = julia_runtime(settings["repo"])
-    command = [julia, "--startup-file=no", f"--project={project}", Path(__file__).with_name("shot_yields.jl"),
+    command = [julia, *julia_flags(), f"--project={project}", Path(__file__).with_name("shot_yields.jl"),
                checkpoint, settings["basis"], table, settings["alpha"], settings["rotation"], settings["reg"],
-               ",".join(map(str, settings["quadrants"])), window_file]
+               ",".join(str(int(enabled)) for enabled in settings["quadrants"]), window_file]
     subprocess.run(list(map(str, command)), env=_julia_environment(), check=True)
     with h5py.File(checkpoint) as file:
         roster = file["shots/id"][:]

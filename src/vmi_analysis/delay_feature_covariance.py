@@ -163,14 +163,23 @@ def reference_differences(scans, reference_mm, *, replicates, seed):
     return summary
 
 
-def analyze(scans, ion_gate, electron_band, *, lag, reference_mm, zero_mm, replicates, block, seed):
+def analyze(scans, ion_gate, electron_band, *, lag, reference_mm, zero_mm, replicates, block, seed,
+            archive_groups=None):
     validate_options(ion_gate, electron_band, lag, reference_mm, zero_mm, replicates, block, seed)
+    if archive_groups is not None and len(archive_groups) != len(scans):
+        raise ValueError("Supply one archive group per covariance run.")
     # Resolve each source once. The same archive cannot supply two independent repeats.
     sources = []
     seen = set()
-    for path in scans:
+    for index, path in enumerate(scans):
         try:
-            archives = archive_sources(path)
+            if archive_groups is None:
+                archives = archive_sources(path)
+            else:
+                candidates = [Path(archive) for archive in archive_groups[index]]
+                if any(candidate.resolve() != candidate for candidate in candidates):
+                    raise ValueError("A selected archive changed paths. Select the run folder again.")
+                archives = archive_sources(path, candidates=candidates)
         except (KeyError, OSError, ValueError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         sources.append((path, archives))
@@ -204,6 +213,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, action="append", required=True,
                         help="Saved covariance scan. Repeat for independent scans.")
+    parser.add_argument("--archive-groups", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--ion-gate", nargs=2, type=float, default=DEFAULT_ION_GATE, metavar=("LOW_NS", "HIGH_NS"))
     parser.add_argument("--electron-band", nargs=2, type=float, default=DEFAULT_ELECTRON_BAND,
                         metavar=("LOW_EV", "HIGH_EV"))
@@ -218,7 +228,7 @@ def main():
     try:
         report = analyze(args.run, args.ion_gate, args.electron_band, lag=args.lag,
                          reference_mm=args.reference_mm, zero_mm=args.zero_mm, replicates=args.replicates,
-                         block=args.block, seed=args.seed)
+                         block=args.block, seed=args.seed, archive_groups=args.archive_groups)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output_dir, prefix=".delay-feature-") as temporary:
             staged = Path(temporary) / RESULT_NAME

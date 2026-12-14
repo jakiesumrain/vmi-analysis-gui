@@ -231,11 +231,13 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
             read(args[1])
             write(args[2])
     elif module == "vmi_analysis.ion_gated_electron_spectra":
-        for archive in values("--archive"):
-            read(archive)
+        for flag in ("--archive", "--read-file"):
+            for path in values(flag):
+                read(path)
+        read(value("--managed-pbasex"))
         write(value("--output-dir"))
     elif module == "vmi_analysis.delay_feature_covariance":
-        for run in values("--run"):
+        for run in values("--run") if not value("--archive-groups") else ():
             read(run)
         write(value("--output-dir"))
     elif module == "vmi_analysis.shot_pairing":

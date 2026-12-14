@@ -23,7 +23,12 @@ DEFAULT_BLOCK = 10
 DEFAULT_SEED = 0
 
 
-def archive_sources(path):
+def archive_sources(path, *, candidates=None):
+    if candidates is not None:
+        entries = archives(path, candidates=candidates)
+        if not entries:
+            raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
+        return tuple(source for source, _ in entries)
     if path.is_file():
         return (path,)
     if not path.is_dir():
@@ -34,6 +39,34 @@ def archive_sources(path):
     if not entries:
         raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
     return tuple(source for source, _ in entries)
+
+
+def archive_candidates(path):
+    """List candidate archives without reading HDF5 in the web process."""
+    if path.is_file():
+        return (path,)
+    if not path.is_dir():
+        raise ValueError("The selected archive or run folder does not exist.")
+    if (direct := path / ARCHIVE).is_file():
+        return (direct,)
+    candidates = tuple(sorted(path.glob(f"*/{ARCHIVE}")))
+    if not candidates:
+        raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
+    return candidates
+
+
+def read_scope(*, roots=(), paths=()):
+    """Resolve referenced files within the roots or exact inputs supplied by the launcher."""
+    roots = tuple(map(Path, roots))
+    paths = frozenset(map(Path, paths))
+
+    def resolve(path):
+        path = Path(path).resolve()
+        if path not in paths and not any(path.is_relative_to(root) for root in roots):
+            raise ValueError(f"The covariance input is outside the authorized files: {path}")
+        return path
+
+    return resolve
 
 
 def parse_gates(text):
@@ -108,9 +141,9 @@ def energy_binning(saved_edges, width, gate_count):
     return edges, starts
 
 
-def checkpoint_inputs(archive, file):
+def checkpoint_inputs(archive, file, *, check_path=Path.resolve, shared_inputs=False, managed_pbasex=None):
     """Find the original electron checkpoint and the saved inversion settings."""
-    manifest = archive.with_name("checkpoint.json")
+    manifest = check_path(archive.with_name("checkpoint.json"))
     if not manifest.is_file() or "settings_json" not in file.attrs:
         raise ValueError("This energy grid needs checkpoint.json and the original inversion settings. "
                          "Open the original TOF–electron covariance run or use whole saved bins.")
@@ -118,16 +151,22 @@ def checkpoint_inputs(archive, file):
         raise ValueError("The archive needs saved camera frame IDs to rebuild the electron bins.")
     camera = json.loads(manifest.read_text(encoding="utf-8"))
     settings = json.loads(file.attrs["settings_json"])
-    checkpoint = Path(camera["path"]).resolve()
+    checkpoint = check_path(Path(camera["path"]))
     if not checkpoint.is_file():
         raise ValueError(f"The original electron checkpoint is missing. {checkpoint}")
     camera["path"] = str(checkpoint)
     paths = [manifest, checkpoint]
     if settings.get("electron_backend", "pbasex") == "pbasex":
-        basis = Path(settings["basis"]).resolve()
+        if shared_inputs and managed_pbasex is None:
+            raise ValueError("Finer bins for this archive require server-managed Julia pBASEX.")
+        basis = check_path(Path(settings["basis"]))
         if not basis.is_file():
             raise ValueError(f"The saved pBASEX basis is missing. {basis}")
-        paths.extend((basis, pbasex_repo_path(settings.get("repo"))))
+        paths.append(basis)
+        if shared_inputs:
+            settings.update(repo=str(managed_pbasex), basis=str(basis))
+        else:
+            paths.append(pbasex_repo_path(settings.get("repo")))
     return camera, settings, paths
 
 
@@ -153,7 +192,8 @@ def reintegrate_electrons(camera, settings, edges, selected, files, frames, scra
     return yields if pyabel else yields[np.searchsorted(ids, selected)]
 
 
-def extract(archive, gates, *, replicates, block, seed, energy_bin_width=None, scratch_dir=None):
+def extract(archive, gates, *, replicates, block, seed, energy_bin_width=None, scratch_dir=None,
+            check_path=None, managed_pbasex=None):
     validate_bootstrap(replicates, block, seed)
     with h5py.File(archive, "r") as file:
         if file.attrs.get("format") != FORMAT:
@@ -169,7 +209,9 @@ def extract(archive, gates, *, replicates, block, seed, energy_bin_width=None, s
         delay_mm = float(file.attrs.get("delay_mm", np.nan))
         source = str(file.attrs.get("source", ""))
         if energy_starts is None:
-            camera, settings, _ = checkpoint_inputs(archive, file)
+            camera, settings, _ = checkpoint_inputs(archive, file, check_path=check_path or Path.resolve,
+                                                       shared_inputs=check_path is not None,
+                                                       managed_pbasex=managed_pbasex)
             selected = file["shots/electron_shot"][:]
             camera_files = file["shots/camera_file"].asstr()[:]
             camera_rows = file["shots/camera_row"][:]
@@ -206,12 +248,46 @@ def extract(archive, gates, *, replicates, block, seed, energy_bin_width=None, s
                 gate_hi_ns=tof_edges[stops], matched=n, delay_mm=delay_mm, source=source)
 
 
+def inspect_sources(sources, *, check_path=None, managed_pbasex=None, gates=None, energy_bin_width=None):
+    entries = []
+    for source in sources:
+        with h5py.File(source, "r") as file:
+            if file.attrs.get("format") != FORMAT:
+                if len(sources) == 1 or gates is not None:
+                    raise ValueError(f"{source.name}: Choose a saved TOF–electron covariance archive.")
+                continue
+            tof = read_axis(file, "tof_edges_ns")
+            energy = read_axis(file, "electron_edges_ev")
+            dependencies = []
+            pbasex = False
+            if gates is not None:
+                try:
+                    gate_bins(tof, gates)
+                    _, starts = energy_binning(energy, energy_bin_width, len(gates))
+                    if starts is None:
+                        _, settings, dependencies = checkpoint_inputs(
+                            source, file, check_path=check_path or Path.resolve, shared_inputs=check_path is not None,
+                            managed_pbasex=managed_pbasex)
+                        pbasex = settings.get("electron_backend", "pbasex") == "pbasex"
+                except (OSError, TypeError, ValueError, KeyError) as exc:
+                    raise ValueError(f"{source.parent.name}: {exc}") from exc
+            entries.append(dict(path=str(source), delay=float(file.attrs.get("delay_mm", 0)), tof=tof.tolist(),
+                                energy=energy.tolist(), reads=list(map(str, dependencies)), pbasex=pbasex))
+    if not entries:
+        raise ValueError("No saved TOF–electron covariance archives were found in this run folder.")
+    return sorted(entries, key=lambda entry: (entry["delay"], entry["path"])) if gates is None else entries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, action="append", required=True,
                         help="Archive to extract. Repeat in the order to report the results.")
-    parser.add_argument("--gates", required=True, help="One name, lower ns, upper ns row per line.")
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--gates", help="One name, lower ns, upper ns row per line.")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--read-root", type=Path, action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--read-file", type=Path, action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--managed-pbasex", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--energy-bin-width", type=float,
                         help="Electron bin width in eV. By default use the saved grid.")
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
@@ -219,14 +295,23 @@ def main():
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
     try:
-        gates = parse_gates(args.gates)
+        if not args.inspect and (args.gates is None or args.output_dir is None):
+            parser.error("--gates and --output-dir are required for extraction.")
+        gates = parse_gates(args.gates) if args.gates is not None else None
+        check_path = read_scope(roots=args.read_root, paths=args.read_file) if args.read_root or args.read_file else None
+        sources = [check_path(path) for path in args.archive] if check_path else args.archive
+        if args.inspect:
+            print(json.dumps(inspect_sources(sources, check_path=check_path, managed_pbasex=args.managed_pbasex,
+                                              gates=gates, energy_bin_width=args.energy_bin_width)))
+            return
         results = {}
-        total = len(args.archive)
+        total = len(sources)
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        for index, archive in enumerate(args.archive):
+        for index, archive in enumerate(sources):
             try:
                 result = extract(archive, gates, replicates=args.replicates, block=args.block, seed=args.seed,
-                                 energy_bin_width=args.energy_bin_width, scratch_dir=args.output_dir)
+                                 energy_bin_width=args.energy_bin_width, scratch_dir=args.output_dir,
+                                 check_path=check_path, managed_pbasex=args.managed_pbasex)
             except (CalledProcessError, KeyError, OSError, TypeError, ValueError) as exc:
                 raise ValueError(f"{archive.parent.name}/{archive.name}: {exc}") from exc
             prefix = f"{index}/" if total > 1 else ""
@@ -240,7 +325,7 @@ def main():
             staged = Path(temporary) / RESULT_NAME
             np.savez_compressed(staged, **results)
             staged.replace(args.output_dir / RESULT_NAME)
-    except (OSError, TypeError, ValueError) as exc:
+    except (KeyError, OSError, TypeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

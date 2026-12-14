@@ -4,22 +4,23 @@ import asyncio
 import csv
 from functools import partial
 import io
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 
-import h5py
-from nicegui import background_tasks, run, ui
+from nicegui import background_tasks, ui
 import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.ion_gated_electron_spectra import (DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED,
-                                                    RESULT_NAME, archive_sources, checkpoint_inputs,
-                                                    energy_binning, gate_bins, parse_gates, read_axis,
-                                                    validate_bootstrap)
-from vmi_analysis.tof_energy_covariance import FORMAT
+                                                    RESULT_NAME, archive_candidates, archive_sources,
+                                                    inspect_sources, parse_gates, validate_bootstrap)
 
 from .. import shared, theme
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, style_delay_scan_fonts
+from ..job_sandbox import panel_command
 from ..jobs import Job, ResourceBusyError
 from ..plot_deck import capture_figure, powerpoint_button
 from ..settings import ION_GATED_SPECTRA_KEY as SETTINGS_KEY, ION_GATED_SPECTRA_VIEW_DEFAULTS
@@ -32,17 +33,46 @@ from .tof_energy_covariance import MODES
 
 
 JOB_NAME = "Ion-gated electron spectra"
+MODULE = "vmi_analysis.ion_gated_electron_spectra"
+
+
+def _inspect(sources, gates=None, energy_bin_width=None):
+    account = shared.current_account()
+    if account is None:
+        if shared.SERVER:
+            raise shared.WorkspaceDenied("Sign in again to inspect covariance archives.")
+        return inspect_sources(sources, gates=parse_gates(gates) if gates is not None else None,
+                               energy_bin_width=energy_bin_width)
+    server = shared.SERVER
+    roots = (account.root, server.datasets, shared.analysis_root(account))
+    command = [sys.executable, "-m", MODULE, "--inspect", *(f"--archive={path}" for path in sources),
+               *(f"--read-root={root}" for root in roots)]
+    if gates is not None:
+        command.append(f"--gates={gates}")
+    if energy_bin_width is not None:
+        command.append(f"--energy-bin-width={energy_bin_width}")
+    if managed := shared.managed_checkout("pbasex"):
+        command.append(f"--managed-pbasex={managed}")
+    env = {**os.environ, "VMI_WORKSPACE_DIR": str(account.root), "VMI_SHARED_CONFIG": "",
+           "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1"}
+    cwd = str(account.root)
+    if not server.manual_only:
+        command = panel_command(command, cwd, *roots)
+        cwd = None
+    result = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, encoding="utf-8", timeout=60)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "Could not inspect the covariance archives.")
+    return json.loads(result.stdout)
 
 
 def source_details(path):
-    sources = archive_sources(path)
-    tof_grids, energy_grids = [], []
-    for source in sources:
-        with h5py.File(source, "r") as file:
-            if file.attrs.get("format") != FORMAT:
-                raise ValueError("Choose a saved TOF–electron covariance archive.")
-            tof_grids.append(read_axis(file, "tof_edges_ns"))
-            energy_grids.append(read_axis(file, "electron_edges_ev"))
+    sources = (tuple(shared.checked_path(candidate) for candidate in archive_candidates(path)) if shared.SERVER
+               else archive_sources(path))
+    entries = _inspect(sources)
+    sources = tuple(Path(entry["path"]) for entry in entries)
+    tof_grids = [np.asarray(entry["tof"]) for entry in entries]
+    energy_grids = [np.asarray(entry["energy"]) for entry in entries]
     count = f"{len(sources)} saved delays · " if len(sources) > 1 else ""
 
     def describe(grids, label, unit):
@@ -58,23 +88,6 @@ def source_details(path):
     return sources, f"{count}{tof} · {energy}"
 
 
-def validate_sources(sources, gates, energy_bin_width):
-    reads = set()
-    for source in sources:
-        try:
-            with h5py.File(source, "r") as file:
-                if file.attrs.get("format") != FORMAT:
-                    raise ValueError("Choose a saved TOF–electron covariance archive.")
-                gate_bins(read_axis(file, "tof_edges_ns"), gates)
-                _, starts = energy_binning(read_axis(file, "electron_edges_ev"), energy_bin_width, len(gates))
-                if starts is None:
-                    _, _, paths = checkpoint_inputs(source, file)
-                    reads.update(paths)
-        except (OSError, TypeError, ValueError, KeyError) as exc:
-            raise ValueError(f"{source.parent.name}: {exc}") from exc
-    return reads
-
-
 def spectra_job(sources, gates, replicates, block, energy_bin_width=None):
     cwd = shared.workspace_root()
     if not sources:
@@ -83,19 +96,27 @@ def spectra_job(sources, gates, replicates, block, energy_bin_width=None):
     for source in sources:
         if not source.is_file():
             raise ValueError(f"The archive does not exist: {source}")
-    parsed = parse_gates(gates or "")
+    parse_gates(gates or "")
     replicates = integer(replicates, "bootstrap draws")
     block = integer(block, "bootstrap block length")
     validate_bootstrap(replicates, block, DEFAULT_SEED)
-    reads = validate_sources(sources, parsed, energy_bin_width)
+    entries = _inspect(sources, gates, energy_bin_width)
+    sources = [Path(entry["path"]) for entry in entries]
+    reads = {shared.checked_path(path, cwd=cwd) for entry in entries for path in entry["reads"]}
     job = Job(JOB_NAME, cwd=str(cwd))
-    job.reads = [str(shared.checked_path(path, cwd=cwd)) for path in sorted(reads)]
+    job.reads = list(map(str, sorted(reads)))
     directory = shared.generated_dir() / f"ion-gated-spectra-{job.id}"
     archive_args = [f"--archive={source}" for source in sources]
-    job.cmd = [sys.executable, "-m", "vmi_analysis.ion_gated_electron_spectra", *archive_args,
+    job.cmd = [sys.executable, "-m", MODULE, *archive_args,
                f"--gates={gates}", "--replicates", str(replicates), "--block", str(block), "--output-dir", str(directory)]
     if energy_bin_width is not None:
         job.cmd.extend(("--energy-bin-width", str(energy_bin_width)))
+    if shared.SERVER:
+        job.cmd.extend(f"--read-file={path}" for path in sorted(reads | set(sources)))
+        if any(entry["pbasex"] for entry in entries):
+            repo = shared.managed_checkout("pbasex")
+            job.cmd.append(f"--managed-pbasex={repo}")
+            job.reads.append(str(repo))
     job.extra.update(archives=[str(source) for source in sources], result=str(directory / RESULT_NAME),
                      replicates=replicates)
     return job
@@ -342,10 +363,6 @@ def show_results(job):
 def build(jobs):
     view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results)
     theme.panel_header(JOB_NAME, "Compare electron spectra associated with selected ion TOF peaks.", view=view)
-    if shared.SERVER:
-        ui.label("This panel runs on a local server.").classes("vmi-caption")
-        return
-
     source_lock = asyncio.Lock()
     loaded_source = None
     sources = ()
@@ -365,8 +382,8 @@ def build(jobs):
                 try:
                     path = shared.checked_path(value, cwd=shared.workspace_root())
                     with jobs.preview_read_access([path]):
-                        found, details = await run.io_bound(source_details, path)
-                except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
+                        found, details = await asyncio.to_thread(source_details, path)
+                except (OSError, ValueError, KeyError, ResourceBusyError, subprocess.TimeoutExpired) as exc:
                     message = str(exc)
             if value != source_text() or archive.is_deleted:
                 return
@@ -395,12 +412,12 @@ def build(jobs):
             selected = sources
             gate_text, draws, length = gates.value or "", replicates.value, block.value
             with jobs.preview_read_access(selected):
-                job = await run.io_bound(spectra_job, selected, gate_text, draws, length, energy_bin_width.value)
+                job = await asyncio.to_thread(spectra_job, selected, gate_text, draws, length, energy_bin_width.value)
             if form.is_deleted:
                 return
             with form:
                 view.attach(jobs.submit(job))
-        except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
+        except (OSError, ValueError, KeyError, ResourceBusyError, subprocess.TimeoutExpired) as exc:
             if not form.is_deleted:
                 with form:
                     ui.notify(str(exc), type="warning")
