@@ -4,6 +4,7 @@ from pathlib import Path
 from shutil import which
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -61,7 +62,8 @@ class SharedServerTests(unittest.TestCase):
         manager = Mock()
         manager.jobs.return_value = []
         for manual_only in (False, True):
-            with self.subTest(manual_only=manual_only), self.account(self.alice):
+            with (self.subTest(manual_only=manual_only), self.account(self.alice),
+                  patch.dict("os.environ", {electron_live.ENDPOINT_SETTING: "tcp://127.0.0.1:5557"})):
                 self.server.manual_only = manual_only
                 shared.settings_store().update({
                     "centroid.vmi_picasso.backend": "hgcm",
@@ -88,7 +90,7 @@ class SharedServerTests(unittest.TestCase):
                     self.assertNotIn("electron_delay_scan.pbasex_repo", fields)
                     self.assertFalse(any(key.startswith("centroid.hgcm.") for key in fields))
                     labels = [element.text for element in client.elements.values() if isinstance(element, ui.label)]
-                    self.assertIn("Available in the local workbench.", labels)
+                    self.assertIn("Ask the server administrator to configure managed HGCM and Julia pBASEX.", labels)
                     operation, = centroid.agent_operations()
                     self.assertEqual(operation.description["parameters"]["backend"]["choices"], ["picasso"])
                     self.assertNotIn("hgcm_central_recovery", operation.description["parameters"])
@@ -103,6 +105,32 @@ class SharedServerTests(unittest.TestCase):
                         self.assertNotIn("wsl_executable", parameters)
                 finally:
                     client.delete()
+
+    def test_shared_live_electron_uses_the_server_endpoint_and_omits_checkout_fields(self):
+        from nicegui import Client, ui
+
+        self.server.julia = SimpleNamespace(hgcm=self.root / "HGCM.jl", pbasex=self.root / "PBASEX-Julia")
+        endpoint = "tcp://acquisition.local:5557"
+        fields = {}
+        client = Client(ui.page("/_test_shared_live_electron"))
+        self.addCleanup(client.delete)
+        with (self.account(self.alice), client, collect_fields(fields),
+              patch.dict("os.environ", {electron_live.ENDPOINT_SETTING: endpoint})):
+            shared.settings_store()["electron_live.endpoint"] = "tcp://old-endpoint:1000"
+            electron_live.build(JobManager())
+            publisher, = [element for element in client.elements.values()
+                          if isinstance(element, ui.input) and element._props.get("label") == "Acquisition publisher"]
+            self.assertFalse(publisher.enabled)
+            self.assertEqual(publisher.value, endpoint)
+            self.assertNotIn("electron_live.endpoint", fields)
+            self.assertNotIn("electron_live.hgcm_repo", fields)
+            self.assertNotIn("electron_live.pbasex_repo", fields)
+            self.assertIn("electron_live.profile", fields)
+            self.assertIn("electron_live.basis", fields)
+            with self.assertRaises(shared.WorkspaceDenied):
+                electron_live.calibration_path(self.bob.root / "profile.h5")
+            self.assertEqual(electron_live.calibration_path("", bundled=electron_live.DEFAULT_FLASH_PROFILE),
+                             electron_live.DEFAULT_FLASH_PROFILE)
 
     def test_shared_scan_and_agent_guard_backend_and_recovery_paths(self):
         from vmi_analysis.centroiding.options import load_settings, parse_centroid_args

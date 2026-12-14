@@ -1,10 +1,13 @@
-"""Experimental local preview and accumulation of electron frames."""
+"""Live preview and accumulation of electron frames."""
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.util import find_spec
 from math import isfinite, log10
+import os
 from subprocess import SubprocessError
 from threading import Condition, Lock
 from time import monotonic
@@ -21,6 +24,7 @@ from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
 from .. import shared, theme
 from ..centroid_plots import COLORMAPS, _log_colorbar_ticks, _style, linear_axis_limits, plot_options
+from ..job_sandbox import panel_command
 from .abel_quadrants import detector_quadrant_fields
 from .common import acquisition_endpoint, field_grid, num_input, path_input, persist
 
@@ -32,6 +36,7 @@ MAX_BUFFER_BYTES = 128 * 1024**2
 DRAIN_TIMEOUT = 5.0
 MAX_FRAME_BYTES = MAX_SIDE ** 2 * 2
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5557"
+ENDPOINT_SETTING = "VMI_ELECTRON_LIVE_ENDPOINT"
 PLOT_REFRESH_RATES = {1: "1 Hz", 2: "2 Hz", 4: "4 Hz", 0: "Paused"}
 
 
@@ -105,8 +110,9 @@ class FrameSnapshot:
 class FrameFeed:
     worker: LiveFrameWorker
     close_task: asyncio.Task[None] | None = None
-    receiver: asyncio.Task[None] | None = None
-    processor: asyncio.Task[None] | None = None
+    receiver: asyncio.Future[None] | None = None
+    processor: asyncio.Future[None] | None = None
+    executor: ThreadPoolExecutor | None = None
     buffer: FrameBuffer | None = None
     frames: int = 0
     latest: FrameResult | None = None
@@ -119,6 +125,11 @@ class FrameFeed:
     @property
     def stopping(self) -> bool:
         return self.close_task is not None
+
+    def report_error(self, message):
+        with self._lock:
+            if not self.error:
+                self.error = message
 
     def add_frame(self, result: FrameResult):
         with self._lock:
@@ -176,12 +187,14 @@ async def _finish_close_feed(feed, *, drain):
         _, pending = await asyncio.wait([feed.processor], timeout=DRAIN_TIMEOUT)
         if pending:
             feed.buffer.close(discard=True)
-            feed.error = feed.error or "Stopped before the frame buffer could finish processing."
+            feed.report_error("Stopped before the frame buffer could finish processing.")
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
         await asyncio.gather(*(task for task in (feed.receiver, feed.processor) if task is not None),
                              return_exceptions=True)
+        if feed.executor is not None:
+            feed.executor.shutdown(wait=False)
         _feeds.pop(id(feed), None)
 
 
@@ -227,21 +240,17 @@ def _receive_frames(feed, endpoint, loop, ready):
             if not ready.done():
                 ready.set_exception(error)
             elif not feed.stopping:
-                feed.error = str(error)
+                feed.report_error(str(error))
         loop.call_soon_threadsafe(report, exc)
 
 
-def _process_frames(feed, loop):
-    def report(error):
-        if not feed.error:
-            feed.error = error
-
+def _process_frames(feed):
     try:
         while (data := feed.buffer.take()) is not None:
             feed.add_frame(feed.worker.process_frame(data))
     except (OSError, RuntimeError, ValueError) as exc:
+        feed.report_error(str(exc))
         feed.buffer.close(discard=True)
-        loop.call_soon_threadsafe(report, str(exc))
 
 
 async def _start_receiver(feed, endpoint):
@@ -249,8 +258,10 @@ async def _start_receiver(feed, endpoint):
     ready = loop.create_future()
     size = feed.worker.settings.frame_bytes
     feed.buffer = FrameBuffer(min(MAX_BUFFER_FRAMES, MAX_BUFFER_BYTES // size))
-    feed.processor = asyncio.create_task(asyncio.to_thread(_process_frames, feed, loop))
-    feed.receiver = asyncio.create_task(asyncio.to_thread(_receive_frames, feed, endpoint, loop, ready))
+    # A live feed can wait indefinitely. Leave the server executor free for other panels and worker cleanup.
+    feed.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="live-electron")
+    feed.processor = loop.run_in_executor(feed.executor, _process_frames, feed)
+    feed.receiver = loop.run_in_executor(feed.executor, _receive_frames, feed, endpoint, loop, ready)
     await asyncio.shield(ready)
 
 
@@ -345,15 +356,52 @@ def _figures(settings=None, energy=None, data=None, *, revision="live", accumula
     return histogram, spectrum
 
 
-def build(_jobs):
+def calibration_path(value, *, bundled=None):
+    value = str(value or "").strip()
+    if bundled is not None and value in ("", str(bundled)):
+        return bundled
+    return shared.checked_path(value) if shared.SERVER and value else value
+
+
+def launch_worker(basis, settings, *, pbasex=None, hgcm=None):
+    if shared.SERVER is None:
+        return LiveFrameWorker(pbasex, hgcm, basis, settings)
+    server = shared.SERVER
+    account = shared.current_account()
+    runtime = server.julia
+    if runtime is None or not runtime.hgcm or not runtime.pbasex:
+        raise ValueError("Ask the server administrator to configure managed HGCM and Julia pBASEX.")
+    cwd = account.root
+    cache = shared.checked_path(cwd / ".cache", write=True)
+    env = {**os.environ, **runtime.environment({runtime.hgcm, runtime.pbasex}),
+           "VMI_WORKSPACE_DIR": str(cwd), "VMI_CACHE_DIR": str(cache), "VMI_SHARED_CONFIG": "",
+           "HOME": str(cwd), "TMPDIR": str(cache), "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1"}
+    wrap = None
+    if not server.manual_only:
+        wrap = partial(panel_command, cwd=str(cwd), workspace=cwd, datasets=server.datasets,
+                       analysis=shared.analysis_root(account), julia_root=runtime.root)
+    return LiveFrameWorker(runtime.pbasex, runtime.hgcm, basis, settings,
+                           shared_env=env, wrap_command=wrap, workspace=cwd)
+
+
+def build(jobs):
     theme.panel_header(PANEL_NAME, "View the histogram and spectrum of each electron frame and the running totals.")
-    if shared.SERVER:
-        ui.label("Available in the local workbench.").classes("vmi-subtitle")
-        return
+    server = shared.SERVER
+    configured_endpoint = None
+    if server:
+        try:
+            configured_endpoint = acquisition_endpoint(os.environ.get(ENDPOINT_SETTING))
+        except ValueError:
+            ui.label(f"Ask the server administrator to set {ENDPOINT_SETTING} to the camera publisher address.") \
+                .classes("vmi-subtitle")
+            return
+        if not all(shared.managed_checkout(package) for package in ("hgcm", "pbasex")):
+            ui.label("Ask the server administrator to configure managed HGCM and Julia pBASEX.") \
+                .classes("vmi-subtitle")
+            return
 
     client = ui.context.client
     store = shared.settings_store()
-    sibling = shared.workspace_root().parent
     feed = None
     shown_feed = None
     displayed = 0
@@ -367,14 +415,21 @@ def build(_jobs):
     def number(key, label, value=None):
         return field(key, num_input(label, value, step="any"))
 
+    checkout_fields = {}
     with theme.panel_card():
         with field_grid():
             basis = field("basis", path_input("Existing pBASEX quadrant basis", store.get("pes_julia.basis", ""),
                                              browse="file", filters=list(HDF5_SUFFIXES)))
             side = number("side", "Square frame side (pixels)", 1024)
-            pbasex = field("pbasex_repo", path_input("PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo",
-                                                    str(sibling / "PBASEX-Julia")), browse="dir"))
-            hgcm = field("hgcm_repo", path_input("HGCM.jl checkout", str(sibling / "HGCM.jl"), browse="dir"))
+            if server is None:
+                sibling = shared.workspace_root().parent
+                checkout_fields["pbasex"] = field("pbasex_repo", path_input(
+                    "PBASEX-Julia checkout", store.get("pes_julia.pbasex_repo", str(sibling / "PBASEX-Julia")),
+                    browse="dir"))
+                checkout_fields["hgcm"] = field("hgcm_repo", path_input(
+                    "HGCM.jl checkout", str(sibling / "HGCM.jl"), browse="dir"))
+        if server:
+            ui.label("Uses the server-managed HGCM and Julia pBASEX checkouts.").classes("vmi-caption")
         with ui.expansion("Detector geometry and energy calibration").classes("w-full"):
             with field_grid(3):
                 center_x = number("center_x", "Center X (one-based column)")
@@ -423,8 +478,12 @@ def build(_jobs):
                 ui.label("Use a measured template from the same detector settings. "
                          "The 2D HDF5 dataset uses row and column order.").classes("vmi-caption")
             template_fields.bind_visibility_from(overlap_method, "value", lambda value: value == "profile")
-        publisher = field("endpoint", ui.input("Acquisition publisher", value=DEFAULT_ENDPOINT)
-                          .props("outlined dense").classes("w-full"))
+        publisher = ui.input("Acquisition publisher", value=configured_endpoint or DEFAULT_ENDPOINT) \
+            .props("outlined dense").classes("w-full")
+        if server:
+            publisher.disable()
+        else:
+            field("endpoint", publisher)
         with ui.row().classes("items-center gap-4"):
             button = theme.run_button("Start receiving")
             plot_refresh = field("plot_refresh_hz", ui.select(PLOT_REFRESH_RATES, value=4, label="Plot refresh")
@@ -433,13 +492,14 @@ def build(_jobs):
         acquisition_stats = ui.label().classes("vmi-caption")
         rejection_status = ui.label().classes("vmi-caption text-negative").props('role="status"')
         rejection_status.set_visibility(False)
-        with ui.expansion("Send a frame").classes("w-full") as sender:
-            ui.label("Publish one little-endian UInt16 frame in row-major (Y, X) order per message. "
-                     "Buffer overruns count arrivals discarded by the panel. Compare with the publisher count "
-                     "to detect losses before frames reach the panel.") \
-                .classes("vmi-caption")
-            example = ui.code("", language="python").classes("w-full")
-        sender.visible = False
+        sender = None
+        if server is None:
+            with ui.expansion("Send a frame").classes("w-full") as sender:
+                ui.label("Publish one little-endian UInt16 frame in row-major (Y, X) order per message. "
+                         "Buffer overruns count arrivals discarded by the panel. Compare with the publisher count "
+                         "to detect losses before frames reach the panel.").classes("vmi-caption")
+                example = ui.code("", language="python").classes("w-full")
+            sender.visible = False
 
     with theme.panel_card(), ui.expansion("Plot display", value=False).classes("w-full"):
         with field_grid():
@@ -472,9 +532,11 @@ def build(_jobs):
     counters = ui.label().classes("vmi-caption")
     total_counters = ui.label("0 frames accumulated").classes("vmi-caption")
     plots.extend(plot_pair(accumulated=True))
-    controls = (publisher, basis, side, pbasex, hgcm, center_x, center_y, rotation, alpha, reg, *quadrant_fields.values(),
+    controls = (basis, side, *checkout_fields.values(), center_x, center_y, rotation, alpha, reg, *quadrant_fields.values(),
                 threshold, min_area, overlap_area, merge_radius, overlap_method, workers, tiles, dark_frame,
                 profile, profile_dataset, amplitude, separation, passes, subpixels, saturation, warm_start)
+    if server is None:
+        controls += (publisher,)
 
     def draw():
         nonlocal displayed, plot_state, last_plot
@@ -577,7 +639,8 @@ def build(_jobs):
                 feed = None
                 timer.deactivate()
                 if update_ui and not client.is_deleted:
-                    sender.visible = False
+                    if sender is not None:
+                        sender.visible = False
                     status.set_text(active_feed.error or message)
                     button.text = "Start receiving"
                     button.props("color=primary")
@@ -591,6 +654,9 @@ def build(_jobs):
 
     async def refresh():
         if feed is None:
+            return
+        if server and shared.request_account(client.request.scope) is None:
+            await stop("Sign in again to receive frames.", update_ui=not client.is_deleted)
             return
         show_acquisition(feed)
         if feed.stopping:
@@ -617,66 +683,72 @@ def build(_jobs):
             return
         import zmq
 
+        active = None
         try:
-            endpoint = acquisition_endpoint(publisher.value)
+            endpoint = configured_endpoint if server else acquisition_endpoint(publisher.value)
             flash = None
             if overlap_method.value == "profile":
-                flash = FlashSettings.validated(profile.value, profile_dataset.value, amplitude.value,
+                template = calibration_path(profile.value, bundled=DEFAULT_FLASH_PROFILE)
+                flash = FlashSettings.validated(template, profile_dataset.value, amplitude.value,
                                                 separation.value, passes.value, saturation.value, subpixels.value,
                                                 gradient_warm_start=warm_start.value)
+            dark = calibration_path(dark_frame.value)
             settings = FrameSettings.validated(side.value, center_x.value, center_y.value, rotation.value, alpha.value,
                                                reg.value, threshold.value, min_area.value, overlap_area.value,
                                                merge_radius.value if flash is None else 1.5, flash=flash,
-                                               workers=workers.value, tiles=tiles.value, dark_frame=dark_frame.value,
+                                               workers=workers.value, tiles=tiles.value, dark_frame=dark,
                                                quadrants=",".join(name for name, checkbox in quadrant_fields.items()
                                                                   if checkbox.value))
-            feed = active = FrameFeed(LiveFrameWorker(pbasex.value, hgcm.value, basis.value, settings))
-        except (ValueError, OSError) as exc:
-            status.set_text(str(exc))
-            return
-        _feeds[id(active)] = active
-        shown_feed = active
-        displayed = 0
-        displayed_rejections = 0
-        rejection_status.set_visibility(False)
-        acquisition_stats.set_text("")
-        counters.set_text("")
-        total_counters.set_text("0 frames accumulated")
-        draw()
-        status.set_text("Preparing Julia and the pBASEX response…")
-        button.text = "Stop receiving"
-        button.props("color=negative")
-        for control in controls:
-            control.disable()
-        try:
-            await asyncio.to_thread(active.worker.wait_ready)
-        except (RuntimeError, OSError, ValueError) as exc:
+            basis_file = calibration_path(basis.value)
+            inputs = [value for value in (basis_file, settings.dark_frame) if value]
+            if flash is not None and flash.template != DEFAULT_FLASH_PROFILE:
+                inputs.append(flash.template)
+            with jobs.preview_read_access(inputs):
+                worker = launch_worker(basis_file, settings, **{key: control.value for key, control in checkout_fields.items()})
+                feed = active = FrameFeed(worker)
+                _feeds[id(active)] = active
+                shown_feed = active
+                displayed = 0
+                displayed_rejections = 0
+                rejection_status.set_visibility(False)
+                acquisition_stats.set_text("")
+                counters.set_text("")
+                total_counters.set_text("0 frames accumulated")
+                draw()
+                status.set_text("Preparing Julia and the pBASEX response…")
+                button.text = "Stop receiving"
+                button.props("color=negative")
+                for control in controls:
+                    control.disable()
+                timer.activate()
+                await asyncio.to_thread(active.worker.wait_ready)
             if feed is active and not active.stopping:
-                await stop(str(exc))
-            return
-        if feed is not active or active.stopping:
-            return
-        try:
-            await _start_receiver(active, endpoint)
+                await _start_receiver(active, endpoint)
         except (zmq.ZMQError, OSError, RuntimeError, ValueError) as exc:
-            if feed is active and not active.stopping:
+            if active is None:
+                status.set_text(str(exc))
+            elif feed is active and not active.stopping:
                 await stop(str(exc))
             return
+        except asyncio.CancelledError:
+            if active is not None and feed is active:
+                await stop(update_ui=False)
+            raise
         if feed is not active or active.stopping:
             return
         status.set_text("Waiting for frames")
-        example.content = (
-            'import time\nimport numpy as np\nimport zmq\n\n'
-            'with zmq.Context() as context, context.socket(zmq.PUB) as socket:\n'
-            f'    socket.sndhwm = {FRAME_QUEUE}\n'
-            '    socket.linger = 1000\n'
-            f'    socket.bind({endpoint!r})\n'
-            '    time.sleep(1)  # Give the subscriber time to connect.\n'
-            '    data = np.ascontiguousarray(frame, dtype="<u2").tobytes()\n'
-            '    socket.send(data)'
-        )
-        sender.visible = True
-        timer.activate()
+        if sender is not None:
+            example.content = (
+                'import time\nimport numpy as np\nimport zmq\n\n'
+                'with zmq.Context() as context, context.socket(zmq.PUB) as socket:\n'
+                f'    socket.sndhwm = {FRAME_QUEUE}\n'
+                '    socket.linger = 1000\n'
+                f'    socket.bind({endpoint!r})\n'
+                '    time.sleep(1)  # Give the subscriber time to connect.\n'
+                '    data = np.ascontiguousarray(frame, dtype="<u2").tobytes()\n'
+                '    socket.send(data)'
+            )
+            sender.visible = True
 
     def disconnect():
         if feed is not None:

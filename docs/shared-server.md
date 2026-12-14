@@ -21,8 +21,8 @@ Shared-server Centroiding defaults to PicassoSR, including access to its
 optional central flash recovery. Use the bundled profile or select a
 measured profile from your workspace or the read-only shared datasets.
 HGCM and Julia pBASEX are available when the administrator
-[configures Julia](#configure-managed-julia-for-offline-panels).
-Live Electron runs in the local workbench.
+[configures Julia](#configure-managed-julia-for-offline-panels). Both shared
+modes also support [Live Electron](#enable-live-electron) with these checkouts.
 
 1. Run the app under a dedicated Linux service account. Give that account
    read access to the shared data and write access to the workspace directory.
@@ -161,6 +161,34 @@ shared mode. Choose matching ion and electron scan roots from the account
 workspace or shared datasets. Save the covariance run in the account
 workspace. PyAbel works with the Python environment. Select Julia pBASEX
 when the managed checkout is configured and supply an HDF5 basis.
+
+## Enable Live Electron
+
+Configure both [managed Julia checkouts](#configure-managed-julia-for-offline-panels).
+Install the live extra with `uv sync --extra live`. Set
+`VMI_ELECTRON_LIVE_ENDPOINT` to the camera's ZeroMQ publisher address in the
+server environment. For a publisher on the same host using port 5557,
+launch the server with:
+
+```sh
+export VMI_SHARED_CONFIG=/etc/vmi/shared.json
+export VMI_ELECTRON_LIVE_ENDPOINT=tcp://127.0.0.1:5557
+uv run --extra live vmi-analysis
+```
+
+Publish one square row-major (Y, X) image of little-endian UInt16 pixels per
+message. The server subscribes to the configured address and passes frame
+bytes to the Julia process. In sandboxed mode that process runs in Bubblewrap
+with networking disabled. In manual-only mode it uses the Linux service account.
+Use a publisher on the acquisition host or a trusted acquisition network.
+
+Open **Electron → Live Electron Frame**. Select a pBASEX quadrant basis and
+set the camera frame size. The optional flash profile and dark frame can come
+from your workspace or the shared datasets. The bundled flash profile is also
+available. Each active preview starts its own Julia process and has its own
+plots, totals, and frame buffer. **Stop receiving** ends that preview, and a new
+preview starts its totals from zero. To check for dropped frames, compare the
+publisher's sent count with the panel's processed count after the buffer drains.
 
 ## Enable Live TPX3 on the acquisition computer
 

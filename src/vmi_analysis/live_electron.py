@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from importlib.resources import files
+import json
 from pathlib import Path
 from struct import pack, unpack
 import subprocess
@@ -18,7 +19,8 @@ from .agent_backend import process_options, terminate_process_tree
 from .imaging.abel_methods import parse_quadrants
 from .paths import GENERATED_DIR
 from .pes_julia import (
-    ALL_QUADRANTS, HDF5_SUFFIXES, ROTATIONS, _julia_environment, _number, input_file, julia_runtime, pbasex_repo_path,
+    ALL_QUADRANTS, HDF5_SUFFIXES, ROTATIONS, _julia_environment, _number, input_file, julia_flags, julia_runtime,
+    pbasex_repo_path,
 )
 
 
@@ -26,6 +28,35 @@ MAX_SIDE = 2048
 PREVIEW_BINS = 256
 HGCM_UUID = "7c8bf0e2-20ea-42a6-ba16-beaf77af1399"
 DEFAULT_FLASH_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
+
+
+def flash_profile_payload(template, name):
+    with h5py.File(template, "r") as source:
+        dataset = source.get(name)
+        if (not isinstance(dataset, h5py.Dataset) or dataset.ndim != 2 or dataset.dtype.kind not in "iuf"
+                or any(size < 3 or size % 2 == 0 for size in dataset.shape)):
+            raise ValueError("The flash profile must be a numeric 2D HDF5 dataset with odd dimensions of at least three.")
+        pixels = np.asarray(dataset, dtype="<f8", order="C")
+    if not np.isfinite(pixels).all() or pixels.min() < 0 or pixels.max() <= 0:
+        raise ValueError("The flash profile must contain finite, nonnegative values and a positive peak.")
+    rows, columns = pixels.shape
+    return pack("<II", columns, rows) + pixels.tobytes()
+
+
+def dark_frame_payload(path, side):
+    try:
+        dark = np.lib.format.open_memmap(path, mode="r")
+    except (OSError, ValueError, EOFError) as exc:
+        raise ValueError("The dark frame must be a readable numeric .npy array.") from exc
+    if dark.dtype.kind not in "iuf":
+        raise ValueError("The dark frame must be a numeric .npy array.")
+    if dark.shape != (side, side):
+        raise ValueError(f"Dark frame shape {dark.shape} must match the live frame ({side} × {side}).")
+    pixels = np.asarray(dark, dtype="<f8")
+    if not np.isfinite(pixels).all():
+        raise ValueError("The dark frame must contain only finite pixel values.")
+    # Send rows in order so Julia reads the same (x, y) positions as the raw frame.
+    return pixels.tobytes(order="C")
 
 
 def hgcm_repo_path(value):
@@ -64,16 +95,7 @@ class FlashSettings:
                    _number(subpixels, "Subpixel subdivisions", minimum=1, integer=True), gradient_warm_start)
 
     def payload(self):
-        with h5py.File(self.template, "r") as source:
-            dataset = source.get(self.dataset)
-            if (not isinstance(dataset, h5py.Dataset) or dataset.ndim != 2 or dataset.dtype.kind not in "iuf"
-                    or any(size < 3 or size % 2 == 0 for size in dataset.shape)):
-                raise ValueError("The flash profile must be a numeric 2D HDF5 dataset with odd dimensions of at least three.")
-            pixels = np.asarray(dataset, dtype="<f8", order="C")
-        if not np.isfinite(pixels).all() or pixels.min() < 0 or pixels.max() <= 0:
-            raise ValueError("The flash profile must contain finite, nonnegative values and a positive peak.")
-        rows, columns = pixels.shape
-        return pack("<II", columns, rows) + pixels.tobytes()
+        return flash_profile_payload(self.template, self.dataset)
 
 
 @dataclass(frozen=True)
@@ -117,21 +139,7 @@ class FrameSettings:
                    _number(tiles, "Labeling strips", minimum=1, integer=True), parse_quadrants(quadrants), dark)
 
     def dark_frame_payload(self):
-        if self.dark_frame is None:
-            return b""
-        try:
-            dark = np.lib.format.open_memmap(self.dark_frame, mode="r")
-        except (OSError, ValueError, EOFError) as exc:
-            raise ValueError("The dark frame must be a readable numeric .npy array.") from exc
-        if dark.dtype.kind not in "iuf":
-            raise ValueError("The dark frame must be a numeric .npy array.")
-        if dark.shape != (self.side, self.side):
-            raise ValueError(f"Dark frame shape {dark.shape} must match the live frame ({self.side} × {self.side}).")
-        pixels = np.asarray(dark, dtype="<f8")
-        if not np.isfinite(pixels).all():
-            raise ValueError("The dark frame must contain only finite pixel values.")
-        # Send rows in order so Julia reads the same (x, y) positions as the raw frame.
-        return pixels.tobytes(order="C")
+        return dark_frame_payload(self.dark_frame, self.side) if self.dark_frame is not None else b""
 
     @property
     def frame_bytes(self):
@@ -169,26 +177,39 @@ class FrameResult:
 class LiveFrameWorker:
     """Own the worker process and its binary pipes. Submit frames serially."""
 
-    def __init__(self, pbasex, hgcm, basis, settings):
+    def __init__(self, pbasex, hgcm, basis, settings, *, shared_env=None, wrap_command=None, workspace=None):
         self.settings = settings
         self.energy = None
-        profile = settings.flash.payload() if settings.flash is not None else b""
-        dark_frame = settings.dark_frame_payload()
-        self._startup_payloads = tuple(payload for payload in (profile, dark_frame) if payload)
+        setup_args = []
+        self._startup_payloads = ()
+        if shared_env is not None:
+            paths = {}
+            if settings.flash is not None:
+                paths["profile"] = [str(settings.flash.template), settings.flash.dataset]
+            if settings.dark_frame is not None:
+                paths["dark_frame"] = str(settings.dark_frame)
+            if paths:
+                setup_args = ["--prepare-calibration", json.dumps(paths)]
+        else:
+            profile = settings.flash.payload() if settings.flash is not None else b""
+            self._startup_payloads = tuple(payload for payload in (profile, settings.dark_frame_payload()) if payload)
         flags = ["--quadrant-histograms"]
-        if dark_frame:
+        if settings.dark_frame is not None:
             flags.insert(0, "--dark-frame")
+        workers, *frame_args = settings.bridge_args()
+        command = [sys.executable, "-m", "vmi_analysis.live_electron", str(pbasex_repo_path(pbasex)),
+                   str(hgcm_repo_path(hgcm)), str(input_file(basis, HDF5_SUFFIXES, "pBASEX basis")),
+                   workers, *setup_args, *frame_args, *flags]
+        if wrap_command is not None:
+            command = wrap_command(command)
         self._close_lock = Lock()
-        GENERATED_DIR.mkdir(parents=True, exist_ok=True)
-        self._log = TemporaryFile(dir=GENERATED_DIR)
+        cache = Path(shared_env["VMI_CACHE_DIR"]) if shared_env is not None else GENERATED_DIR
+        cache.mkdir(parents=True, exist_ok=True)
+        self._log = TemporaryFile(dir=cache)
         try:
-            self.process = subprocess.Popen(
-                [sys.executable, "-m", "vmi_analysis.live_electron", str(pbasex_repo_path(pbasex)),
-                 str(hgcm_repo_path(hgcm)), str(input_file(basis, HDF5_SUFFIXES, "pBASEX basis")),
-                 *settings.bridge_args(), *flags],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
-                **process_options(),
-            )
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
+                                            cwd=workspace if wrap_command is None else None,
+                                            env=shared_env, **process_options())
         except (OSError, ValueError):
             self._log.close()
             raise
@@ -261,10 +282,28 @@ def main():
     """Prepare the Julia environment, then pass the inherited pipes to Julia."""
     repo, hgcm, basis, threads, *args = sys.argv[1:]
     try:
+        calibration = {}
+        if args and args[0] == "--prepare-calibration":
+            _, paths, *args = args
+            calibration = json.loads(paths)
         binary, environment = julia_runtime(repo, setup_output=sys.stderr)
         bridge = files("vmi_analysis") / "live_electron_bridge.jl"
-        completed = subprocess.run([binary, "--startup-file=no", f"--project={environment}", f"--threads={threads}",
-                                    str(bridge), hgcm, basis, *args], env=_julia_environment())
+        command = [binary, *julia_flags(), f"--project={environment}", f"--threads={threads}",
+                   str(bridge), hgcm, basis, *args]
+        env = _julia_environment()
+        if calibration:
+            # The worker opens calibration inputs inside its own filesystem boundary.
+            # Julia reads them once from an anonymous file. stdin stays available for frames.
+            with TemporaryFile() as setup:
+                if profile := calibration.get("profile"):
+                    setup.write(flash_profile_payload(*profile))
+                if dark := calibration.get("dark_frame"):
+                    setup.write(dark_frame_payload(dark, int(args[0])))
+                setup.seek(0)
+                fd = setup.fileno()
+                completed = subprocess.run([*command, f"--calibration-fd={fd}"], env=env, pass_fds=(fd,))
+        else:
+            completed = subprocess.run(command, env=env)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"Live electron: {exc}") from exc
     raise SystemExit(completed.returncode)
