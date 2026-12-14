@@ -22,9 +22,9 @@ TOF_FIELDS = ("map_tof_min", "map_tof_max", "map_tof_bin_width")
 MAX_MAP_CELLS = 50_000
 
 
-def archives(output):
+def archives(output, *, candidates=None):
     entries = []
-    for path in output.glob(f"*/{ARCHIVE}"):
+    for path in output.glob(f"*/{ARCHIVE}") if candidates is None else candidates:
         with h5py.File(path, "r") as file:
             if file.attrs.get("format") == FORMAT:
                 entries.append((path, dict(file.attrs)))

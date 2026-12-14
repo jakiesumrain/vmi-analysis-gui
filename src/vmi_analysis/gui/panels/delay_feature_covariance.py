@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 
 from vmi_analysis.delay_feature_covariance import (DEFAULT_ELECTRON_BAND, DEFAULT_ION_GATE, DEFAULT_LAG,
                                                   RESULT_NAME, SHIFT_KEYS, validate_options)
-from vmi_analysis.ion_gated_electron_spectra import DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED
+from vmi_analysis.ion_gated_electron_spectra import DEFAULT_BLOCK, DEFAULT_REPLICATES, DEFAULT_SEED, archive_candidates
 from vmi_analysis.ion_pipeline import MM_PER_PS
 
 from .. import shared, theme
@@ -29,6 +29,8 @@ SETTINGS_KEY = "delay_feature_covariance"
 
 
 def delay_feature_job(folders, ion_gate, electron_band, lag, reference_mm, zero_mm, replicates, block):
+    if shared.SERVER and shared.current_account() is None:
+        raise shared.WorkspaceDenied("Sign in again to analyze covariance archives.")
     cwd = shared.workspace_root()
     runs = [shared.checked_path(line.strip().strip('"'), cwd=cwd)
             for line in (folders or "").splitlines() if line.strip().strip('"')]
@@ -51,6 +53,10 @@ def delay_feature_job(folders, ion_gate, electron_band, lag, reference_mm, zero_
                *(f"--run={path}" for path in runs), "--ion-gate", *map(str, ion_gate),
                "--electron-band", *map(str, electron_band), "--lag", str(lag), "--replicates", str(replicates),
                "--block", str(block), "--output-dir", str(output)]
+    if shared.SERVER:
+        groups = [[str(shared.checked_path(candidate)) for candidate in archive_candidates(path)] for path in runs]
+        job.reads = [archive for group in groups for archive in group]
+        job.cmd.extend(("--archive-groups", json.dumps(groups)))
     for flag, value in (("--reference-mm", reference_mm), ("--zero-mm", zero_mm)):
         if value is not None:
             job.cmd += [flag, str(value)]
@@ -236,10 +242,6 @@ def show_results(job):
 def build(jobs):
     view = JobView(jobs, job_name=JOB_NAME, results_builder=show_results)
     theme.panel_header(JOB_NAME, "Track an ion and electron feature across delays and repeat scans.", view=view)
-    if shared.SERVER:
-        ui.label("This panel runs on a local server.").classes("vmi-caption")
-        return
-
     async def browse():
         lines = (folders.value or "").splitlines()
         path = await LocalFilePicker(start=lines[-1] if lines else "", mode="dir")
