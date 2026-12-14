@@ -10,14 +10,17 @@ import pandas as pd
 from scipy.ndimage import map_coordinates
 from scipy.optimize import nnls
 from scipy.signal import fftconvolve
+from scipy.spatial.distance import cdist
 
 from .options import RECOVERY_CENTER_KEYS
 
 
 DEFAULT_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
-RECOVERY_VERSION = 1
+RECOVERY_VERSION = 2
 TEMPLATE_HALF = 6
 FIT_HALF = 3
+BOUNDARY_MARGIN = 1.5
+BOUNDARY_MATCH_DISTANCE = 1.0
 
 
 def profile_path(settings):
@@ -96,17 +99,19 @@ class CentralRecovery:
         allowed = self.search.copy()
         half = TEMPLATE_HALF
         spots = []
-        for _ in range(120):
+        while allowed.any():
             amplitudes = fftconvolve(residual, self.kernel, mode="same")
             y, x = np.unravel_index(np.argmax(np.where(allowed, amplitudes, -np.inf)), residual.shape)
-            if not allowed[y, x] or amplitudes[y, x] < self.amplitude:
+            if amplitudes[y, x] < self.amplitude:
                 break
+            # Always retire the seed, including for subpixel separations
+            # smaller than its shift from the integer search position.
+            allowed[y, x] = False
             patch = residual[y-half:y+half+1, x-half:x+half+1]
             trial = self.filters @ patch.ravel()
             shift = int(np.argmax(trial * self.powers))
             amplitude = trial[shift]
             if amplitude < self.amplitude:
-                allowed[y, x] = False
                 continue
             qx, qy = self.phases[shift] + [x, y]
             allowed &= (self.x-qx)**2 + (self.y-qy)**2 >= self.separation**2
@@ -157,7 +162,38 @@ class CentralRecovery:
         ids = pd.DataFrame(dict(frame=index, x=x, y=y, net_gradient=np.float32(np.nan)))
         return gaussmle.locs_from_fits(ids, theta[good], crlb[good], likelihood[good], steps[good], 2*half+1)
 
-    def outside(self, locs):
-        if locs is None:
-            return None
-        return locs[np.linalg.norm(locs[["x", "y"]].to_numpy()-self.center, axis=1) >= self.radius]
+    def merge_frame(self, standard, recovered):
+        """Reconcile the fits where a flash can straddle the recovery boundary."""
+        if standard is None or standard.empty:
+            return recovered
+
+        xy = standard[["x", "y"]].to_numpy()
+        radii = np.linalg.norm(xy-self.center, axis=1)
+        keep_standard = radii >= self.radius-BOUNDARY_MARGIN
+        if recovered is None or recovered.empty:
+            return standard.iloc[keep_standard]
+
+        # Compare only spots close enough to the handoff to appear in both
+        # outputs. Keep the standard fit outside and use the recovered fit
+        # for a matched standard spot inside. Keep the standard fit in the
+        # transition band when no recovered counterpart survived.
+        standard_indices = np.flatnonzero(keep_standard & (radii < self.radius+BOUNDARY_MATCH_DISTANCE))
+        recovered_xy = recovered[["x", "y"]].to_numpy()
+        recovered_indices = np.flatnonzero(
+            np.linalg.norm(recovered_xy-self.center, axis=1)
+            >= self.radius-BOUNDARY_MARGIN-BOUNDARY_MATCH_DISTANCE)
+        distances = cdist(xy[standard_indices], recovered_xy[recovered_indices])
+        rows, cols = np.nonzero(distances <= BOUNDARY_MATCH_DISTANCE)
+        matched_standard, matched_recovered = set(), set()
+        keep_recovered = np.ones(len(recovered), dtype=bool)
+        for pair in np.argsort(distances[rows, cols], kind="stable"):
+            i, j = standard_indices[rows[pair]], recovered_indices[cols[pair]]
+            if i in matched_standard or j in matched_recovered:
+                continue
+            matched_standard.add(i)
+            matched_recovered.add(j)
+            if radii[i] >= self.radius:
+                keep_recovered[j] = False
+            else:
+                keep_standard[i] = False
+        return pd.concat((standard.iloc[keep_standard], recovered.iloc[keep_recovered]), ignore_index=True)

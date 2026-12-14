@@ -408,28 +408,28 @@ def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
                 locs = gausslq.locs_from_fits(ids, theta, box_size, em=False)
             else:
                 locs = _picasso_mle(ids, spots)
+        if locs is not None:
+            # Reject degenerate standard fits before matching them against
+            # recovered spots. Otherwise an invalid fit could suppress a hit.
+            valid = (locs["sx"].values > 0.3) & (locs["sy"].values > 0.3)
+            if not valid.any():
+                locs = None
+            elif not valid.all():
+                locs = locs[valid].reset_index(drop=True)
         if RECOVER_CENTER:
             recovery = CentralRecovery(vmi_cfg["picasso_recovery"], movie.shape[1:])
-            groups = [recovery.outside(locs)]
-            groups.extend(recovery.detect(frame, index, camera, MLE_CONVERGENCE, MLE_MAX_ITERATIONS)
-                          for index, frame in enumerate(movie))
-            groups = [group for group in groups if group is not None and len(group)]
-            locs = pd.concat(groups, ignore_index=True).sort_values("frame", kind="stable") if groups else None
+            standard_by_frame = dict(iter(locs.groupby("frame", sort=False))) if locs is not None else {}
+            groups = []
+            for index, frame in enumerate(movie):
+                recovered = recovery.detect(frame, index, camera, MLE_CONVERGENCE, MLE_MAX_ITERATIONS)
+                merged = recovery.merge_frame(standard_by_frame.get(index), recovered)
+                if merged is not None and len(merged):
+                    groups.append(merged)
+            locs = pd.concat(groups, ignore_index=True) if groups else None
     except Exception:
         if strict:
             raise
         return None
-
-    # 4. Filter degenerate fits (sx or sy near zero -- failed convergence)
-    #    (LQ is less prone to this, but guard anyway)
-    if locs is None:
-        return None
-    min_sigma = 0.3
-    valid = (locs['sx'].values > min_sigma) & (locs['sy'].values > min_sigma)
-    if not valid.any():
-        return None
-    if (~valid).any():
-        locs = locs[valid].reset_index(drop=True)
 
     return locs
 

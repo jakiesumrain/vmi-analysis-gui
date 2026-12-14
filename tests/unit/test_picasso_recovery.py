@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
+from scipy.spatial.distance import cdist
 
 from vmi_analysis.centroiding.checkpoint_cache import cached_checkpoint
 from vmi_analysis.centroiding.options import centroid_cli_args, load_settings, parse_centroid_args
@@ -41,6 +43,8 @@ class PicassoRecoveryTests(unittest.TestCase):
             vmi["picasso_mode"] = "central_recovery"
             recovery = checkpoint()
             self.assertNotEqual(recovery, standard)
+            with patch("vmi_analysis.centroiding.picasso_recovery.RECOVERY_VERSION", 999):
+                self.assertNotEqual(checkpoint(), recovery)
             vmi["picasso_recovery"]["recovery_min_amplitude"] += 1
             self.assertNotEqual(checkpoint(), recovery)
 
@@ -95,3 +99,37 @@ class PicassoRecoveryTests(unittest.TestCase):
         settings["recovery_center_x"] = 10
         with self.assertRaisesRegex(ValueError, "margin"):
             CentralRecovery(settings, frame.shape)
+
+    def test_boundary_merges_matches_and_retains_unmatched_standard_spots(self):
+        settings = load_settings()["vmi_picasso"]["picasso_recovery"]
+        settings.update(recovery_center_x=80, recovery_center_y=80)
+        recovery = CentralRecovery(settings, (161, 161))
+        standard = pd.DataFrame({"x": [106.03, 54.03, 105.5, 110., 98.],
+                                 "y": [80., 80., 80.5, 80., 80.],
+                                 "id": ["exterior match", "boundary fallback", "boundary match",
+                                        "exterior", "interior"]})
+        matched = pd.DataFrame({"x": [105.98, 105.45, 98.01], "y": [80., 80.55, 80.],
+                                "id": ["exterior duplicate", "recovered boundary", "recovered interior"]})
+        result = recovery.merge_frame(standard, matched)
+        self.assertEqual(list(result["id"]), ["exterior match", "boundary fallback", "exterior",
+                                              "recovered boundary", "recovered interior"])
+        np.testing.assert_array_equal(result.loc[result["id"] == "exterior match", ["x", "y"]], [[106.03, 80]])
+        fallback = recovery.merge_frame(standard, None)
+        self.assertIn("boundary fallback", fallback["id"].values)
+        self.assertNotIn("interior", fallback["id"].values)
+
+    def test_large_recovery_region_finds_more_than_120_candidates(self):
+        settings = load_settings()["vmi_picasso"]["picasso_recovery"]
+        settings.update(recovery_center_x=110, recovery_center_y=110, recovery_radius=85)
+        frame = np.full((221, 221), 183.)
+        profile = load_profile(settings)
+        py, px = np.array(profile.shape)//2
+        spots = [(x, y) for y in range(26, 195, 11) for x in range(26, 195, 11)
+                 if np.hypot(x-110, y-110) < 81]
+        for x, y in spots:
+            frame[y-py:y+py+1, x-px:x+px+1] += 170*profile
+        recovery = CentralRecovery(settings, frame.shape)
+        camera = {"Baseline": 0, "Gain": 1, "Sensitivity": 1}
+        result = recovery.detect(np.rint(frame), 0, camera, .1, 50)
+        self.assertEqual(len(result), len(spots))
+        np.testing.assert_array_less(cdist(spots, result[["x", "y"]]).min(axis=1), 1)
