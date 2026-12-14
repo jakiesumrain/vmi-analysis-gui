@@ -132,17 +132,14 @@ class SharedServerTests(unittest.TestCase):
             self.assertEqual(electron_live.calibration_path("", bundled=electron_live.DEFAULT_FLASH_PROFILE),
                              electron_live.DEFAULT_FLASH_PROFILE)
 
-    def test_shared_scan_and_agent_guard_backend_and_recovery_paths(self):
+    def test_shared_scan_and_agent_ignore_retired_picasso_recovery_paths(self):
         from vmi_analysis.centroiding.options import load_settings, parse_centroid_args
-        from vmi_analysis.centroiding.picasso_recovery import DEFAULT_PROFILE
 
         camera = self.datasets / "scan" / "185_ele"
         camera.mkdir(parents=True)
         (camera / "RAW-camera.h5").touch()
-        profile = self.datasets / "template.h5"
-        profile.write_bytes(DEFAULT_PROFILE.read_bytes())
         foreign = self.bob.root / "template.h5"
-        foreign.write_bytes(DEFAULT_PROFILE.read_bytes())
+        foreign.touch()
         manager = JobManager()
         with self.account(self.alice), patch.object(manager, "_schedule_locked"):
             output = self.alice.root / "runs"
@@ -150,23 +147,21 @@ class SharedServerTests(unittest.TestCase):
                 "centroid.vmi_picasso.picasso_mode": "central_recovery",
                 "centroid.picasso_recovery.recovery_center_x": 50,
                 "centroid.picasso_recovery.recovery_center_y": 50,
-                "centroid.picasso_recovery.recovery_profile": str(profile),
+                "centroid.picasso_recovery.recovery_profile": str(foreign),
             })
             job = electron_delay_scan.electron_scan_job(camera.parent, output, 5, 300, .001)
             manager.submit(job)
             args = parse_centroid_args(job.stages[0].cmd[3:])
-            self.assertEqual(args.settings["vmi_picasso"]["picasso_mode"], "central_recovery")
+            self.assertEqual(args.settings["vmi_picasso"]["picasso_mode"], "standard")
             self.assertEqual(job.extra["centroid_backend"], "picasso")
-            self.assertIn(profile, job._access.reads)
+            self.assertNotIn(foreign, job._access.reads)
             self.assertIn(camera, job._access.reads)
             self.assertTrue(all(path.is_relative_to(output) for path in job._access.writes))
 
-            prepared, _ = centroid._prepare_agent(None, {"h5_dir": str(camera), "recovery_profile": ""})
+            prepared, _ = centroid._prepare_agent(None, {"h5_dir": str(camera), "output_dir": str(output / "centroid")})
             manager.submit(prepared)
-            self.assertNotIn(Path(str(DEFAULT_PROFILE)).resolve(), prepared._access.reads)
-            self.assertTrue(prepared.extra["output_dir"].endswith("picasso-central-recovery"))
-            with self.assertRaises(shared.WorkspaceDenied):
-                centroid._prepare_agent(None, {"h5_dir": str(camera), "recovery_profile": str(foreign)})
+            self.assertEqual(prepared._access.reads, {camera})
+            self.assertEqual(Path(prepared.extra["output_dir"]), output / "centroid")
             with self.assertRaisesRegex(ValueError, "centroiding backend"):
                 electron_delay_scan.electron_scan_job(camera.parent, output, 5, 300, .001, centroid_backend="hgcm")
             with self.assertRaisesRegex(ValueError, "server-managed checkout"):
@@ -246,7 +241,7 @@ class SharedServerTests(unittest.TestCase):
                     self.assertIsNone(ordinary._managed_julia_root)
                     self.assertFalse(ordinary.env["VMI_MANAGED_JULIA_EXE"])
 
-    def _run_shared_recovery_scan(self, *, manual_only):
+    def _run_shared_standard_scan(self, *, manual_only):
         import h5py
         import numpy as np
 
@@ -276,19 +271,20 @@ class SharedServerTests(unittest.TestCase):
         with self.account(self.alice):
             saved = electron_delay_scan.read_saved_scan(Path(job.extra["output"]))
             self.assertEqual(saved["centroid_backend"], "picasso")
-            self.assertEqual(saved["picasso_mode"], "central_recovery")
+            self.assertEqual(saved["picasso_mode"], "standard")
             spectrum = Path(saved["results"][0][2])
+            self.assertEqual(spectrum.parent.name, camera.name)
             self.assertTrue(spectrum.is_file())
             self.assertTrue((spectrum.parent / "vmi_2d_raw.npy").is_file())
         with self.account(self.bob), self.assertRaises(shared.WorkspaceDenied):
             shared.checked_path(spectrum)
 
-    def test_manual_only_shared_scan_runs_with_bundled_recovery_profile(self):
-        self._run_shared_recovery_scan(manual_only=True)
+    def test_manual_only_shared_scan_runs_with_stale_recovery_settings(self):
+        self._run_shared_standard_scan(manual_only=True)
 
     @unittest.skipUnless(sys.platform == "linux" and which("bwrap"), "Requires Linux and Bubblewrap")
-    def test_sandboxed_shared_scan_runs_with_bundled_recovery_profile(self):
-        self._run_shared_recovery_scan(manual_only=False)
+    def test_sandboxed_shared_scan_runs_with_stale_recovery_settings(self):
+        self._run_shared_standard_scan(manual_only=False)
 
     def test_traversal_other_user_and_shared_writes_are_rejected(self):
         with self.account(self.alice):

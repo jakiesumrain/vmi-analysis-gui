@@ -15,8 +15,8 @@ import numpy as np
 import plotly.graph_objects as go
 from pybaselines import Baseline
 
-from vmi_analysis.centroiding.options import (ABEL_CENTER_KEYS, QUADRANT_KEYS,
-                                               RECOVERY_OUTPUT_SUBDIR, central_recovery, validate_abel_center)
+from vmi_analysis.centroiding.options import (ABEL_CENTER_KEYS, QUADRANT_KEYS, RECOVERY_OUTPUT_SUBDIR,
+                                               validate_abel_center)
 from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, parse_quadrants, quadrant_transform_options
@@ -162,12 +162,11 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
 
     results = []
     for delay, name, path in points[:int(delay_limit) or None]:
-        delay_folder = output / name
-        destination = delay_folder / RECOVERY_OUTPUT_SUBDIR if central_recovery(vmi) else delay_folder
+        destination = output / name
         spectrum = destination / (SPECTRUM_CSV if pyabel else PBASEX_SPECTRUM)
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
-            set_scan_centroid_destination(vmi, path, delay_folder, checkpoint_stem)
+            set_scan_centroid_destination(vmi, path, destination, checkpoint_stem)
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
             child.cmd.extend(["--checkpoint-cache", str(checkpoint_dir)])

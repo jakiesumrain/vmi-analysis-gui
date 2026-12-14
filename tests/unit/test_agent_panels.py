@@ -714,7 +714,7 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(tuple(self.registry.status(self.jobs, tuning.id)["files"]), ("tuning_plot", "tuning_data"))
         self.assertNotIn("--require-new-checkpoint", tuning.cmd)
 
-    def test_shared_centroiding_admits_jobs_with_the_bundled_recovery_profile(self):
+    def test_shared_centroiding_admits_standard_jobs_from_stale_snapshots(self):
         camera = self.datasets / "camera"
         camera.mkdir()
         settings = load_settings()
@@ -730,28 +730,19 @@ class AgentPanelTests(unittest.TestCase):
                 self.assertIs(self.jobs.submit(job), job)
                 start.assert_called_once_with()
                 self.assertEqual(job_access(job).reads, {camera})
+                self.assertIn("--picasso-mode=standard", job.cmd)
 
-    def test_centroiding_agent_resolves_shared_recovery_profile_paths(self):
+    def test_centroiding_agent_rejects_retired_picasso_recovery_options(self):
         camera = self.datasets / "camera"
         camera.mkdir()
-        params = {"h5_dir": "/datasets/camera", "output_dir": "/workspace/run", "picasso_mode": "central_recovery",
-                  "recovery_center_x": 80, "recovery_center_y": 80}
-        for mount, directory in (("/workspace", self.workspace), ("/datasets", self.datasets)):
-            with self.subTest(mount=mount):
-                profile = directory / "flash.h5"
-                with h5py.File(profile, "w") as hdf:
-                    hdf["profile"] = np.eye(5)
-                job, _ = self.registry.prepare(self.jobs, "centroiding", params | {
-                    "recovery_profile": f"{mount}/{profile.name}",
-                })
-                self.assertIn(f"--recovery-profile={profile}", job.cmd)
-                self.assertEqual(job.extra["panel_form"]["picasso_recovery.recovery_profile"], str(profile))
-                self.assertEqual(job_access(job).reads, {camera, profile})
-
-        outside = self.root / "outside.h5"
-        outside.touch()
-        with self.assertRaises(shared.WorkspaceDenied):
-            self.registry.prepare(self.jobs, "centroiding", params | {"recovery_profile": str(outside)})
+        params = {"h5_dir": "/datasets/camera", "output_dir": "/workspace/run"}
+        for field, value in (("picasso_mode", "central_recovery"), ("recovery_profile", "/datasets/flash.h5")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "parameters listed by describe"):
+                self.registry.prepare(self.jobs, "centroiding", params | {field: value})
+        job, _ = self.registry.prepare(self.jobs, "centroiding", params)
+        self.assertIn("--picasso-mode=standard", job.cmd)
+        self.assertNotIn("vmi_picasso.picasso_mode", job.extra["panel_form"])
+        self.assertEqual(job_access(job).reads, {camera})
 
     def test_binning_resolves_same_owner_handoffs_and_lists_only_current_bin_files(self):
         checkpoint = self.workspace / "detections.h5"
