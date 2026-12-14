@@ -273,7 +273,7 @@ class FrameIngressTests(unittest.IsolatedAsyncioTestCase):
         feed = electron_live.FrameFeed(worker, buffer=electron_live.FrameBuffer(2))
         feed.buffer.offer(memoryview(b"first"))
         feed.buffer.offer(memoryview(b"second"))
-        await asyncio.to_thread(electron_live._process_frames, feed, asyncio.get_running_loop())
+        await asyncio.to_thread(electron_live._process_frames, feed)
         self.assertEqual(feed.error, "Worker failed")
         self.assertEqual(feed.frames, 0)
         self.assertEqual(feed.buffer.status(), electron_live.BufferStatus(0, 2, 0, 1))

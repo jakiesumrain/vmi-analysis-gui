@@ -126,6 +126,11 @@ class FrameFeed:
     def stopping(self) -> bool:
         return self.close_task is not None
 
+    def report_error(self, message):
+        with self._lock:
+            if not self.error:
+                self.error = message
+
     def add_frame(self, result: FrameResult):
         with self._lock:
             if self.totals is None:
@@ -182,7 +187,7 @@ async def _finish_close_feed(feed, *, drain):
         _, pending = await asyncio.wait([feed.processor], timeout=DRAIN_TIMEOUT)
         if pending:
             feed.buffer.close(discard=True)
-            feed.error = feed.error or "Stopped before the frame buffer could finish processing."
+            feed.report_error("Stopped before the frame buffer could finish processing.")
     try:
         await asyncio.to_thread(feed.worker.close)
     finally:
@@ -235,21 +240,17 @@ def _receive_frames(feed, endpoint, loop, ready):
             if not ready.done():
                 ready.set_exception(error)
             elif not feed.stopping:
-                feed.error = str(error)
+                feed.report_error(str(error))
         loop.call_soon_threadsafe(report, exc)
 
 
-def _process_frames(feed, loop):
-    def report(error):
-        if not feed.error:
-            feed.error = error
-
+def _process_frames(feed):
     try:
         while (data := feed.buffer.take()) is not None:
             feed.add_frame(feed.worker.process_frame(data))
     except (OSError, RuntimeError, ValueError) as exc:
+        feed.report_error(str(exc))
         feed.buffer.close(discard=True)
-        loop.call_soon_threadsafe(report, str(exc))
 
 
 async def _start_receiver(feed, endpoint):
@@ -259,7 +260,7 @@ async def _start_receiver(feed, endpoint):
     feed.buffer = FrameBuffer(min(MAX_BUFFER_FRAMES, MAX_BUFFER_BYTES // size))
     # A live feed can wait indefinitely. Leave the server executor free for other panels and worker cleanup.
     feed.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="live-electron")
-    feed.processor = loop.run_in_executor(feed.executor, _process_frames, feed, loop)
+    feed.processor = loop.run_in_executor(feed.executor, _process_frames, feed)
     feed.receiver = loop.run_in_executor(feed.executor, _receive_frames, feed, endpoint, loop, ready)
     await asyncio.shield(ready)
 
