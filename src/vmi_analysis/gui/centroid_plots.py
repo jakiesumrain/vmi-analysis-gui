@@ -207,7 +207,8 @@ def _hgcm_tuning_figure(meta, arrays):
     _histogram(fig, area, meta["bins"], "Group area (pixels)", 2, 1, SERIES_COLORS[2])
     fig.add_trace(go.Bar(x=METHODS, y=[np.count_nonzero(methods == name) for name in METHODS]), row=2, col=2)
     fig.update_yaxes(title_text="Count", row=2, col=2)
-    return _style(fig, f"Tuning check · frame {meta['frame_index']} · HGCM")
+    recovery = " · Central recovery" if meta.get("hgcm_central_recovery") else ""
+    return _style(fig, f"Tuning check · frame {meta['frame_index']} · HGCM{recovery}")
 
 
 def summary_figure(path):
@@ -248,6 +249,8 @@ def summary_figure(path):
                 else [f"Box size: {meta['box_size']} pixels", f"Min net gradient: {meta['min_net_gradient']}"])
     if meta.get("picasso_mode") == "central_recovery":
         detector.insert(0, "Central flash recovery (experimental)")
+    if meta.get("hgcm_central_recovery"):
+        detector.append("Central flash recovery")
     lines = [f"Frames: {meta['n_frames']:,}", f"Events: {meta['n_events']:,}",
              f"Events/frame: {meta['n_events'] / max(meta['n_frames'], 1):.1f}",
              *detector,

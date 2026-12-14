@@ -8,12 +8,12 @@ function read_flash_fit(args)
     options = (min_amplitude=parse(Float64, amplitude), min_separation=parse(Float64, separation),
                passes=parse(Int, passes), saturation=parse(Float64, saturation), subpixels=parse(Int, subpixels))
     split_min_rms_gain = parse(Float64, split_gain)
+    gradient_warm_start = parse(Bool, warm_start)
     if isfinite(split_min_rms_gain)
         :split_min_rms_gain in fieldnames(FlashFit) ||
             error("The one-versus-two profile fit requires an HGCM.jl checkout with split_min_rms_gain (f7fbacf or newer).")
         options = (; options..., split_min_rms_gain)
     end
-    gradient_warm_start = parse(Bool, warm_start)
     if :gradient_warm_start in fieldnames(FlashFit)
         return FlashFit(profile; options..., gradient_warm_start=gradient_warm_start)
     end
@@ -27,7 +27,17 @@ function main(args)
     threshold, merge_radius = parse.(Float64, args[[3, 6]])
     min_area, overlap_area, tiles = parse.(Int, args[[4, 5, 7]])
     method, background_mode = Symbol.(args[8:9])
-    fit = method === :profile ? read_flash_fit(args[10:16]) : nothing
+    has_profile = method === :profile
+    fit = has_profile ? read_flash_fit(args[10:16]) : nothing
+    recovery_start = has_profile ? 17 : 10
+    recovery = if length(args) >= recovery_start
+        isdefined(HGCM, :CentralRecovery) ||
+            error("Central flash recovery requires HGCM.jl PR #16 or newer.")
+        x, y, radius = parse.(Float64, args[recovery_start:end])
+        HGCM.CentralRecovery(; center=(x, y), radius)
+    else
+        nothing
+    end
     dark = if background_mode === :dark
         isdefined(HGCM, :CorrectedFrame) || error("Dark subtraction requires HGCM.jl PR #15 or newer.")
         read!(stdin, Matrix{Float64}(undef, columns, rows))
@@ -36,7 +46,8 @@ function main(args)
     end
     settings = Settings(; threshold, min_area, overlap_area, merge_radius, overlap_method=method, flash_fit=fit)
     workspace = ParallelWorkspace(; tiles)
-    buffers = [Detection[] for _ in workspace.workers]
+    recovery_workspace = recovery === nothing ? nothing : Workspace(; labeling=:tiled, tiles)
+    buffers = [Detection[] for _ in 1:(recovery === nothing ? length(workspace.workers) : 1)]
     emitters = [hit -> push!(buffer, hit) for buffer in buffers]
     frame = Matrix{UInt16}(undef, columns, rows)
     reply = Float64[]
@@ -52,8 +63,12 @@ function main(args)
         else
             0.0
         end
-        foreach(empty!, buffers)
-        foreach_detection_parallel!(emitters, workspace, frame, settings; background)
+        if recovery === nothing
+            foreach(empty!, buffers)
+            foreach_detection_parallel!(emitters, workspace, frame, settings; background)
+        else
+            centroid!(only(buffers), recovery_workspace, frame, settings; background, central_recovery=recovery)
+        end
         n_hits = sum(length, buffers)
         resize!(reply, 5n_hits)
         offset = 0

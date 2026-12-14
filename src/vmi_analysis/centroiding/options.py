@@ -16,6 +16,7 @@ QUADRANT_KEYS = tuple(f"quadrant_{name}" for name in QUADRANT_ORDER)
 ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
 PICASSO_MODES = {"standard": "Standard PicassoSR", "central_recovery": "Central flash recovery (experimental)"}
 RECOVERY_CENTER_KEYS = ("recovery_center_x", "recovery_center_y")
+HGCM_RECOVERY_CENTER_KEYS = ("hgcm_recovery_center_x", "hgcm_recovery_center_y")
 RECOVERY_OUTPUT_SUBDIR = "picasso-central-recovery"
 
 
@@ -40,6 +41,8 @@ DEFAULT_CONFIG = {"vmi_picasso": {
              "hgcm_min_amplitude": 60.0, "hgcm_min_separation": 2.0, "hgcm_fit_passes": 3,
              "hgcm_subpixels": 4, "hgcm_saturation": None, "hgcm_gradient_warm_start": True,
              "hgcm_split_min_rms_gain": None,
+             "hgcm_central_recovery": False,
+             **dict.fromkeys(HGCM_RECOVERY_CENTER_KEYS), "hgcm_recovery_radius": 26.0,
              "hgcm_tiles": 8},
     "processing": {"enable_parallel": True, "num_cores": 6, "frame_limit": 0,
                    "enable_dark_subtraction": False, "enable_median_subtraction": True,
@@ -148,6 +151,12 @@ def validate_settings(config, require_input=False):
             raise ValueError("Turn off flat field and circular mask to run HGCM.")
         if hgcm["hgcm_overlap_method"] not in ("gradient", "profile"):
             raise ValueError("Choose an HGCM overlap method.")
+        if hgcm["hgcm_central_recovery"]:
+            center = [hgcm[key] for key in HGCM_RECOVERY_CENTER_KEYS]
+            if any(type(value) not in (int, float) or value < 0 for value in center):
+                raise ValueError("Enter both zero-based HGCM recovery center coordinates.")
+            if hgcm["hgcm_recovery_radius"] <= 0:
+                raise ValueError("Enter a positive HGCM recovery radius.")
         if (hgcm["hgcm_threshold"] <= 0 or hgcm["hgcm_merge_radius"] < 0
                 or not 1 <= hgcm["hgcm_min_area"] <= hgcm["hgcm_overlap_area"]
                 or hgcm["hgcm_tiles"] < 1):

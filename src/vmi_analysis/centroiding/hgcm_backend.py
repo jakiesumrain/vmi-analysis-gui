@@ -15,6 +15,7 @@ from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, hgc
 from vmi_analysis.pes_julia import _julia_environment, julia_executable
 
 from .checkpoint_cache import input_identity
+from .options import HGCM_RECOVERY_CENTER_KEYS
 
 
 HGCM_COLUMNS = {"x": "float64", "y": "float64", "hgcm_weight_adu": "float64",
@@ -110,6 +111,12 @@ def open_worker(vmi, shape, dark_frame, automatic_background, log_dir):
     background = "dark" if dark_frame is not None else "median" if automatic_background else "none"
     threads = int(vmi["processing"]["num_cores"]) if vmi["processing"]["enable_parallel"] else 1
     rows, columns = shape
+    recovery_args = []
+    if settings["hgcm_central_recovery"]:
+        x, y = (settings[key] for key in HGCM_RECOVERY_CENTER_KEYS)
+        if not (0 <= x <= columns - 1 and 0 <= y <= rows - 1):
+            raise ValueError(f"HGCM recovery center must be inside the {columns} × {rows} camera frame.")
+        recovery_args = [str(x + 1), str(y + 1), str(settings["hgcm_recovery_radius"])]
     cmd = [julia_executable(), "--startup-file=no", f"--project={repo}", f"--threads={threads}",
            str(files("vmi_analysis").joinpath("centroiding", "hgcm_worker.jl")),
            *map(str, (columns, rows, settings["hgcm_threshold"], int(settings["hgcm_min_area"]),
@@ -121,6 +128,7 @@ def open_worker(vmi, shape, dark_frame, automatic_background, log_dir):
                              profile.saturation if profile.saturation is not None else "Inf",
                              profile.subpixels, str(profile.gradient_warm_start).lower(),
                              split_gain if split_gain is not None else "Inf")))
+    cmd.extend(recovery_args)
     with TemporaryFile(dir=log_dir) as log, subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=_julia_environment(),
     ) as process:

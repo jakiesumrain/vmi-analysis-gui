@@ -12,7 +12,7 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
+    ABEL_CENTER_KEYS, HGCM_RECOVERY_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
     centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
     validate_checkpoint_filename, validate_settings,
 )
@@ -89,6 +89,10 @@ FIELDS = [
     ("hgcm", "hgcm_saturation", "float", "Saturation level (ADU, blank = off)"),
     ("hgcm", "hgcm_gradient_warm_start", "bool", "Gradient warm start"),
     ("hgcm", "hgcm_split_min_rms_gain", "float", "Split minimum RMS gain (ADU, blank = off)"),
+    ("hgcm", "hgcm_central_recovery", "bool", "Central flash recovery (experimental)"),
+    ("hgcm", "hgcm_recovery_center_x", "float", "Recovery center X (zero-based column)"),
+    ("hgcm", "hgcm_recovery_center_y", "float", "Recovery center Y (zero-based row)"),
+    ("hgcm", "hgcm_recovery_radius", "float", "Recovery radius (pixels)"),
     ("processing", "enable_parallel", "bool", "Parallel processing"),
     ("processing", "num_cores", "int", "CPU cores"),
     ("processing", "enable_dark_subtraction", "bool", "Dark subtraction"),
@@ -230,6 +234,10 @@ def agent_operations():
             parameters[key]["choices"] = choices
     if shared.SERVER:
         parameters["backend"]["choices"] = ["picasso"]
+    else:
+        parameters["hgcm_central_recovery"]["description"] += (
+            ". Suppress unresolved low-energy structure in the central image. Supply both recovery center coordinates."
+        )
     parameters["h5_pattern"]["description"] = "Filename-only glob in the HDF5 directory"
     parameters["h5_dir"]["description"] = "Required directory containing camera HDF5 files"
     parameters["output_dir"]["description"] = "Output directory. Defaults to centroiding/vmi_output in the workspace."
@@ -380,6 +388,12 @@ def build(jobs: JobManager) -> None:
                 if key == "hgcm_split_min_rms_gain":
                     wid.tooltip("Compare one profile with two for each fitted candidate. "
                                 "Accept two profiles only when the fit improves by at least this amount.")
+                if key == "hgcm_central_recovery":
+                    wid.tooltip("Suppress unresolved low-energy structure by subtracting a smooth background "
+                                "and refitting near the center. Check the 2D image for a central hollow.")
+                if key in (*HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius"):
+                    wid.min = 0
+                    wid.bind_visibility_from(widgets["hgcm", "hgcm_central_recovery", "bool"], "value")
                 if key in (*RECOVERY_CENTER_KEYS, "recovery_radius", "recovery_min_amplitude", "recovery_min_separation"):
                     wid.min = 0
                 if key == "enable_median_subtraction":
@@ -538,7 +552,7 @@ def _save(widgets) -> bool:
             elif (v is None or v == "") and key in ("tuning_frame_index", "hgcm_saturation",
                                                    "hgcm_split_min_rms_gain", "mask_center_x",
                                                    "mask_center_y", "mask_radius", *ABEL_CENTER_KEYS,
-                                                   *RECOVERY_CENTER_KEYS):
+                                                   *RECOVERY_CENTER_KEYS, *HGCM_RECOVERY_CENTER_KEYS):
                 sec[key] = None
             else:
                 sec[key] = (int(v or 0) if kind == "int"
