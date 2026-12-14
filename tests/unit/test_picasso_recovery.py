@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -69,6 +71,53 @@ class PicassoRecoveryTests(unittest.TestCase):
             self.assertIn(output / RAW_IMAGE, standard.writes)
             self.assertIn(output / RECOVERY_OUTPUT_SUBDIR / RAW_IMAGE, recovery.writes)
             self.assertTrue(standard.writes.isdisjoint(recovery.writes))
+
+    def test_recovery_rejects_checkpoint_paths_outside_its_output(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            settings = load_settings()
+            vmi = settings["vmi_picasso"]
+            standard = root / "vmi_results_raw.h5"
+            vmi.update(h5_dir=str(root), output_dir=str(root), checkpoint_file=str(standard))
+            self.assertEqual(Path(centroid.centroid_job(settings).extra["checkpoint"]), standard)
+
+            vmi["picasso_mode"] = "central_recovery"
+            vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
+            for filename in (str(standard), "../vmi_results_raw.h5", r"..\vmi_results_raw.h5"):
+                with self.subTest(filename=filename):
+                    vmi["checkpoint_file"] = filename
+                    with self.assertRaisesRegex(ValueError, "checkpoint filename inside the output directory"):
+                        centroid.centroid_job(settings)
+                    errors = io.StringIO()
+                    with redirect_stderr(errors), self.assertRaises(SystemExit) as exit_error:
+                        parse_centroid_args(["--h5-dir", str(root), "--output-dir", str(root),
+                                             "--picasso-mode", "central_recovery", "--recovery-center-x", "80",
+                                             "--recovery-center-y", "80", "--checkpoint-file", filename])
+                    self.assertEqual(exit_error.exception.code, 2)
+                    self.assertIn("checkpoint filename inside the output directory", errors.getvalue())
+            self.assertFalse(standard.exists())
+
+    def test_clear_outputs_protects_the_selected_recovery_profile(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            recovery_output = output / RECOVERY_OUTPUT_SUBDIR
+            recovery_output.mkdir()
+            profile = recovery_output / "measured.h5"
+            measured = Path(str(DEFAULT_PROFILE)).read_bytes()
+            profile.write_bytes(measured)
+            settings = load_settings()
+            vmi = settings["vmi_picasso"]
+            vmi.update(output_dir=str(output), checkpoint_file=profile.name, picasso_mode="central_recovery")
+            vmi["picasso_recovery"].update(recovery_profile=str(profile), recovery_center_x=80, recovery_center_y=80)
+
+            with (patch.object(centroid, "centroid_settings", return_value=settings),
+                  patch.object(centroid, "ui") as ui, patch.object(centroid, "delete_outputs") as delete):
+                centroid._clear_outputs(None)
+                ui.notify.assert_called_once_with(
+                    "The checkpoint points to the flash profile. Choose a different output file.", type="warning")
+                ui.dialog.assert_not_called()
+                delete.assert_not_called()
+            self.assertEqual(profile.read_bytes(), measured)
 
     def test_all_scan_builders_inherit_the_same_mode(self):
         with TemporaryDirectory() as directory:

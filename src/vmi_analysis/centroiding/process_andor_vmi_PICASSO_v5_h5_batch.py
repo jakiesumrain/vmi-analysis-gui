@@ -401,11 +401,21 @@ def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
             recovery = CentralRecovery(vmi_cfg["picasso_recovery"], movie.shape[1:])
             standard_by_frame = dict(iter(locs.groupby("frame", sort=False))) if locs is not None else {}
             groups = []
+            recovery_errors = []
             for index, frame in enumerate(movie):
-                recovered = recovery.detect(frame, index, camera, MLE_CONVERGENCE, MLE_MAX_ITERATIONS)
-                merged = recovery.merge_frame(standard_by_frame.get(index), recovered)
+                standard = standard_by_frame.get(index)
+                try:
+                    recovered = recovery.detect(frame, index, camera, MLE_CONVERGENCE, MLE_MAX_ITERATIONS)
+                except (ArithmeticError, RuntimeError, ValueError) as exc:
+                    merged = standard
+                    recovery_errors.append(str(exc))
+                else:
+                    merged = recovery.merge_frame(standard, recovered)
                 if merged is not None and len(merged):
                     groups.append(merged)
+            if recovery_errors:
+                print(f"[Central flash recovery] Kept Standard PicassoSR results for {len(recovery_errors)} "
+                      f"of {len(movie)} frames in this batch. First recovery error: {recovery_errors[0]}")
             locs = pd.concat(groups, ignore_index=True) if groups else None
     except Exception:
         if strict:

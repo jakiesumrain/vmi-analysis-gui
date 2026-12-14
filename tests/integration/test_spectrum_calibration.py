@@ -293,6 +293,39 @@ class CentroidScriptCalibrationTests(unittest.TestCase):
                     self.env["_run_picasso_batch"](movie, 5, 300, strict=True)
                 fit.assert_called_once()
 
+    def test_invalid_central_flat_field_keeps_standard_centroids(self):
+        import h5py
+        import pandas as pd
+        from vmi_analysis.centroiding.frame_roster import PROCESSED
+        from vmi_analysis.centroiding.options import load_settings
+        from vmi_analysis.centroiding.picasso_recovery import CentralRecovery
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "RAW-flat-field.h5"
+            y, x = np.mgrid[:161, :161]
+            image = 125 + 900 * np.exp(-((x - 40)**2 + (y - 80)**2) / 3)
+            image += 900 * np.exp(-((x - 96)**2 + (y - 80)**2) / 3)
+            with h5py.File(source, "w") as raw:
+                raw["raw/data"] = np.rint(image[None]).astype(np.uint16)
+            flat_field = np.ones_like(image)
+            flat_field[73:89, 73:89] = 0
+            args = (source, 0, 1, None, flat_field, 5, 300)
+            recovery = load_settings()["vmi_picasso"]
+            recovery["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
+            process = self.env["process_h5_file_batch"]
+            output = io.StringIO()
+            with np.errstate(divide="ignore", invalid="ignore"):
+                with patch.dict(self.env, RECOVER_CENTER=False):
+                    standard_status, standard = process(args)
+                with (patch.dict(self.env, RECOVER_CENTER=True, CentralRecovery=CentralRecovery, vmi_cfg=recovery),
+                      redirect_stdout(output)):
+                    recovery_status, recovered = process(args)
+            self.assertEqual(standard_status, PROCESSED)
+            self.assertEqual(recovery_status, PROCESSED)
+            np.testing.assert_allclose(standard["x"], [40, 96], atol=.1)
+            pd.testing.assert_frame_equal(recovered, standard, check_exact=True)
+            self.assertIn("Kept Standard PicassoSR results for 1 of 1 frames", output.getvalue())
+
     def test_batch_roster_distinguishes_fit_failure_from_zero_hits(self):
         import h5py
         import pandas as pd

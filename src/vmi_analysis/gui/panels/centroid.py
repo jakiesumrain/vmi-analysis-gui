@@ -14,7 +14,7 @@ from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
     ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
     centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
-    validate_settings,
+    validate_checkpoint_filename, validate_settings,
 )
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 from vmi_analysis.centroiding.plot_data import (ABEL_IMAGE, RAW_IMAGE, SPECTRUM_CSV,
@@ -292,9 +292,7 @@ def _prepare_agent(_jobs, params):
             hgcm["hgcm_profile"] = str(resolve_path(hgcm["hgcm_profile"]))
     elif "output_dir" in params:
         vmi["output_dir"] = str(resolve_path(vmi["output_dir"], write=True))
-    checkpoint = vmi["checkpoint_file"]
-    if not checkpoint.strip() or checkpoint in (".", "..") or any(char in checkpoint for char in "/\\:"):
-        raise ValueError("Enter a checkpoint filename inside the output directory.")
+    validate_checkpoint_filename(vmi["checkpoint_file"])
     for key, choices in (("fitting_method", ("mle", "lq")), ("mle_method", ("sigma", "sigmaxy"))):
         if vmi[key] not in choices:
             raise ValueError(f"Choose a valid {key.replace('_', ' ')}.")
@@ -568,7 +566,13 @@ def _clear_outputs(view: JobView) -> None:
     if vmi["backend"] == "hgcm" and vmi["hgcm"]["hgcm_overlap_method"] == "profile":
         from vmi_analysis.centroiding.hgcm_backend import profile_path
         inputs += (("flash profile", profile_path(vmi["hgcm"])),)
+    elif central_recovery(vmi):
+        from vmi_analysis.centroiding.picasso_recovery import profile_path
+
+        inputs += (("flash profile", profile_path(vmi["picasso_recovery"])),)
     try:
+        if central_recovery(vmi):
+            validate_checkpoint_filename(vmi["checkpoint_file"])
         out_dir = checked_path(out_dir, write=True)
         checkpoint = validate_distinct_output(out_dir / vmi["checkpoint_file"], inputs,
                                               cwd=centroid_dir(CENTROID_DIR), output_label="checkpoint")

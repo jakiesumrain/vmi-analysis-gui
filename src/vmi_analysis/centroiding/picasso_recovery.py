@@ -16,7 +16,7 @@ from .options import RECOVERY_CENTER_KEYS
 
 
 DEFAULT_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
-RECOVERY_VERSION = 3
+RECOVERY_VERSION = 4
 TEMPLATE_HALF = 6
 FIT_HALF = 3
 BOUNDARY_MARGIN = 1.5
@@ -124,6 +124,8 @@ class CentralRecovery:
         from picasso import gaussmle
 
         crop = frame[self.crop].astype(float)
+        if not np.isfinite(crop).all():
+            raise ValueError("The central recovery crop contains nonfinite pixel values.")
         annuli = np.asarray([np.median(crop[band]) for band in self.bands])
         background = np.percentile(annuli[-6:], 25)
         coefficients, _ = nnls(self.reference, annuli-background)

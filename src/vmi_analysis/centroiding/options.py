@@ -113,6 +113,11 @@ def central_recovery(vmi):
     return vmi["backend"] == "picasso" and vmi["picasso_mode"] == "central_recovery"
 
 
+def validate_checkpoint_filename(filename):
+    if not filename.strip() or filename in (".", "..") or any(char in filename for char in "/\\:"):
+        raise ValueError("Enter a checkpoint filename inside the output directory.")
+
+
 def validate_settings(config, require_input=False):
     vmi = config["vmi_picasso"]
     if require_input and not str(vmi["h5_dir"]).strip():
@@ -157,6 +162,8 @@ def validate_settings(config, require_input=False):
     if vmi["backend"] == "picasso" and vmi["picasso_mode"] not in PICASSO_MODES:
         raise ValueError("Choose a PicassoSR detection mode.")
     if central_recovery(vmi):
+        if not vmi["processing"]["tuning_only"]:
+            validate_checkpoint_filename(vmi["checkpoint_file"])
         recovery = vmi["picasso_recovery"]
         center = [recovery[key] for key in RECOVERY_CENTER_KEYS]
         if any(type(value) not in (int, float) or value < 0 for value in center):
