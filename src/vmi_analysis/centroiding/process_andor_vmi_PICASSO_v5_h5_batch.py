@@ -121,7 +121,7 @@ META_COLUMN_GMD = vmi_cfg.get("meta_column_gmd", 1)  # DEPRECATED — see GMD_MA
 GMD_MAP_PATH = vmi_cfg.get("gmd_map_path", "")
 GMD_MAP_PATH = os.path.abspath(GMD_MAP_PATH) if GMD_MAP_PATH else ""
 
-OUTPUT_DIR = configured_output(CONFIG)
+OUTPUT_DIR = configured_output(CONFIG, checkpoint_only=CLI_ARGS.checkpoint_only)
 OUTPUT_H5 = os.path.join(OUTPUT_DIR, "vmi_results.h5")
 OUTPUT_CSV = os.path.join(OUTPUT_DIR, "vmi_results.csv")
 CHECKPOINT_FILE = vmi_cfg.get("checkpoint_file", "vmi_results_raw.h5")
@@ -359,26 +359,6 @@ def _recovery_metadata():
     return metadata
 
 
-def _picasso_mle(ids, spots):
-    try:
-        fits = gaussmle.gaussmle(spots, MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD)
-    except ZeroDivisionError:
-        if not RECOVER_CENTER:
-            raise
-        # A singular standard spot must not discard the recovered frame.
-        surviving = []
-        for i, spot in enumerate(spots):
-            try:
-                fit = gaussmle.gaussmle(spot[None], MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD)
-            except ZeroDivisionError:
-                continue
-            surviving.append((i, fit))
-        if not surviving:
-            return None
-        ids = ids.iloc[[i for i, _ in surviving]].reset_index(drop=True)
-        fits = [np.concatenate(column) for column in zip(*(fit for _, fit in surviving))]
-    return gaussmle.locs_from_fits(ids, *fits, spots.shape[1])
-
 def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
     """Run identify + fit on a multi-frame movie in one batch call.
 
@@ -407,7 +387,8 @@ def _run_picasso_batch(movie, box_size, min_net_gradient, *, strict=False):
                 theta = gausslq.fit_spots(spots)
                 locs = gausslq.locs_from_fits(ids, theta, box_size, em=False)
             else:
-                locs = _picasso_mle(ids, spots)
+                fits = gaussmle.gaussmle(spots, MLE_CONVERGENCE, MLE_MAX_ITERATIONS, method=MLE_METHOD)
+                locs = gaussmle.locs_from_fits(ids, *fits, box_size)
         if locs is not None:
             # Reject degenerate standard fits before matching them against
             # recovered spots. Otherwise an invalid fit could suppress a hit.

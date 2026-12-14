@@ -16,7 +16,7 @@ from .options import RECOVERY_CENTER_KEYS
 
 
 DEFAULT_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
-RECOVERY_VERSION = 2
+RECOVERY_VERSION = 3
 TEMPLATE_HALF = 6
 FIT_HALF = 3
 BOUNDARY_MARGIN = 1.5
@@ -164,6 +164,11 @@ class CentralRecovery:
 
     def merge_frame(self, standard, recovered):
         """Reconcile the fits where a flash can straddle the recovery boundary."""
+        if recovered is not None:
+            # Apply the cutoff to the stored coordinates as well. PicassoSR
+            # rounds fit coordinates to float32 when it builds these rows.
+            xy = recovered[["x", "y"]].to_numpy()
+            recovered = recovered.iloc[np.linalg.norm(xy-self.center, axis=1) < self.radius]
         if standard is None or standard.empty:
             return recovered
 

@@ -1317,13 +1317,16 @@ settings, or leave the file blank to use the bundled profile. The matcher
 defaults to a 48 ADU cutoff and a 2.5 pixel minimum seed separation. Central
 spots use a 7 by 7 Gaussian MLE fit. Use Tuning mode to inspect the positions.
 The mode can change near-zero peak positions and yields.
+The raw map keeps the standard PicassoSR centroids outside the recovery
+radius. Recovery tuning and batch files go in the
+\code{picasso-central-recovery} subfolder of the chosen output directory.
 
 Electron Delay Scan, Electron--Ion Covariance, and TOF--Electron Covariance
 inherit the saved PicassoSR mode. The CLI equivalents are
 \code{--picasso-mode central\_recovery}, \code{--recovery-center-x}, and
 \code{--recovery-center-y}. Explicitly named checkpoints must match the
-detection mode and recovery settings. Choose a new checkpoint filename when
-switching modes in the same output directory.
+detection mode and recovery settings. Scan workflows keep separate
+checkpoint cache entries for the two modes.
 
 PicassoSR is the default. On a local workbench, select \emph{HGCM} to use
 an HGCM.jl checkout with Julia 1.10 or newer. HGCM accepts UInt16 frames

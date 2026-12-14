@@ -16,6 +16,7 @@ QUADRANT_KEYS = tuple(f"quadrant_{name}" for name in QUADRANT_ORDER)
 ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
 PICASSO_MODES = {"standard": "Standard PicassoSR", "central_recovery": "Central flash recovery (experimental)"}
 RECOVERY_CENTER_KEYS = ("recovery_center_x", "recovery_center_y")
+RECOVERY_OUTPUT_SUBDIR = "picasso-central-recovery"
 
 
 DEFAULT_CONFIG = {"vmi_picasso": {
@@ -93,9 +94,15 @@ def selected_quadrants(histogram):
     return ",".join(name for name, key in zip(QUADRANT_ORDER, QUADRANT_KEYS, strict=True) if histogram[key])
 
 
-def configured_output(config):
+def configured_output(config, *, checkpoint_only=False):
     vmi = config["vmi_picasso"]
-    return vmi["hgcm"]["hgcm_output_dir"] if vmi["backend"] == "hgcm" else vmi["output_dir"]
+    if vmi["backend"] == "hgcm":
+        return vmi["hgcm"]["hgcm_output_dir"]
+    output = vmi["output_dir"]
+    if (str(output).strip() and central_recovery(vmi)
+            and (not checkpoint_only or vmi["processing"]["tuning_only"])):
+        return str(Path(output) / RECOVERY_OUTPUT_SUBDIR)
+    return output
 
 
 def _inverts(vmi):
@@ -285,7 +292,7 @@ def centroid_cli_args(config):
                 or group == "picasso_recovery" and not central_recovery(config["vmi_picasso"])):
             continue
         value = section(config, group)[key]
-        if key == "output_dir":
+        if key == "output_dir" and hgcm:
             value = configured_output(config)
         if value is None:
             continue

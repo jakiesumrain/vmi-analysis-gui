@@ -45,8 +45,8 @@ def centroid_settings(store=None, legacy_path=None):
     return result
 
 
-def output_dir(config):
-    path = Path(configured_output(config))
+def output_dir(config, *, checkpoint_only=False):
+    path = Path(configured_output(config, checkpoint_only=checkpoint_only))
     return path if path.is_absolute() else centroid_dir(CENTROID_DIR) / path
 
 

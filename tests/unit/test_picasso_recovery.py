@@ -8,10 +8,12 @@ import pandas as pd
 from scipy.spatial.distance import cdist
 
 from vmi_analysis.centroiding.checkpoint_cache import cached_checkpoint
-from vmi_analysis.centroiding.options import centroid_cli_args, load_settings, parse_centroid_args
+from vmi_analysis.centroiding.options import (RECOVERY_OUTPUT_SUBDIR, centroid_cli_args, configured_output,
+                                               load_settings, parse_centroid_args)
 from vmi_analysis.centroiding.picasso_recovery import CentralRecovery, DEFAULT_PROFILE, load_profile
+from vmi_analysis.centroiding.plot_data import RAW_IMAGE
 from vmi_analysis.gui.resources import command_access
-from vmi_analysis.gui.panels import electron_delay_scan, shot_covariance
+from vmi_analysis.gui.panels import centroid, electron_delay_scan, shot_covariance
 
 
 class PicassoRecoveryTests(unittest.TestCase):
@@ -48,6 +50,26 @@ class PicassoRecoveryTests(unittest.TestCase):
             vmi["picasso_recovery"]["recovery_min_amplitude"] += 1
             self.assertNotEqual(checkpoint(), recovery)
 
+    def test_recovery_does_not_reserve_the_standard_output_files(self):
+        with TemporaryDirectory() as directory:
+            settings = load_settings()
+            root = Path(directory).resolve()
+            output = root / "out"
+            vmi = settings["vmi_picasso"]
+            vmi.update(h5_dir=str(root), output_dir=str(output))
+            standard_job = centroid.centroid_job(settings)
+            standard = command_access(standard_job.cmd, standard_job.cwd)
+            vmi.update(picasso_mode="central_recovery")
+            vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
+            recovery_job = centroid.centroid_job(settings)
+            recovery = command_access(recovery_job.cmd, recovery_job.cwd)
+            self.assertEqual(Path(configured_output(settings)), output / RECOVERY_OUTPUT_SUBDIR)
+            self.assertEqual(Path(configured_output(settings, checkpoint_only=True)), output)
+            self.assertEqual(Path(recovery_job.extra["output_dir"]), output / RECOVERY_OUTPUT_SUBDIR)
+            self.assertIn(output / RAW_IMAGE, standard.writes)
+            self.assertIn(output / RECOVERY_OUTPUT_SUBDIR / RAW_IMAGE, recovery.writes)
+            self.assertTrue(standard.writes.isdisjoint(recovery.writes))
+
     def test_all_scan_builders_inherit_the_same_mode(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -62,6 +84,13 @@ class PicassoRecoveryTests(unittest.TestCase):
             vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
             with patch.object(electron_delay_scan, "centroid_settings", return_value=settings):
                 scan = electron_delay_scan.electron_scan_job(electron, root / "out", 5, 300, .001)
+            spectrum = Path(scan.extra["results"][0][2])
+            self.assertEqual(spectrum.parent.name, RECOVERY_OUTPUT_SUBDIR)
+            spectrum.parent.mkdir(parents=True)
+            spectrum.touch()
+            electron_delay_scan.save_scan_settings(scan)
+            saved = electron_delay_scan.read_saved_scan(Path(scan.extra["output"]))
+            self.assertEqual(saved["results"], scan.extra["results"])
             values = {key: default for key, (_, default) in
                       (shot_covariance.NUMBERS | shot_covariance.TOF_NUMBERS).items()}
             values.update(ion=str(ion), electron=str(electron), output=str(root / "out"),
@@ -70,6 +99,11 @@ class PicassoRecoveryTests(unittest.TestCase):
                           q0=False, q1=True, q2=False, q3=False)
             with patch.object(shot_covariance, "centroid_settings", return_value=settings):
                 covariance = [shot_covariance.scan_job(values, tof_map=tof_map) for tof_map in (False, True)]
+            for job in covariance:
+                args = parse_centroid_args(job.stages[0].cmd[3:])
+                self.assertTrue(args.checkpoint_only)
+                self.assertEqual(Path(configured_output(args.settings, checkpoint_only=True)),
+                                 Path(job.extra["output"]) / camera.name)
             for job in (scan, *covariance):
                 options = parse_centroid_args(job.stages[0].cmd[3:]).settings["vmi_picasso"]
                 self.assertEqual(options["picasso_mode"], "central_recovery")
@@ -117,6 +151,13 @@ class PicassoRecoveryTests(unittest.TestCase):
         fallback = recovery.merge_frame(standard, None)
         self.assertIn("boundary fallback", fallback["id"].values)
         self.assertNotIn("interior", fallback["id"].values)
+
+        rounded = pd.DataFrame({"x": np.array([105.9999999, 110.01], dtype=np.float32),
+                                "y": [80., 80.], "id": ["rounded to cutoff", "outside"]})
+        external = standard.loc[standard["id"].isin(["exterior match", "exterior"])]
+        pd.testing.assert_frame_equal(recovery.merge_frame(external, rounded).reset_index(drop=True),
+                                      external.reset_index(drop=True))
+        self.assertTrue(recovery.merge_frame(None, rounded).empty)
 
     def test_large_recovery_region_finds_more_than_120_candidates(self):
         settings = load_settings()["vmi_picasso"]["picasso_recovery"]

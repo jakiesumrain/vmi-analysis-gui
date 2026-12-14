@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 
 from vmi_analysis.centroiding.plot_data import SUMMARY_DATA, TUNING_DATA, load_plot_data
+from vmi_analysis.centroiding.options import RECOVERY_OUTPUT_SUBDIR, load_settings
+from vmi_analysis.centroiding.picasso_recovery import load_profile
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMANDS = (
@@ -166,6 +168,41 @@ class PackageLayoutTests(unittest.TestCase):
                 np.testing.assert_array_equal(store["shots/id"][:], [0, 1, 2])
                 self.assertTrue(all(not len(column) for column in store["events"].values()))
             np.testing.assert_array_equal(np.load(counts), np.zeros((32, 32), dtype=np.int64))
+
+    def test_central_recovery_preserves_standard_outputs_and_outer_centroids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            output = folder / "standard"
+            settings = load_settings()["vmi_picasso"]["picasso_recovery"]
+            profile = load_profile(settings)
+            py, px = np.array(profile.shape)//2
+            frame = np.full((161, 161), 183.)
+            for x, y in ((125, 80), (80, 31), (89, 80)):
+                frame[y-py:y+py+1, x-px:x+px+1] += 140*profile
+            with h5py.File(folder / "RAW-fixture.h5", "w") as raw:
+                raw["raw/data"] = np.rint(frame[None]).astype(np.uint16)
+            cmd = ["-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch",
+                   "--h5-dir", str(folder), "--output-dir", str(output), "--no-parallel",
+                   "--no-abel", "--min-net-gradient", "300"]
+            self.run_command(cmd, folder)
+            existing = {path.name: path.read_bytes() for path in output.iterdir() if path.is_file()}
+            recovery = ["--picasso-mode", "central_recovery", "--recovery-center-x", "80", "--recovery-center-y", "80"]
+            self.run_command(cmd + recovery, folder)
+            self.run_command(cmd + recovery + ["--tuning-only", "--tuning-frame-index", "0"], folder)
+            recovery_output = output / RECOVERY_OUTPUT_SUBDIR
+            self.assertTrue((recovery_output / TUNING_DATA).is_file())
+            self.assertTrue((recovery_output / SUMMARY_DATA).is_file())
+            self.assertEqual({path.name: path.read_bytes() for path in output.iterdir() if path.is_file()}, existing)
+
+            def outside(path):
+                data = pd.read_hdf(path / "vmi_results_raw.h5", "localizations")
+                xy = data[["x", "y"]].to_numpy()
+                return data.loc[np.linalg.norm(xy-80, axis=1) >= 26].reset_index(drop=True)
+
+            standard = outside(output)
+            self.assertEqual(len(standard), 2)
+            pd.testing.assert_frame_equal(outside(recovery_output), standard, check_exact=True)
+            self.assertIn("[Resume] Found checkpoint", self.run_command(cmd, folder).stdout)
 
     def test_centroid_dark_subtraction_requires_precomputed_numpy_file(self):
         with tempfile.TemporaryDirectory() as folder:

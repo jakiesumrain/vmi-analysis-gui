@@ -15,7 +15,8 @@ import numpy as np
 import plotly.graph_objects as go
 from pybaselines import Baseline
 
-from vmi_analysis.centroiding.options import ABEL_CENTER_KEYS, PICASSO_MODES, QUADRANT_KEYS, validate_abel_center
+from vmi_analysis.centroiding.options import (ABEL_CENTER_KEYS, PICASSO_MODES, QUADRANT_KEYS,
+                                               RECOVERY_OUTPUT_SUBDIR, central_recovery, validate_abel_center)
 from vmi_analysis.centroiding.plot_data import RAW_IMAGE, SPECTRUM_CSV, SUMMARY_DATA
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
 from vmi_analysis.imaging.abel_methods import ABEL_METHODS, QUADRANT_ORDER, parse_quadrants, quadrant_transform_options
@@ -154,11 +155,12 @@ def electron_scan_job(source, output_parent, box_size, gradient, alpha, *, cente
 
     results = []
     for delay, name, path in points[:int(delay_limit) or None]:
-        destination = output / name
+        delay_folder = output / name
+        destination = delay_folder / RECOVERY_OUTPUT_SUBDIR if central_recovery(vmi) else delay_folder
         spectrum = destination / (SPECTRUM_CSV if pyabel else PBASEX_SPECTRUM)
         has_input = any(file.is_file() for file in path.glob(pattern))
         if has_input:
-            vmi.update(h5_dir=str(path), output_dir=str(destination),
+            vmi.update(h5_dir=str(path), output_dir=str(delay_folder),
                        checkpoint_file=f"{checkpoint_stem}-{name}.h5")
             child = centroid_job(snapshot)
             checkpoint_dir = shared.checked_path(cache / name, write=True)
@@ -228,6 +230,10 @@ def read_saved_scan(directory):
     for delay, name, folder in points:
         if not folder.is_relative_to(directory):
             continue
+        if settings.get("picasso_mode") == "central_recovery":
+            recovery_folder = scan_file(folder, RECOVERY_OUTPUT_SUBDIR)
+            if recovery_folder.is_dir():
+                folder = recovery_folder
         julia = scan_file(folder, PBASEX_SPECTRUM)
         use_julia = settings.get("backend") == "pbasex" or ("backend" not in settings and julia.is_file())
         spectrum = julia if use_julia else scan_file(folder, SPECTRUM_CSV)

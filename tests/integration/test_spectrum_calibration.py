@@ -278,6 +278,21 @@ class CentroidScriptCalibrationTests(unittest.TestCase):
                     np.testing.assert_array_equal(fit.call_args.args[0],
                                                   np.stack([raw, raw + 100]).astype(float) - offset)
 
+    def test_recovery_uses_the_same_standard_fit_failure_policy(self):
+        from pandas import DataFrame
+
+        ids = DataFrame({"x": [4, 7], "y": [4, 7], "frame": [0, 0]})
+        movie = np.zeros((1, 12, 12))
+        for enabled in (False, True):
+            with (self.subTest(recovery=enabled),
+                  patch.dict(self.env, RECOVER_CENTER=enabled, FITTING_METHOD="mle"),
+                  patch.object(self.env["localize"], "identify", return_value=ids),
+                  patch.object(self.env["localize"], "get_spots", return_value=np.ones((2, 5, 5))),
+                  patch.object(self.env["gaussmle"], "gaussmle", side_effect=ZeroDivisionError("singular fit")) as fit):
+                with self.assertRaisesRegex(ZeroDivisionError, "singular fit"):
+                    self.env["_run_picasso_batch"](movie, 5, 300, strict=True)
+                fit.assert_called_once()
+
     def test_batch_roster_distinguishes_fit_failure_from_zero_hits(self):
         import h5py
         import pandas as pd

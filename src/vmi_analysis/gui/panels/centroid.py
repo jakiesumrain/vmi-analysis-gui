@@ -12,7 +12,7 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, central_recovery,
+    ABEL_CENTER_KEYS, PICASSO_MODES, RECOVERY_CENTER_KEYS, RECOVERY_OUTPUT_SUBDIR, central_recovery,
     centroid_cli_args, load_settings, options, section as _section, selected_quadrants,
     validate_settings,
 )
@@ -147,14 +147,16 @@ def inherited_picasso_mode():
         store, key, lambda mode: f"Electron centroiding · {PICASSO_MODES[mode]}")
 
 
-def centroid_job(snapshot, *, reuse_checkpoint=True):
+def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
     cwd = centroid_dir(CENTROID_DIR)
     vmi = snapshot["vmi_picasso"]
     processing = vmi["processing"]
     if vmi["backend"] == "hgcm" and shared.SERVER:
         raise ValueError("The HGCM backend is available in the local workbench.")
     args = centroid_cli_args(snapshot)
-    destination = checked_path(_output_dir(snapshot), write=True)
+    destination = checked_path(_output_dir(snapshot, checkpoint_only=checkpoint_only), write=True)
+    if checkpoint_only:
+        args.append("--checkpoint-only")
     if destination.exists() and not destination.is_dir():
         raise ValueError("Choose an output directory.")
     inputs = [("HDF5 directory", vmi["h5_dir"]),
@@ -430,6 +432,7 @@ def build(jobs: JobManager) -> None:
                 render_fields("picasso_recovery", "Central flash recovery")
                 ui.label(
                     "Use the center in the raw camera frame. Central spots use a 7 × 7 Gaussian MLE fit. "
+                    f"Results go in the {RECOVERY_OUTPUT_SUBDIR} subfolder. "
                     "Electron Delay Scan and both electron covariance panels inherit this mode."
                 ).classes("vmi-caption")
         with ui.expansion("Advanced Options", icon="tune").classes("w-full").props(section_toggle_props) \

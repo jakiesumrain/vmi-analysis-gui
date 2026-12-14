@@ -194,10 +194,9 @@ def scan_job(values, *, tof_map=False):
             job.extra[f"covariance_map_{index}"] = str(destination / ARCHIVE)
         vmi.update(h5_dir=str(electron), output_dir=str(destination),
                    checkpoint_file=f"{stem}-{electron.name}.h5")
-        centroid = centroid_job(snapshot)
+        centroid = centroid_job(snapshot, checkpoint_only=True)
         job.stages.append(Stage(f"{delay:g} mm · Centroid electrons",
-                                centroid.cmd + ["--checkpoint-cache", str(cache/electron.name),
-                                                "--checkpoint-only"], centroid.cwd))
+                                centroid.cmd + ["--checkpoint-cache", str(cache/electron.name)], centroid.cwd))
         job.stages.append(Stage(f"{delay:g} mm · Match shots and calculate covariance",
                                 [*command, "position", str(ion), str(destination), str(delay), json.dumps(cfg)], job.cwd))
     if not tof_map:
