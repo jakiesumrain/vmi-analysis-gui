@@ -137,9 +137,8 @@ def command_access(cmd, cwd=None, *, prior_outputs=()):
         read(value("--h5-dir"))
         recovery = value("--picasso-mode") == "central_recovery" and value("--backend") != "hgcm"
         if recovery:
-            from vmi_analysis.centroiding.picasso_recovery import DEFAULT_PROFILE
-
-            read(value("--recovery-profile") or str(DEFAULT_PROFILE))
+            # The bundled default is part of the installed, read-only runtime.
+            read(value("--recovery-profile"))
         if value("--backend") == "hgcm":
             read(value("--hgcm-repo"))
             if value("--hgcm-overlap-method", "profile") == "profile":

@@ -1338,10 +1338,10 @@ as zero-based X (column) and Y (row) in the raw camera frame. Set the Abel
 center independently in the histogram settings. The recovery radius defaults
 to 26 pixels.
 
-Choose a measured HDF5 flash profile from the same detector settings. On
-a local workbench, leave the file blank to use the bundled profile. On a shared
-server, select a profile from your workspace or the shared datasets. The HDF5
-dataset defaults to \code{profile}. The matcher defaults to a minimum
+Choose a measured HDF5 flash profile from the same detector settings or leave
+the file blank to use the bundled profile. On a shared server, select a custom
+profile from your workspace or the shared datasets. The HDF5 dataset defaults
+to \code{profile}. The matcher defaults to a minimum
 amplitude of 48 ADU and a minimum seed separation of 2.5 pixels. Recovered
 spots use a 7 by 7 Gaussian MLE fit. Use \emph{Tuning mode only} to inspect
 the spot overlay on a single frame before a batch run.

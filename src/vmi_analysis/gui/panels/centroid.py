@@ -292,6 +292,10 @@ def _prepare_agent(_jobs, params):
             hgcm["hgcm_profile"] = str(resolve_path(hgcm["hgcm_profile"]))
     elif "output_dir" in params:
         vmi["output_dir"] = str(resolve_path(vmi["output_dir"], write=True))
+    if central_recovery(vmi) and "recovery_profile" in params:
+        recovery = vmi["picasso_recovery"]
+        if recovery["recovery_profile"].strip():
+            recovery["recovery_profile"] = str(resolve_path(recovery["recovery_profile"]))
     validate_checkpoint_filename(vmi["checkpoint_file"])
     for key, choices in (("fitting_method", ("mle", "lq")), ("mle_method", ("sigma", "sigmaxy"))):
         if vmi[key] not in choices:

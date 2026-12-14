@@ -26,11 +26,13 @@ class PicassoRecoveryTests(unittest.TestCase):
             vmi.update(h5_dir=directory, picasso_mode="central_recovery")
             with self.assertRaisesRegex(ValueError, "detector center"):
                 centroid_cli_args(settings)
-            vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=79.5)
+            profile = Path(directory) / "flash.h5"
+            vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=79.5,
+                                           recovery_profile=str(profile))
             args = centroid_cli_args(settings)
             self.assertEqual(parse_centroid_args(args).settings, settings)
             cmd = ["python", "-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch", *args]
-            self.assertIn(Path(str(DEFAULT_PROFILE)).resolve(), command_access(cmd, directory).reads)
+            self.assertIn(profile.resolve(), command_access(cmd, directory).reads)
 
     def test_standard_and_recovery_checkpoints_have_different_identities(self):
         with TemporaryDirectory() as directory:

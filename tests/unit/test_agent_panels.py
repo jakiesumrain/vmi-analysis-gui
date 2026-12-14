@@ -18,6 +18,7 @@ from nicegui import Client, ui
 
 from vmi_analysis.agent_backend import AgentRequest, AgentSession, ContainerLauncher, PANEL_REQUEST_TITLE
 from vmi_analysis.centroiding.frame_roster import FAILED, PROCESSED, write_frame_roster
+from vmi_analysis.centroiding.options import load_settings
 from vmi_analysis.centroiding.plot_data import save_plot_data
 from vmi_analysis.gui import shared
 from vmi_analysis.gui.agent_completion import path_completions
@@ -712,6 +713,45 @@ class AgentPanelTests(unittest.TestCase):
         self.assertEqual(summary["Mode"], "Single-frame tuning")
         self.assertEqual(tuple(self.registry.status(self.jobs, tuning.id)["files"]), ("tuning_plot", "tuning_data"))
         self.assertNotIn("--require-new-checkpoint", tuning.cmd)
+
+    def test_shared_centroiding_admits_jobs_with_the_bundled_recovery_profile(self):
+        camera = self.datasets / "camera"
+        camera.mkdir()
+        settings = load_settings()
+        vmi = settings["vmi_picasso"]
+        vmi.update(h5_dir=str(camera), output_dir=str(self.workspace / "run"), picasso_mode="central_recovery")
+        vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
+
+        for manual_only in (False, True):
+            with (self.subTest(manual_only=manual_only),
+                  patch.object(shared.SERVER, "manual_only", manual_only),
+                  patch.object(self.jobs, "_schedule_locked") as start):
+                job = centroid.centroid_job(settings)
+                self.assertIs(self.jobs.submit(job), job)
+                start.assert_called_once_with()
+                self.assertEqual(job_access(job).reads, {camera})
+
+    def test_centroiding_agent_resolves_shared_recovery_profile_paths(self):
+        camera = self.datasets / "camera"
+        camera.mkdir()
+        params = {"h5_dir": "/datasets/camera", "output_dir": "/workspace/run", "picasso_mode": "central_recovery",
+                  "recovery_center_x": 80, "recovery_center_y": 80}
+        for mount, directory in (("/workspace", self.workspace), ("/datasets", self.datasets)):
+            with self.subTest(mount=mount):
+                profile = directory / "flash.h5"
+                with h5py.File(profile, "w") as hdf:
+                    hdf["profile"] = np.eye(5)
+                job, _ = self.registry.prepare(self.jobs, "centroiding", params | {
+                    "recovery_profile": f"{mount}/{profile.name}",
+                })
+                self.assertIn(f"--recovery-profile={profile}", job.cmd)
+                self.assertEqual(job.extra["panel_form"]["picasso_recovery.recovery_profile"], str(profile))
+                self.assertEqual(job_access(job).reads, {camera, profile})
+
+        outside = self.root / "outside.h5"
+        outside.touch()
+        with self.assertRaises(shared.WorkspaceDenied):
+            self.registry.prepare(self.jobs, "centroiding", params | {"recovery_profile": str(outside)})
 
     def test_binning_resolves_same_owner_handoffs_and_lists_only_current_bin_files(self):
         checkpoint = self.workspace / "detections.h5"
