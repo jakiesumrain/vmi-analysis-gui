@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr
 import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +17,7 @@ from vmi_analysis.centroiding.picasso_recovery import CentralRecovery, DEFAULT_P
 from vmi_analysis.centroiding.plot_data import RAW_IMAGE
 from vmi_analysis.gui.resources import command_access
 from vmi_analysis.gui.panels import centroid, electron_delay_scan, shot_covariance
+from vmi_analysis.gui.settings import centroid_settings, storage_key
 
 
 class PicassoRecoveryTests(unittest.TestCase):
@@ -65,11 +67,9 @@ class PicassoRecoveryTests(unittest.TestCase):
             standard = command_access(standard_job.cmd, standard_job.cwd)
             vmi.update(picasso_mode="central_recovery")
             vmi["picasso_recovery"].update(recovery_center_x=80, recovery_center_y=80)
-            recovery_job = centroid.centroid_job(settings)
-            recovery = command_access(recovery_job.cmd, recovery_job.cwd)
+            recovery = command_access(standard_job.cmd[:3] + centroid_cli_args(settings), standard_job.cwd)
             self.assertEqual(Path(configured_output(settings)), output / RECOVERY_OUTPUT_SUBDIR)
             self.assertEqual(Path(configured_output(settings, checkpoint_only=True)), output)
-            self.assertEqual(Path(recovery_job.extra["output_dir"]), output / RECOVERY_OUTPUT_SUBDIR)
             self.assertIn(output / RAW_IMAGE, standard.writes)
             self.assertIn(output / RECOVERY_OUTPUT_SUBDIR / RAW_IMAGE, recovery.writes)
             self.assertTrue(standard.writes.isdisjoint(recovery.writes))
@@ -88,8 +88,6 @@ class PicassoRecoveryTests(unittest.TestCase):
             for filename in (str(standard), "../vmi_results_raw.h5", r"..\vmi_results_raw.h5"):
                 with self.subTest(filename=filename):
                     vmi["checkpoint_file"] = filename
-                    with self.assertRaisesRegex(ValueError, "checkpoint filename inside the output directory"):
-                        centroid.centroid_job(settings)
                     errors = io.StringIO()
                     with redirect_stderr(errors), self.assertRaises(SystemExit) as exit_error:
                         parse_centroid_args(["--h5-dir", str(root), "--output-dir", str(root),
@@ -99,29 +97,21 @@ class PicassoRecoveryTests(unittest.TestCase):
                     self.assertIn("checkpoint filename inside the output directory", errors.getvalue())
             self.assertFalse(standard.exists())
 
-    def test_clear_outputs_protects_the_selected_recovery_profile(self):
+    def test_gui_ignores_retired_preferences_and_keeps_other_centroiding_settings(self):
         with TemporaryDirectory() as directory:
-            output = Path(directory).resolve()
-            recovery_output = output / RECOVERY_OUTPUT_SUBDIR
-            recovery_output.mkdir()
-            profile = recovery_output / "measured.h5"
-            measured = Path(str(DEFAULT_PROFILE)).read_bytes()
-            profile.write_bytes(measured)
-            settings = load_settings()
-            vmi = settings["vmi_picasso"]
-            vmi.update(output_dir=str(output), checkpoint_file=profile.name, picasso_mode="central_recovery")
-            vmi["picasso_recovery"].update(recovery_profile=str(profile), recovery_center_x=80, recovery_center_y=80)
+            legacy = Path(directory) / "config.toml"
+            legacy.write_text('[vmi_picasso]\npicasso_mode = "central_recovery"\nmin_net_gradient = 321.0\n'
+                              '[vmi_picasso.picasso_recovery]\nrecovery_radius = 42.0\n', encoding="utf-8")
+            mode_key = storage_key("vmi_picasso", "picasso_mode")
+            radius_key = storage_key("picasso_recovery", "recovery_radius")
+            for store in ({}, {mode_key: "central_recovery", radius_key: 16.0}):
+                with self.subTest(saved=bool(store)):
+                    vmi = centroid_settings(store, legacy)["vmi_picasso"]
+                    self.assertEqual(vmi["min_net_gradient"], 321.)
+                    self.assertEqual(vmi["picasso_mode"], "standard")
+                    self.assertEqual(vmi["picasso_recovery"], load_settings()["vmi_picasso"]["picasso_recovery"])
 
-            with (patch.object(centroid, "centroid_settings", return_value=settings),
-                  patch.object(centroid, "ui") as ui, patch.object(centroid, "delete_outputs") as delete):
-                centroid._clear_outputs(None)
-                ui.notify.assert_called_once_with(
-                    "The checkpoint points to the flash profile. Choose a different output file.", type="warning")
-                ui.dialog.assert_not_called()
-                delete.assert_not_called()
-            self.assertEqual(profile.read_bytes(), measured)
-
-    def test_all_scan_builders_inherit_the_same_mode(self):
+    def test_all_scan_builders_use_standard_picasso_on_stale_snapshots(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             ion, electron = root / "ion", root / "electron"
@@ -136,7 +126,7 @@ class PicassoRecoveryTests(unittest.TestCase):
             with patch.object(electron_delay_scan, "centroid_settings", return_value=settings):
                 scan = electron_delay_scan.electron_scan_job(electron, root / "out", 5, 300, .001)
             spectrum = Path(scan.extra["results"][0][2])
-            self.assertEqual(spectrum.parent.name, RECOVERY_OUTPUT_SUBDIR)
+            self.assertEqual(spectrum.parent.name, camera.name)
             spectrum.parent.mkdir(parents=True)
             spectrum.touch()
             electron_delay_scan.save_scan_settings(scan)
@@ -157,8 +147,25 @@ class PicassoRecoveryTests(unittest.TestCase):
                                  Path(job.extra["output"]) / camera.name)
             for job in (scan, *covariance):
                 options = parse_centroid_args(job.stages[0].cmd[3:]).settings["vmi_picasso"]
-                self.assertEqual(options["picasso_mode"], "central_recovery")
-                self.assertEqual(options["picasso_recovery"], vmi["picasso_recovery"])
+                metadata = job.extra.get("settings", job.extra)
+                self.assertEqual(options["picasso_mode"], "standard")
+                self.assertEqual(metadata["picasso_mode"], "standard")
+                self.assertNotIn("picasso_recovery", metadata)
+            self.assertEqual(vmi["picasso_mode"], "central_recovery")
+
+    def test_saved_picasso_recovery_scan_is_still_readable(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            position = root / "185p5_ele" / RECOVERY_OUTPUT_SUBDIR
+            position.mkdir(parents=True)
+            (position / RAW_IMAGE).touch()
+            (root / electron_delay_scan.SCAN_SETTINGS).write_text(json.dumps({
+                "backend": "pyabel", "centroid_backend": "picasso", "picasso_mode": "central_recovery",
+                "positions": {"185p5_ele": True},
+            }), encoding="utf-8")
+            saved = electron_delay_scan.read_saved_scan(root)
+            self.assertEqual(Path(saved["results"][0][2]).parent, position)
+            self.assertEqual(centroid.centroid_result_label(saved), "Legacy PicassoSR central recovery")
 
     def test_known_flash_and_blank_frame(self):
         settings = load_settings()["vmi_picasso"]["picasso_recovery"]

@@ -181,7 +181,7 @@ def tuning_figure(path):
                SERIES_COLORS[2], meta["min_net_gradient"])
     _histogram(fig, precision, meta["bins_precision"], "Precision (pixels)", 2, 2, SERIES_COLORS[1],
                np.median(precision) if precision.size else None)
-    method = ("Central flash recovery (experimental)" if recovered
+    method = ("Legacy PicassoSR central recovery" if recovered
               else escape(meta["fitting_method"].upper()))
     return _style(fig, f"Tuning check · frame {meta['frame_index']} · {method}")
 
@@ -248,7 +248,7 @@ def summary_figure(path):
                 if meta.get("backend") == "hgcm"
                 else [f"Box size: {meta['box_size']} pixels", f"Min net gradient: {meta['min_net_gradient']}"])
     if meta.get("picasso_mode") == "central_recovery":
-        detector.insert(0, "Central flash recovery (experimental)")
+        detector.insert(0, "Legacy PicassoSR central recovery")
     if meta.get("hgcm_central_recovery"):
         detector.append("Central flash recovery")
     lines = [f"Frames: {meta['n_frames']:,}", f"Events: {meta['n_events']:,}",

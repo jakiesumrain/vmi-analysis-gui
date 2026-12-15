@@ -17,9 +17,9 @@ selects the person's workspace.
 
 ## Set up the Linux host
 
-Shared-server Centroiding defaults to PicassoSR, including access to its
-optional central flash recovery. Use the bundled profile or select a
-measured profile from your workspace or the read-only shared datasets.
+Shared-server Centroiding defaults to Standard PicassoSR. With HGCM profile
+fitting, use the bundled profile or select a measured profile from your
+workspace or the read-only shared datasets.
 HGCM and Julia pBASEX are available when the administrator
 [configures Julia](#configure-managed-julia-for-offline-panels). Both shared
 modes also support [Live Electron](#enable-live-electron) with these checkouts.

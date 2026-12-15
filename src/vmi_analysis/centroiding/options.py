@@ -17,6 +17,7 @@ ABEL_CENTER_KEYS = ("abel_center_x", "abel_center_y")
 PICASSO_MODES = {"standard": "Standard PicassoSR", "central_recovery": "Central flash recovery (experimental)"}
 RECOVERY_CENTER_KEYS = ("recovery_center_x", "recovery_center_y")
 HGCM_RECOVERY_CENTER_KEYS = ("hgcm_recovery_center_x", "hgcm_recovery_center_y")
+HGCM_RECOVERY_GEOMETRY_KEYS = (*HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius")
 RECOVERY_OUTPUT_SUBDIR = "picasso-central-recovery"
 
 

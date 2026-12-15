@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from vmi_analysis.centroiding.plot_data import SUMMARY_DATA, TUNING_DATA, load_plot_data
-from vmi_analysis.centroiding.options import RECOVERY_OUTPUT_SUBDIR, load_settings
+from vmi_analysis.centroiding.hgcm_backend import checkpoint_digests
+from vmi_analysis.centroiding.options import RECOVERY_OUTPUT_SUBDIR, load_settings, parse_centroid_args
 from vmi_analysis.centroiding.picasso_recovery import load_profile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -146,6 +147,94 @@ class PackageLayoutTests(unittest.TestCase):
                               "--tuning-frame-index", "4"], folder)
             metadata, _ = load_plot_data(output / TUNING_DATA)
             self.assertEqual(metadata["frame_index"], 4)
+
+    def test_standard_centroid_reuse_checks_camera_recording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            output = folder / "results"
+            y, x = np.indices((32, 32))
+            for name, center in (("earlier", 12.4), ("selected", 18.4)):
+                source = folder / name
+                source.mkdir()
+                frame = 100 + 500 * np.exp(-((x - center)**2 + (y - 15.2)**2) / 3)
+                with h5py.File(source / "RAW-fixture.h5", "w") as raw:
+                    raw["raw/data"] = frame[None].astype(np.uint16)
+            command = ["-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch",
+                       "--output-dir", str(output), "--min-net-gradient", "20",
+                       "--fitting-method", "lq", "--no-parallel", "--no-abel"]
+            earlier = [*command, "--h5-dir", str(folder / "earlier")]
+            selected = [*command, "--h5-dir", str(folder / "selected")]
+            self.run_command(earlier, folder)
+            checkpoint = output / "vmi_results_raw.h5"
+            histogram = output / "vmi_2d_raw.npy"
+
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    with h5py.File(checkpoint, "r+" if legacy else "r") as saved:
+                        self.assertIn("camera_input_signature", saved.attrs)
+                        if legacy:
+                            del saved.attrs["camera_input_signature"]
+                    self.assertIn("[Resume] Found checkpoint", self.run_command(earlier, folder).stdout)
+                    outputs = [path.read_bytes() for path in (checkpoint, histogram)]
+                    rejected = self.run_command(selected, folder, returncode=1)
+                    self.assertIn("matches the selected camera files and frames. Choose a new checkpoint filename.",
+                                  rejected.stderr)
+                    self.assertEqual([path.read_bytes() for path in (checkpoint, histogram)], outputs)
+
+    def test_legacy_picasso_checkpoint_rejects_ambiguous_frame_datasets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            data = folder / "RAW-camera.h5"
+            with h5py.File(data, "w") as raw:
+                raw["raw/data"] = np.full((1, 32, 32), 100, dtype=np.uint16)
+                raw["raw/other_data"] = np.full((1, 32, 32), 200, dtype=np.uint16)
+            output = folder / "results"
+            command = ["-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch",
+                       "--output-dir", str(output), "--h5-dir", str(folder), "--no-parallel", "--no-abel"]
+            self.run_command(command, folder)
+            checkpoint = output / "vmi_results_raw.h5"
+            with h5py.File(checkpoint, "r+") as saved:
+                del saved.attrs["camera_input_signature"]
+            histogram = output / "vmi_2d_raw.npy"
+            before = checkpoint.read_bytes(), histogram.read_bytes()
+            rejected = self.run_command([*command, "--h5-dataset", "raw/other_data"], folder, returncode=1)
+            self.assertIn("Choose a new checkpoint filename", rejected.stderr)
+            self.assertEqual((checkpoint.read_bytes(), histogram.read_bytes()), before)
+
+    def test_standard_hgcm_reuses_legacy_checkpoints_with_unused_recovery_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            data = folder / "RAW-camera.h5"
+            with h5py.File(data, "w") as raw:
+                raw.create_dataset("raw/data", (1, 32, 32), dtype="u2")
+            repo = folder / "HGCM"
+            (repo / "src").mkdir(parents=True)
+            (repo / "Project.toml").write_text('uuid = "7c8bf0e2-20ea-42a6-ba16-beaf77af1399"\n', encoding="utf-8")
+            (repo / "src" / "HGCM.jl").touch()
+            command = ["-m", "vmi_analysis.centroiding.process_andor_vmi_PICASSO_v5_h5_batch",
+                       "--h5-dir", str(folder), "--backend", "hgcm", "--hgcm-repo", str(repo),
+                       "--no-hgcm-central-recovery", "--hgcm-recovery-center-x", "16",
+                       "--hgcm-recovery-center-y", "16", "--hgcm-recovery-radius", "10", "--checkpoint-only"]
+            vmi = parse_centroid_args(command[2:]).settings["vmi_picasso"]
+            preferred, legacy = checkpoint_digests(vmi, [data], "per-frame median", None)
+            for cached in (False, True):
+                with self.subTest(cached=cached):
+                    output = folder / ("cached-results" if cached else "results")
+                    output.mkdir()
+                    cache = folder / "cache"
+                    previous_output = cache / legacy[:16] if cached else output
+                    previous_output.mkdir(exist_ok=True, parents=True)
+                    checkpoint = previous_output / "vmi_results_raw.h5"
+                    with h5py.File(checkpoint, "w") as saved:
+                        saved.attrs.update(detection_backend="hgcm", background_subtraction="per-frame median",
+                                           hgcm_signature=legacy)
+                    args = [*command, "--output-dir", str(output)]
+                    if cached:
+                        args.extend(("--checkpoint-cache", str(cache)))
+                    result = self.run_command(args, folder)
+                    self.assertIn("[Resume] Found checkpoint", result.stdout)
+                    self.assertIn(str(checkpoint), result.stdout)
+                    self.assertFalse((cache / preferred[:16]).exists())
 
     def test_zero_hit_centroid_run_exports_all_processed_shots(self):
         with tempfile.TemporaryDirectory() as directory:

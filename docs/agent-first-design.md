@@ -38,16 +38,12 @@ The table describes the registered actions in the current application. The Agent
 
 The **TPX3 Dump → Ion TOF** workflow (`ion_dump_to_tof`) passes the exact planned output to the TOF stage and can pause for a GMD2 alignment decision. **Analysis runs** (`analysis_python`) supports reviewed scripts and saved analysis forms. The **Ion → Fallback** tools remain manual. Access by external agents through MCP or a general Agent CLI is deferred. Scientific CLI modules remain available.
 
-Centroiding proposals start from the saved PicassoSR detection mode and
-recovery settings. Set `picasso_mode` to `standard` for standard detection
-or `central_recovery` to use central recovery. Recovery requires the raw-frame
-center, either saved in the GUI or supplied as `recovery_center_x` and
-`recovery_center_y`. Select a custom profile in Centroiding or pass it as
-`recovery_profile` in the proposal. On a shared server, use `/workspace`
-or `/datasets` paths. TOF–Electron Covariance defaults to PicassoSR. Set
+Centroiding proposals default to Standard PicassoSR. On a shared server,
+use `/workspace` or `/datasets` paths. TOF–Electron Covariance defaults to
+Standard PicassoSR. Set
 `centroid_backend` to `hgcm` to use the HGCM settings saved in Centroiding.
-The proposal shows the selected backend and whether HGCM central recovery
-is enabled. [Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
+The proposal shows the selected backend.
+[Centroiding in the user manual](manual.pdf#nameddest=subsection.5.5)
 
 `circularize_checkpoint` takes a raw Centroiding checkpoint path or a completed
 Centroiding job ID. It requires the histogram shape, center, and both output

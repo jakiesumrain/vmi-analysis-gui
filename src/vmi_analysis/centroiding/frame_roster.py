@@ -1,5 +1,8 @@
 """Acquisition-order processing outcomes in a raw Centroiding checkpoint."""
 
+from functools import cache
+from pathlib import Path
+
 import h5py
 import numpy as np
 
@@ -16,6 +19,48 @@ def write_frame_roster(checkpoint, frames, outcomes):
                           dtype=h5py.string_dtype("utf-8"))
     roster.create_dataset("frame_in_file", data=[index for _, index in frames], dtype="i8")
     roster.create_dataset("status", data=outcomes, dtype="u1")
+
+
+def matches_source_frames(checkpoint, frames, dataset):
+    """Verify a legacy roster where the selected dataset is the only possible source of frames."""
+    roster = checkpoint.get(ROSTER)
+    if not isinstance(roster, h5py.Group):
+        return False
+    files, indices = (roster.get(name) for name in ("source_file", "frame_in_file"))
+    if (not isinstance(files, h5py.Dataset) or not isinstance(indices, h5py.Dataset)
+            or files.shape != (len(frames),) or indices.shape != files.shape
+            or h5py.check_string_dtype(files.dtype) is None or indices.dtype.kind not in "iu"):
+        return False
+
+    @cache
+    def same_source(saved_file, file):
+        saved = Path(saved_file)
+        source_path = Path(file).resolve()
+        if not saved.is_absolute() or saved.resolve() != source_path:
+            return False
+        if source_path.stat().st_mtime_ns > checkpoint_mtime_ns:
+            return False
+        with h5py.File(source_path, "r") as source:
+            selected = source.get(dataset)
+            if not isinstance(selected, h5py.Dataset) or selected.ndim != 3:
+                return False
+
+            def ambiguous(name, link):
+                if not isinstance(link, h5py.HardLink):
+                    return True
+                candidate = source[name]
+                if isinstance(candidate, h5py.Dataset) and candidate.ndim == 3 and candidate != selected:
+                    return True
+                return None
+
+            return source.visititems_links(ambiguous) is None
+
+    try:
+        checkpoint_mtime_ns = Path(checkpoint.filename).stat().st_mtime_ns
+        return all(saved_index == index and same_source(saved_file, file)
+                   for saved_file, saved_index, (file, index) in zip(files.asstr()[:], indices[:], frames, strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def successful_shots(checkpoint):

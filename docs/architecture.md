@@ -37,7 +37,7 @@ panel operations and the same proposal review as other Agent jobs.
 
 ## Scientific handoffs
 
-- Centroiding stores experimental central recovery outputs in a dedicated subfolder. TOF–Electron Covariance reads the saved PicassoSR mode when it builds the scan. Recovery checkpoint identities include the recovery settings, measured profile, and algorithm version so each scan can reuse a matching checkpoint.
+- Electron Delay Scan, Electron–Ion Covariance, and TOF–Electron Covariance select the Centroiding backend per scan. HGCM uses the saved Centroiding detector settings. Checkpoint identities keep the results of different backends and detector configurations separate.
 - Circularize checkpoint export writes an integer NumPy histogram and a paired HDF5 file with corrected event coordinates, a complete processed-shot roster, and explicit histogram bin edges. PES → PBASEX uses the integer image for Poisson errors or the HDF5 checkpoint for shot-bootstrap errors.
 - PES → PyAbel can build its pooled image from the corrected HDF5 checkpoint. Its bootstrap subprocess uses the full shot roster and runs the selected PyAbel inversion for each resampled image. It stores event indices and observable draws on disk and returns pointwise and fixed-window estimates with their uncertainties.
 - PES → PBASEX is local-only. The Python runner launches Julia through the bridge script and links the selected PBASEX-Julia checkout into an environment under the GUI cache. A saved fit archive carries the FWHM windows and inversion settings for uncertainty analysis or a bootstrap block-length diagnostic.
