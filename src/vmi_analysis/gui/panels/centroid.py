@@ -13,7 +13,7 @@ from nicegui import ui
 from plotly.colors import get_colorscale
 from vmi_analysis.paths import validate_distinct_output
 from vmi_analysis.centroiding.options import (
-    ABEL_CENTER_KEYS, DEFAULT_CONFIG, centroid_cli_args, load_settings, section as _section,
+    ABEL_CENTER_KEYS, HGCM_RECOVERY_GEOMETRY_KEYS, centroid_cli_args, load_settings, section as _section,
     selected_quadrants, validate_checkpoint_filename, validate_settings,
 )
 from vmi_analysis.gmd.build_gmd_map import validate_h5_pattern
@@ -27,9 +27,7 @@ from ..jobs import Job, JobManager
 from .. import shared, theme
 from ..centroid_plots import (COLORMAPS, PLOT_HEIGHT, RESULT_COLORMAP_DEFAULTS,
                               linear_axis_limits, log_count_limits, tuning_figure, summary_figure, plot_options)
-from ..settings import (
-    RETIRED_HGCM_RECOVERY_KEYS, centroid_panel_options, centroid_settings, storage_key, output_dir as _output_dir,
-)
+from ..settings import centroid_panel_options, centroid_settings, storage_key, output_dir as _output_dir
 from .abel_quadrants import abel_quadrant_fields
 from .common import (JobView, REPO_ROOT, action_bar, adopt_agent_form, field_grid, file_url,
                      num_input, open_folder_button, path_input, persist, zoomable_image,
@@ -190,8 +188,7 @@ def centroid_job(snapshot, *, reuse_checkpoint=True, checkpoint_only=False):
     snapshot = deepcopy(snapshot)
     vmi = snapshot["vmi_picasso"]
     vmi["picasso_mode"] = "standard"
-    defaults = _section(DEFAULT_CONFIG, "hgcm")
-    vmi["hgcm"].update({key: defaults[key] for key in RETIRED_HGCM_RECOVERY_KEYS})
+    vmi["hgcm"]["hgcm_central_recovery"] = False
     managed = shared.managed_checkout("hgcm") if vmi["backend"] == "hgcm" else None
     if vmi["backend"] == "hgcm" and shared.SERVER and managed is None:
         raise ValueError("HGCM requires a server-managed checkout in shared mode.")
@@ -302,6 +299,9 @@ def _prepare_agent(_jobs, params):
     snapshot = load_settings()
     if shared.managed_checkout("hgcm"):
         snapshot["vmi_picasso"]["hgcm"].update(centroid_settings()["vmi_picasso"]["hgcm"])
+    elif params.get("backend") == "hgcm":
+        saved = _section(centroid_settings(), "hgcm")
+        _section(snapshot, "hgcm").update({key: saved[key] for key in HGCM_RECOVERY_GEOMETRY_KEYS})
     for group, key, default in centroid_panel_options():
         if key not in params:
             continue

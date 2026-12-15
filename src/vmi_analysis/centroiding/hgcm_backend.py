@@ -16,7 +16,7 @@ from vmi_analysis.live_electron import DEFAULT_FLASH_PROFILE, FlashSettings, hgc
 from vmi_analysis.pes_julia import _julia_environment, julia_executable, julia_flags
 
 from .checkpoint_cache import input_identity
-from .options import HGCM_RECOVERY_CENTER_KEYS
+from .options import DEFAULT_CONFIG, HGCM_RECOVERY_CENTER_KEYS, HGCM_RECOVERY_GEOMETRY_KEYS
 
 
 HGCM_COLUMNS = {"x": "float64", "y": "float64", "hgcm_weight_adu": "float64",
@@ -28,7 +28,8 @@ def profile_path(settings):
     return settings["hgcm_profile"].strip() or str(DEFAULT_FLASH_PROFILE)
 
 
-def checkpoint_signature(vmi, h5_files, background, dark_file):
+def checkpoint_digests(vmi, h5_files, background, dark_file):
+    """Return the preferred checkpoint digest followed by a compatible older digest, if any."""
     settings = vmi["hgcm"]
     repo = hgcm_repo_path(settings["hgcm_repo"])
     bridge = files("vmi_analysis").joinpath("centroiding", "hgcm_worker.jl")
@@ -51,7 +52,16 @@ def checkpoint_signature(vmi, h5_files, background, dark_file):
     }
     if managed_id := os.environ.get("VMI_MANAGED_JULIA_ID"):
         identity["managed_julia"] = managed_id
-    return json.dumps(identity, sort_keys=True, allow_nan=False)
+    legacy = sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    if settings["hgcm_central_recovery"]:
+        return (legacy,)
+
+    # Older standard checkpoints included the recovery geometry even when recovery was off.
+    # Use the default geometry for new keys to preserve the common case and keep the old key as a fallback.
+    defaults = DEFAULT_CONFIG["vmi_picasso"]["hgcm"]
+    identity["detector"].update({key: defaults[key] for key in HGCM_RECOVERY_GEOMETRY_KEYS})
+    standard = sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return (standard,) if standard == legacy else (standard, legacy)
 
 
 class HGCMWorker:

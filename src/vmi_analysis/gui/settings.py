@@ -2,14 +2,16 @@
 
 from pathlib import Path
 
-from vmi_analysis.centroiding.options import HGCM_RECOVERY_CENTER_KEYS, configured_output, load_settings, options, section
+from vmi_analysis.centroiding.options import (
+    DEFAULT_CONFIG, HGCM_RECOVERY_GEOMETRY_KEYS, configured_output, load_settings, options, section,
+)
 
 from vmi_analysis.paths import CENTROID_DIR
 from . import shared
 from .shared import centroid_dir, checked_path, settings_store
 LEGACY_CONFIG = CENTROID_DIR / "config.toml"
 MIGRATED_KEY = "centroid.settings_migrated"
-RETIRED_HGCM_RECOVERY_KEYS = ("hgcm_central_recovery", *HGCM_RECOVERY_CENTER_KEYS, "hgcm_recovery_radius")
+RETIRED_HGCM_RECOVERY_KEYS = ("hgcm_central_recovery", *HGCM_RECOVERY_GEOMETRY_KEYS)
 ION_GATED_SPECTRA_KEY = "ion_gated_electron_spectra"
 ION_GATED_SPECTRA_VIEW_DEFAULTS = {
     "controls": "gmd",
@@ -36,15 +38,19 @@ def centroid_settings(store=None, legacy_path=None):
     """Copy current settings; existing saved keys always win over migration."""
     store = settings_store() if store is None else store
     legacy_path = centroid_dir(LEGACY_CONFIG.parent) / LEGACY_CONFIG.name if legacy_path is None else legacy_path
+    # Retain inactive geometry solely to find older standard HGCM checkpoints.
+    defaults = section(DEFAULT_CONFIG, "hgcm")
+    saved_options = (*centroid_panel_options(),
+                     *(("hgcm", key, defaults[key]) for key in HGCM_RECOVERY_GEOMETRY_KEYS))
     if not store.get(MIGRATED_KEY):
         legacy = load_settings(legacy_path if not shared.SERVER and Path(legacy_path).exists() else None)
-        for group, key, _ in centroid_panel_options():
+        for group, key, _ in saved_options:
             name = storage_key(group, key)
             if name not in store:
                 store[name] = section(legacy, group)[key]
         store[MIGRATED_KEY] = True
     result = load_settings()
-    for group, key, default in centroid_panel_options():
+    for group, key, default in saved_options:
         value = store.get(storage_key(group, key), default)
         if value is None and (group == "spectrum_plot" or key == "abel_rotation_deg"):
             value = default

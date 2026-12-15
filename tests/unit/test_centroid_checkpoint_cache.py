@@ -1,3 +1,4 @@
+from os import utime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -26,15 +27,25 @@ class CentroidCheckpointCacheTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             source = root / "RAW-1.h5"
+            with h5py.File(source, "w") as camera:
+                camera.create_dataset("raw/data", (2, 32, 32), dtype="u2")
+                camera.create_dataset("raw/meta", (2, 3), dtype="i8")
+            original_mtime = source.stat().st_mtime_ns
             frames = [(source, 0), (source, 1)]
             with h5py.File(root / "checkpoint.h5", "w") as saved:
-                self.assertFalse(matches_source_frames(saved, frames))
+                self.assertFalse(matches_source_frames(saved, frames, "raw/data"))
                 write_frame_roster(saved, frames, [PROCESSED, PROCESSED])
-                self.assertTrue(matches_source_frames(saved, frames))
-                self.assertFalse(matches_source_frames(saved, frames[::-1]))
-                self.assertFalse(matches_source_frames(saved, frames[:1]))
+                saved.flush()
+                self.assertTrue(matches_source_frames(saved, frames, "raw/data"))
+                self.assertFalse(matches_source_frames(saved, frames[::-1], "raw/data"))
+                self.assertFalse(matches_source_frames(saved, frames[:1], "raw/data"))
+                updated = Path(saved.filename).stat().st_mtime_ns + 1_000_000_000
+                utime(source, ns=(updated, updated))
+                self.assertFalse(matches_source_frames(saved, frames, "raw/data"))
                 saved[f"{ROSTER}/source_file"][:] = [source.name, source.name]
-                self.assertFalse(matches_source_frames(saved, frames))
+                saved.flush()
+                utime(source, ns=(original_mtime, original_mtime))
+                self.assertFalse(matches_source_frames(saved, frames, "raw/data"))
 
     def test_reuse_depends_on_localizations_and_input_identity(self):
         with TemporaryDirectory() as folder:

@@ -21,8 +21,8 @@ def write_frame_roster(checkpoint, frames, outcomes):
     roster.create_dataset("status", data=outcomes, dtype="u1")
 
 
-def matches_source_frames(checkpoint, frames):
-    """Compare a legacy roster whose source paths are independent of the original working directory."""
+def matches_source_frames(checkpoint, frames, dataset):
+    """Verify a legacy roster where the selected dataset is the only possible source of frames."""
     roster = checkpoint.get(ROSTER)
     if not isinstance(roster, h5py.Group):
         return False
@@ -33,12 +33,31 @@ def matches_source_frames(checkpoint, frames):
         return False
 
     @cache
-    def same_file(saved_file, file):
+    def same_source(saved_file, file):
         saved = Path(saved_file)
-        return saved.is_absolute() and saved.resolve() == Path(file).resolve()
+        source_path = Path(file).resolve()
+        if not saved.is_absolute() or saved.resolve() != source_path:
+            return False
+        if source_path.stat().st_mtime_ns > checkpoint_mtime_ns:
+            return False
+        with h5py.File(source_path, "r") as source:
+            selected = source.get(dataset)
+            if not isinstance(selected, h5py.Dataset) or selected.ndim != 3:
+                return False
+
+            def ambiguous(name, link):
+                if not isinstance(link, h5py.HardLink):
+                    return True
+                candidate = source[name]
+                if isinstance(candidate, h5py.Dataset) and candidate.ndim == 3 and candidate != selected:
+                    return True
+                return None
+
+            return source.visititems_links(ambiguous) is None
 
     try:
-        return all(saved_index == index and same_file(saved_file, file)
+        checkpoint_mtime_ns = Path(checkpoint.filename).stat().st_mtime_ns
+        return all(saved_index == index and same_source(saved_file, file)
                    for saved_file, saved_index, (file, index) in zip(files.asstr()[:], indices[:], frames, strict=True))
     except (OSError, RuntimeError, ValueError):
         return False
