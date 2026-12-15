@@ -29,6 +29,32 @@ def settings(side=3):
 
 
 class FrameWorkerTests(unittest.TestCase):
+    def test_shared_frame_signals_once_per_reply_and_discards_warmup(self):
+        worker = LiveFrameWorker.__new__(LiveFrameWorker)
+        worker.settings = settings()
+        worker._startup_payloads = ()
+        worker._slot = bytearray(worker.settings.frame_bytes)
+        reply = pack("<Id", 1, 0.) + bytes(36) + pack("<d", 42.) + bytes(36) + pack("<d", 3.)
+        worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply))
+        worker.wait_ready()
+        data = bytes(range(worker.settings.frame_bytes))
+        result = worker.process_frame(memoryview(data))
+        self.assertEqual(worker._slot, data)
+        self.assertEqual(worker.process.stdin.getvalue(), b"\x01\x01")
+        np.testing.assert_array_equal(result.density, [3.])
+
+    @unittest.skipUnless(hasattr(live_electron.os, "memfd_create"), "Requires Linux memfd")
+    def test_receiver_slots_are_independent_and_reader_is_read_only(self):
+        first, reader = live_electron._frame_slot(32, [])
+        with first, reader:
+            second, other = live_electron._frame_slot(32, [])
+            with second, other:
+                first[:] = b"a" * 32
+                self.assertEqual(reader.read(), b"a" * 32)
+                self.assertEqual(other.read(), bytes(32))
+                with self.assertRaises(OSError):
+                    live_electron.os.ftruncate(reader.fileno(), 0)
+
     def test_quadrant_mask_is_validated_and_sent_in_pbasex_order(self):
         self.assertEqual(settings().bridge_args()[-2:], ["1,1,1,1", "gradient"])
         parameters = (17, None, None, 90, None, 10, 28, 2, 9, 1.5)
@@ -56,13 +82,13 @@ class FrameWorkerTests(unittest.TestCase):
         worker._startup_payloads = ()
         histogram = np.array([[0, 0, 0], [0, 0, 2], [1, 0, 0]], dtype="<u4")
         reply = pack("<Idddd", 2, 0, 0.4, 1.5, -0.25)
-        worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply[:20] + histogram.tobytes() + reply[20:]))
+        worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(reply[:20] + bytes(52) + histogram.tobytes() + reply[20:]))
 
         worker.wait_ready()
         raw_frame = np.arange(9, dtype="<u2").tobytes()
         result = worker.process_frame(raw_frame)
 
-        self.assertEqual(worker.process.stdin.getvalue(), raw_frame)
+        self.assertEqual(worker.process.stdin.getvalue(), bytes(len(raw_frame)) + raw_frame)
         np.testing.assert_array_equal(worker.energy, [0, 0.4])
         np.testing.assert_array_equal(result.histogram, histogram)
         np.testing.assert_array_equal(result.density, [1.5, -0.25])
@@ -101,9 +127,10 @@ class FrameWorkerTests(unittest.TestCase):
             flash = FlashSettings.validated(path, "flash/profile", 60, 2, 3, None, 4)
             worker = LiveFrameWorker.__new__(LiveFrameWorker)
             worker._startup_payloads = (flash.payload(),)
-            worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.)))
+            worker.settings = settings()
+            worker.process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.) + bytes(44)))
             worker.wait_ready()
-            self.assertEqual(worker.process.stdin.getvalue(), pack("<II", 5, 3) + pixels.tobytes())
+            self.assertEqual(worker.process.stdin.getvalue(), pack("<II", 5, 3) + pixels.tobytes() + bytes(18))
             self.assertEqual(worker._startup_payloads, ())
 
     def test_fixed_dark_frame_is_sent_once_after_the_profile(self):
@@ -115,15 +142,16 @@ class FrameWorkerTests(unittest.TestCase):
             profile = FlashSettings.validated(DEFAULT_FLASH_PROFILE, "profile", 60, 2, 3, None, 4)
             config = FrameSettings.validated(3, None, None, 0, None, 10, 28, 2, 8, 1.5,
                                              flash=profile, dark_frame=path)
-            process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.)))
+            process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(pack("<Id", 1, 0.) + bytes(44)))
             with (patch.object(live_electron, "pbasex_repo_path", return_value=folder),
                   patch.object(live_electron, "hgcm_repo_path", return_value=folder),
                   patch.object(live_electron, "GENERATED_DIR", folder),
+                  patch.object(live_electron, "_frame_slot", return_value=(None, None)),
                   patch.object(live_electron.subprocess, "Popen", return_value=process) as launch):
                 worker = LiveFrameWorker(folder, folder, DEFAULT_FLASH_PROFILE, config)
             with worker._log:
                 worker.wait_ready()
-            expected = profile.payload() + pixels.astype("<f8").tobytes(order="C")
+            expected = profile.payload() + pixels.astype("<f8").tobytes(order="C") + bytes(config.frame_bytes)
             self.assertEqual(worker.process.stdin.getvalue(), expected)
             self.assertEqual(worker._startup_payloads, ())
             self.assertEqual(launch.call_args.args[0][-2:], ["--dark-frame", "--quadrant-histograms"])

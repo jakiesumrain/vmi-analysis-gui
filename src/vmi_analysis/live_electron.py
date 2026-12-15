@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from importlib.resources import files
 import json
+import mmap
+import os
 from pathlib import Path
 from struct import pack, unpack
 import subprocess
@@ -11,6 +13,7 @@ from tempfile import TemporaryFile
 from threading import Lock
 from time import perf_counter
 import tomllib
+from uuid import uuid4
 
 import h5py
 import numpy as np
@@ -26,6 +29,7 @@ from .pes_julia import (
 
 MAX_SIDE = 2048
 PREVIEW_BINS = 256
+DEFAULT_TILES = 4
 HGCM_UUID = "7c8bf0e2-20ea-42a6-ba16-beaf77af1399"
 DEFAULT_FLASH_PROFILE = files("vmi_analysis").joinpath("data", "hgcm-flash-profile-187p75_ele.h5")
 
@@ -117,7 +121,7 @@ class FrameSettings:
 
     @classmethod
     def validated(cls, side, center_x, center_y, rotation, alpha, regularization,
-                  threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=8,
+                  threshold, min_area, overlap_area, merge_radius, *, flash=None, workers=None, tiles=DEFAULT_TILES,
                   quadrants=ALL_QUADRANTS, dark_frame=None):
         side = _number(side, "Frame side", minimum=2, integer=True)
         if side > MAX_SIDE:
@@ -174,8 +178,43 @@ class FrameResult:
     quadrant_histogram: np.ndarray | None = None
 
 
+def _frame_slot(size, command):
+    """Attach a private frame mapping to the worker. Fall back to pipes if unavailable."""
+    if sys.platform == "win32":
+        name = f"Local\\vmi-frame-{uuid4().hex}"
+        try:
+            mapping = mmap.mmap(-1, size, tagname=name)
+        except OSError:
+            return None, None
+        command.append(f"--frame-name={name}")
+        return mapping, None
+    if not hasattr(os, "memfd_create"):
+        return None, None
+    import fcntl
+
+    try:
+        with os.fdopen(os.memfd_create("vmi-frame", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), "rb+") as slot:
+            slot.truncate(size)
+            # A child must never be able to truncate a live mapping in the server.
+            # Some Linux Python builds omit these Linux UAPI constants.
+            seals = getattr(fcntl, "F_SEAL_SHRINK", 2) | getattr(fcntl, "F_SEAL_GROW", 4)
+            fcntl.fcntl(slot, getattr(fcntl, "F_ADD_SEALS", 1033), seals | getattr(fcntl, "F_SEAL_SEAL", 1))
+            reader = open(f"/proc/self/fd/{slot.fileno()}", "rb")
+            try:
+                mapping = mmap.mmap(slot.fileno(), size)
+            except Exception:
+                reader.close()
+                raise
+            command.append(f"--frame-fd={reader.fileno()}")
+            return mapping, reader
+    except OSError:
+        return None, None
+
+
 class LiveFrameWorker:
     """Own the worker process and its binary pipes. Submit frames serially."""
+
+    _slot = None
 
     def __init__(self, pbasex, hgcm, basis, settings, *, shared_env=None, wrap_command=None, workspace=None):
         self.settings = settings
@@ -200,19 +239,27 @@ class LiveFrameWorker:
         command = [sys.executable, "-m", "vmi_analysis.live_electron", str(pbasex_repo_path(pbasex)),
                    str(hgcm_repo_path(hgcm)), str(input_file(basis, HDF5_SUFFIXES, "pBASEX basis")),
                    workers, *setup_args, *frame_args, *flags]
-        if wrap_command is not None:
-            command = wrap_command(command)
         self._close_lock = Lock()
         cache = Path(shared_env["VMI_CACHE_DIR"]) if shared_env is not None else GENERATED_DIR
         cache.mkdir(parents=True, exist_ok=True)
         self._log = TemporaryFile(dir=cache)
+        reader = None
         try:
+            self._slot, reader = _frame_slot(settings.frame_bytes, command)
+            if wrap_command is not None:
+                command = wrap_command(command)
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
+                                            pass_fds=(reader.fileno(),) if reader else (),
                                             cwd=workspace if wrap_command is None else None,
                                             env=shared_env, **process_options())
-        except (OSError, ValueError):
+        except Exception:
+            if self._slot is not None:
+                self._slot.close()
             self._log.close()
             raise
+        finally:
+            if reader is not None:
+                reader.close()
 
     def _failure(self):
         try:
@@ -244,6 +291,8 @@ class LiveFrameWorker:
         if not 0 < size <= 65_536:
             raise RuntimeError("Julia returned an invalid spectrum size.")
         self.energy = np.frombuffer(self._read(size * 8), dtype="<f8")
+        # Exercise the complete request/reply path before subscribing. Discard this reply.
+        self.process_frame(bytes(self.settings.frame_bytes))
 
     def process_frame(self, data):
         if self.energy is None:
@@ -252,7 +301,12 @@ class LiveFrameWorker:
             raise ValueError("The frame does not match the configured UInt16 detector size.")
         start = perf_counter()
         try:
-            self.process.stdin.write(data)
+            if self._slot is None:
+                self.process.stdin.write(data)
+            else:
+                # The previous reply guarantees Julia has finished reading this slot.
+                self._slot[:] = data
+                self.process.stdin.write(b"\x01")
             self.process.stdin.flush()
         except OSError as exc:
             raise self._failure() from exc
@@ -275,6 +329,8 @@ class LiveFrameWorker:
             finally:
                 self.process.stdin.close()
                 self.process.stdout.close()
+                if self._slot is not None:
+                    self._slot.close()
                 self._log.close()
 
 
@@ -283,6 +339,7 @@ def main():
     repo, hgcm, basis, threads, *args = sys.argv[1:]
     try:
         calibration = {}
+        frame_fds = (int(args[-1].split("=")[1]),) if args[-1].startswith("--frame-fd=") else ()
         if args and args[0] == "--prepare-calibration":
             _, paths, *args = args
             calibration = json.loads(paths)
@@ -301,9 +358,9 @@ def main():
                     setup.write(dark_frame_payload(dark, int(args[0])))
                 setup.seek(0)
                 fd = setup.fileno()
-                completed = subprocess.run([*command, f"--calibration-fd={fd}"], env=env, pass_fds=(fd,))
+                completed = subprocess.run([*command, f"--calibration-fd={fd}"], env=env, pass_fds=(fd, *frame_fds))
         else:
-            completed = subprocess.run(command, env=env)
+            completed = subprocess.run(command, env=env, pass_fds=frame_fds)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"Live electron: {exc}") from exc
     raise SystemExit(completed.returncode)

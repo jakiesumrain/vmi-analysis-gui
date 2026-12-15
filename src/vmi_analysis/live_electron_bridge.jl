@@ -2,6 +2,7 @@
 pushfirst!(LOAD_PATH, ARGS[1])
 using HGCM: HGCM, Settings, FlashFit, ParallelWorkspace, clipped_background!, foreach_detection_parallel!
 using PBASEX
+using Mmap
 
 struct FrameTally{T}
     spectrum::CentroidSpectrumAccumulator
@@ -82,6 +83,8 @@ end
 function run_frames(args)
     ENDIAN_BOM == 0x04030201 || error("Live frames require a little-endian Julia host.")
     calibration = startswith(last(args), "--calibration-fd=") ? split(pop!(args), "="; limit=2)[2] : nothing
+    frame_fd = startswith(last(args), "--frame-fd=") ? split(pop!(args), "="; limit=2)[2] : nothing
+    frame_name = startswith(last(args), "--frame-name=") ? split(pop!(args), "="; limit=2)[2] : nothing
     # Workbenches already running may still request the original reply format.
     report_quadrants = last(args) == "--quadrant-histograms"
     report_quadrants && pop!(args)
@@ -121,11 +124,29 @@ function run_frames(args)
                 quadrant_histogram === nothing ? nothing : similar(histogram), regions, center) for spectrum in spectra]
 
     # Warm the worker before it advertises that a sender can submit a frame.
+    if side >= 64
+        for y in 14:32:side-14, x in 14:32:side-14
+            for dy in -5:5, dx in -5:5
+                frame[x+dx,y+dy] = round(UInt16, 900*exp(-(dx^2+dy^2)/5)+500*exp(-((dx-3)^2+dy^2)/4))
+            end
+        end
+    end
     initial = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram, dark_frame)
     write(stdout, UInt32(length(initial.E)), initial.E)
     flush(stdout)
+    if frame_name !== nothing
+        frame = Mmap.mmap(Mmap.Anonymous(frame_name, true, false), Matrix{UInt16}, (side, side), 0)
+    elseif frame_fd !== nothing
+        frame = open("/proc/self/fd/" * frame_fd, "r") do io
+            Mmap.mmap(io, Matrix{UInt16}, (side, side); grow=false)
+        end
+    end
     while !eof(stdin)
-        read!(stdin, frame)
+        if frame_fd === nothing && frame_name === nothing
+            read!(stdin, frame)
+        else
+            read(stdin, UInt8) == 1 || error("Invalid frame signal")
+        end
         result = process_frame!(frame, workspace, settings, tallies, spectra, histogram, quadrant_histogram, dark_frame)
         write(stdout, histogram, result.IE)
         if quadrant_histogram !== nothing

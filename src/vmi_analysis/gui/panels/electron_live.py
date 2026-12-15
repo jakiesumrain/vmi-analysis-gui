@@ -18,7 +18,7 @@ import numpy as np
 import plotly.graph_objects as go
 
 from vmi_analysis.live_electron import (
-    DEFAULT_FLASH_PROFILE, MAX_SIDE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker,
+    DEFAULT_FLASH_PROFILE, DEFAULT_TILES, MAX_SIDE, FlashSettings, FrameResult, FrameSettings, LiveFrameWorker,
 )
 from vmi_analysis.pes_julia import HDF5_SUFFIXES, ROTATIONS
 
@@ -454,7 +454,7 @@ def build(jobs):
                 min_area = number("min_area", "Minimum area (pixels)", 2)
                 overlap_area = number("overlap_area", "Overlap area (pixels)", 40)
                 workers = number("workers", "Julia workers").props('placeholder="Auto"')
-                tiles = number("tiles", "Labeling strips", 8)
+                tiles = number("tiles", "Labeling strips", DEFAULT_TILES)
             dark_frame = field("dark_frame", path_input("Dark frame (.npy, optional)", browse="file", filters=[".npy"],
                                                        placeholder="Blank uses automatic background per frame"))
             with ui.column().classes("w-full") as gradient_fields:

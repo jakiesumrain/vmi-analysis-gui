@@ -74,6 +74,9 @@ class SharedLiveElectronTests(unittest.IsolatedAsyncioTestCase):
         panel._feeds[id(feed)] = feed
         try:
             await asyncio.wait_for(asyncio.to_thread(worker.wait_ready), timeout=90)
+            self.assertIsNotNone(worker._slot)
+            self.assertEqual(feed.frames, 0)
+            self.assertIsNone(feed.totals)
             with zmq.asyncio.Context.instance().socket(zmq.XPUB) as publisher:
                 publisher.linger = 0
                 port = publisher.bind_to_random_port("tcp://127.0.0.1")
@@ -95,5 +98,7 @@ class SharedLiveElectronTests(unittest.IsolatedAsyncioTestCase):
             return worker.energy, *feed.totals, *snapshot.totals
         finally:
             await panel._close_feed(feed)
+            if worker._slot is not None:
+                self.assertTrue(worker._slot.closed)
             self.assertIsNotNone(worker.process.poll())
             self.assertNotIn(id(feed), panel._feeds)
