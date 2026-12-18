@@ -14,6 +14,7 @@ from .circularization.checkpoint import event_pixels
 from .imaging.abel_methods import quadrant_transform_options
 from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
                   _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
+from .pes_slice import slice_sectors, summarize_sectors
 
 DEFAULT_REPLICATES = 1000
 DEFAULT_SEED = 42
@@ -204,10 +205,10 @@ def _angular_distributions(central, draws, settings, spectrum_size, peak_count, 
                 angular_valid_replicates=summary[3].astype(np.int64))
 
 
-def _analyze(image, geometry, settings):
+def _analyze(image, geometry, settings, *, return_slice=False):
     return _analyze_image(image, geometry, settings["alpha"], settings["abel_method"], settings["beta_order"],
                           use_quadrants=parse_quadrants(",".join(settings["quadrants"])),
-                          symmetry_axis=SYMMETRY_AXES[settings["symmetry_axis"]])
+                          symmetry_axis=SYMMETRY_AXES[settings["symmetry_axis"]], return_slice=return_slice)
 
 
 def pooled_spectrum(path, output, rotation, settings):
@@ -299,19 +300,33 @@ def bootstrap(path, output, pooled, peaks, settings):
             raise ValueError("Every peak window must lie inside the native spectrum.")
         angular = (arrays["beta_x_0"], arrays["moments_0"]) if meta["beta_order"] else None
         central = observables(energy, intensity, angular, peaks)
+        sectors = None
+        if angular is not None and peaks:
+            windows = [peak["window"] for peak in peaks]
+            sectors = cache.create_dataset("sectors", shape=(settings["replicates"] + 1, len(peaks), 180),
+                                           dtype="f8", chunks=(min(32, settings["replicates"]), 1, 180))
+            pooled_slice = _analyze(image, geometry, meta, return_slice=True)[-1]
+            sectors[0] = slice_sectors(pooled_slice, windows, meta["alpha"], geometry.resolution)
+            del pooled_slice
         draws = cache.create_dataset("observables", shape=(settings["replicates"], len(central)), dtype="f8",
                                      chunks=(min(settings["replicates"], 32), min(len(central), 128)))
         rng = np.random.default_rng(settings["seed"])
         for draw in tqdm(range(settings["replicates"]), desc="PyAbel shot bootstrap"):
             multiplicities = shot_multiplicities(rng, nshots, settings["block_length"])
-            _, grid, values, _, moments = _analyze(resampled_image(image, pairs, multiplicities), geometry, meta)
+            sample = _analyze(resampled_image(image, pairs, multiplicities), geometry, meta,
+                              return_slice=sectors is not None)
+            _, grid, values, _, moments = sample[:5]
+            if sectors is not None:
+                sectors[draw + 1] = slice_sectors(sample[5], windows, meta["alpha"], geometry.resolution)
+            del sample
             if not np.array_equal(grid, energy) or (angular is not None and not np.array_equal(moments[0], angular[0])):
                 raise ValueError("The PyAbel grid changed during the bootstrap.")
             draws[draw] = observables(grid, values, moments, peaks)
         summary = _summarize(draws, settings, len(energy) + len(peaks))
         distributions = {}
-        if angular is not None and peaks:
+        if sectors is not None:
             distributions = _angular_distributions(central, draws, settings, len(energy), len(peaks), meta["beta_order"])
+            distributions.update(summarize_sectors(sectors, settings["confidence"]))
     data = dict(energy=energy, estimate=central, se=summary[0], ci_lower=summary[1], ci_upper=summary[2],
                 valid_replicates=summary[3].astype(np.int64), **distributions)
     if angular is not None:

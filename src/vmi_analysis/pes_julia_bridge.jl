@@ -44,8 +44,8 @@ function write_block_diagnostics(source, output, settings, windows; replicates, 
 end
 
 function csv_row(io, kind, quantity, low, high, coordinate, order, value, se;
-                 ci=("", ""), valid="", invalid="")
-    println(io, join((kind, quantity, low, high, coordinate, order, value, se, ci..., valid, invalid), ','))
+                 ci=("", ""), valid="", invalid="", bin_width="")
+    println(io, join((kind, quantity, low, high, coordinate, order, value, se, ci..., valid, invalid, bin_width), ','))
 end
 
 function write_windows(io, windows, orders; bootstrap=false)
@@ -69,7 +69,12 @@ function write_windows(io, windows, orders; bootstrap=false)
             angular = w.angular
             for (i, angle) in enumerate(angular.angles)
                 ci = bootstrap ? angular.ci[i] : ("", "")
-                csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
+                if angle isa Real
+                    csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
+                else
+                    csv_row(io, "direct", "dN_dOmega", low, high, (angle.low + angle.high)/2, "",
+                            angular.dN_dΩ[i], angular.se[i]; ci, bin_width=Int(angle.high - angle.low))
+                end
             end
         end
     end
@@ -98,7 +103,12 @@ function main(args)
     # Older checkouts can still return the original yield and beta tables.
     angular = (;)
     if kind == "peaks"
-        if isdefined(PBASEX, :AngularDistributions)
+        if isdefined(PBASEX, :PolarBin)
+            bins = [PBASEX.PolarBin(a, a + width) for width in 1:45 if 180 % width == 0
+                    for a in 0:width:179]
+            angular = (; angles=[collect(0:180); bins])
+        elseif isdefined(PBASEX, :AngularDistributions)
+            @warn "Update PBASEX-Julia for direct angular bins with uncertainties."
             angular = (; angles=0:180)
         else
             @warn "Update PBASEX-Julia for angular distributions with uncertainties."
@@ -144,7 +154,7 @@ function main(args)
     bootstrap && println("Bootstrapped $(analysis.shots) shots with $(analysis.bootstrap_replicates) replicates.")
     orders = analysis.legendre_orders[2:end]
     open(output, "w") do io
-        println(io, "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,invalid_fraction")
+        println(io, "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,invalid_fraction,bin_width_deg")
         if kind == "spectrum"
             write_native(io, analysis, orders)
         else

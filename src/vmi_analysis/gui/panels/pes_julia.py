@@ -562,10 +562,11 @@ def _show_uncertainties(jobs, job):
     yield_names = []
     beta_by_peak = {}
     angular_by_peak = {}
+    direct_bins = {}
     peaks = job.extra["peak_windows"]
     peak_index = -1
     for row in csv.DictReader(io.StringIO(content)):
-        if row["kind"] not in ("window", "angular") or row["quantity"] == "spectrum":
+        if row["kind"] not in ("window", "angular", "direct") or row["quantity"] == "spectrum":
             continue
         if row["quantity"] == "yield":
             peak_index += 1
@@ -576,8 +577,9 @@ def _show_uncertainties(jobs, job):
         error = float(row["se"] or "nan")
         interval = _percentile_interval(row) if bootstrap else None
         estimate = (value if np.isfinite(value) else None, error if np.isfinite(error) else None, interval)
-        if row["kind"] == "angular":
-            angular_by_peak.setdefault(peak_index, []).append(_UncertaintyPoint(float(row["coordinate"]), *estimate))
+        if row["kind"] in ("angular", "direct"):
+            target = angular_by_peak if row["kind"] == "angular" else direct_bins.setdefault(int(row["bin_width_deg"]), {})
+            target.setdefault(peak_index, []).append(_UncertaintyPoint(float(row["coordinate"]), *estimate))
             continue
         if row["quantity"] == "yield":
             yields.append(_UncertaintyPoint(center, *estimate))
@@ -596,7 +598,8 @@ def _show_uncertainties(jobs, job):
         headers.update(ci=percentile_label, valid="Valid β draws")
     show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label,
                     chart=_chart, plot_data=_plot_data, yield_unit="Integrated yield (electrons)",
-                    angular_by_peak=angular_by_peak)
+                    angular_by_peak=angular_by_peak, direct_bins=direct_bins,
+                    slice_note="PBASEX integrates its fitted slice. The points and curve share the same angular basis.")
     _table(headers, rows)
     ui.button("Download uncertainty CSV", icon="download",
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")

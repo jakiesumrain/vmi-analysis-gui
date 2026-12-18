@@ -2390,6 +2390,26 @@ the solid reference circle marks zero. The uncertainty CSV includes
 \code{angular} rows at one-degree spacing, with angles in degrees and
 window limits in the spectrum units.
 
+The blue curve shows the Legendre reconstruction. Orange diamonds show
+the direct slice average in each angular bin. Select \emph{Angular bin
+width} above the plots to change all peaks without another inversion.
+The default is $10^\circ$. The menu includes whole-degree widths up to
+$45^\circ$ that divide $180^\circ$ evenly. Each marker lies at the bin
+midpoint. Narrow bins can oversample the detector.
+
+PyAbel samples both sides of the inverted slice about the vertical axis.
+For bin edges $a,b$, it averages the two sides and integrates the density
+$f$ over the same FWHM as the curve.
+\[
+  \frac{\int_a^b \sin\theta\,d\theta
+        \int_{r_{\min}}^{r_{\max}} f(r,\theta)r^2\,dr}
+       {\cos a-\cos b}.
+\]
+The calculation preserves differences between the two ends of the axis
+if the inversion preserves them. Each bootstrap draw uses the same bins.
+The CSV includes all widths as \code{direct} rows with the midpoint in
+degrees and the width in \code{bin\_width\_deg}.
+
 \textbf{Angular anisotropy.} When enabled, the $\beta$ plot appears directly
 below the spectrum. Use \emph{$\beta$ spectrum} to select an image.
 \emph{Spectrum axes} sets the shared X limits, and \emph{$\beta$ plot axes}
@@ -2515,10 +2535,14 @@ With a PBASEX-Julia checkout that supports angular distributions, the
 same polar plots appear below the peak $\beta$ plot. Poisson errors
 propagate the covariance of the integrated Legendre components. The
 bootstrap projects each draw's components onto the angular grid.
+With \code{PolarBin} support, PBASEX integrates each angular bin in
+the fitted central slice basis before estimating the errors. The direct
+points and curve share the same angular orders and regularization.
+The \code{direct} rows give bin midpoints and \code{bin\_width\_deg}.
 The \code{angular} rows in the uncertainty CSV give the angle in degrees
 in the \code{coordinate} column and the yield density in electrons
 per steradian. For either PES tab, rerun the uncertainty calculation
-to add polar plots to an older result.
+to add the overlay to an older result.
 
 For shot-bootstrap errors, click \emph{Ask Agent about block length}, send
 the prepared request, and approve the diagnostic in PBASEX. It plots the

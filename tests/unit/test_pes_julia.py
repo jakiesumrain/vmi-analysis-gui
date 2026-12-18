@@ -408,13 +408,15 @@ class JuliaAgentOperationsTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             output = Path(folder) / "uncertainties.csv"
             output.write_text(
-                "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates\n"
+                "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,bin_width_deg\n"
                 "window,yield,9,11,10,0,20,2,19,25,100\n"
                 "window,beta,9,11,10,2,0.8,0.1,0.2,0.4,100\n"
                 "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n"
                 "angular,dN_dOmega,9,11,0,,3,0.5,1,2,\n"
                 "angular,dN_dOmega,9,11,90,,1,0.3,0.8,1.5,\n"
-                "angular,dN_dOmega,9,11,180,,2,0.2,1.6,2.4,\n",
+                "angular,dN_dOmega,9,11,180,,2,0.2,1.6,2.4,\n"
+                "direct,dN_dOmega,9,11,5,,4,0.5,2,6,,10\n"
+                "direct,dN_dOmega,9,11,175,,3,0.3,1,5,,10\n",
                 encoding="utf-8",
             )
             job = Job(panel.ERROR_JOB_NAME, status="done", extra={
@@ -432,6 +434,8 @@ class JuliaAgentOperationsTests(unittest.TestCase):
                 self.assertEqual(list(curve["theta"]), [0, 90, 180, 270, 360])
                 bars = next(trace for trace in angular if None in trace["r"])
                 self.assertEqual(list(bars["r"][:2]), [1, 2])
+                self.assertEqual(list(angular[-1]["theta"]), [5, 175, 185, 355])
+                self.assertEqual(list(angular[-2]["r"][:2]), [2, 6])
                 selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
                 self.assertEqual(selector.value, "percentile")
                 self.assertIn("92.5% bootstrap percentile interval", selector.options.values())
@@ -450,6 +454,7 @@ class JuliaAgentOperationsTests(unittest.TestCase):
                 angular = polar_chart.update_figure.call_args.args[0]["data"]
                 bars = next(trace for trace in angular if None in trace["r"])
                 self.assertEqual(list(bars["r"][:2]), [2.5, 3.5])
+                self.assertEqual(list(angular[-2]["r"][:2]), [3.5, 4.5])
                 for chart, values, errors in ((yield_chart, [20], [2]), (beta_chart, [.8, .1], [.1, .02])):
                     marker, = chart.update_figure.call_args.args[0]["data"]
                     self.assertEqual(list(marker["y"]), values)

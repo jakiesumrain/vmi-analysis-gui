@@ -22,9 +22,35 @@ from vmi_analysis.gui.panels.pes_shot_results import (
     save_checkpoint_fit, show_shot_results,
 )
 from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, integrate_spectral_bins, main as image_main
+from vmi_analysis.pes_slice import BIN_WIDTHS, slice_sectors, summarize_sectors
 from vmi_analysis.pes_shots import (
     bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities, shot_window_yields,
 )
+
+
+class SliceTests(unittest.TestCase):
+    def test_sector_volume_and_vertical_direction(self):
+        y, x = np.indices((51, 61))
+        # Exact bilinear field. Left/right asymmetry cancels, top/bottom survives.
+        image = 30. + (25 - y) + (x - 30)
+        sectors = slice_sectors(image, [[1., 4.]], .25, 2)
+        data = summarize_sectors(np.stack([sectors, sectors * .5, sectors * 1.5]), .80)
+        for width in BIN_WIDTHS:
+            mask = data["direct_width_deg"] == width
+            mu = np.cos(np.deg2rad(np.arange(0, 181, width)))
+            expected = 30 * (8**3 - 4**3) / 3 + (8**4 - 4**4) / 4 * (mu[1:] + mu[:-1]) / 2
+            np.testing.assert_allclose(data["direct_estimate"][0, mask], expected, rtol=.001)
+            np.testing.assert_allclose(data["direct_se"][0, mask], expected / np.sqrt(2), rtol=.001)
+            np.testing.assert_allclose(data["direct_ci_lower"][0, mask], expected * .6, rtol=.001)
+            np.testing.assert_allclose(data["direct_ci_upper"][0, mask], expected * 1.4, rtol=.001)
+
+    def test_anticorrelated_subbins_cancel_before_uncertainty(self):
+        base = slice_sectors(np.ones((31, 31)), [[4, 9]], None, 1)
+        noise = np.tile([1., -1.], (1, 90))
+        result = summarize_sectors(np.stack([base, base + noise, base - noise]), .95)
+        mask = result["direct_width_deg"] == 10
+        np.testing.assert_allclose(result["direct_estimate"][0, mask], 19 / 3)
+        np.testing.assert_allclose(result["direct_se"][0, mask], 0, atol=1e-10)
 
 
 class PyAbelBootstrapTests(unittest.TestCase):
@@ -198,6 +224,7 @@ class PyAbelBootstrapTests(unittest.TestCase):
         for key in ("estimate", "se", "ci_lower", "ci_upper"):
             np.testing.assert_allclose(scaled[key][:n], original[key][:n] / 2)
             np.testing.assert_allclose(scaled[key][n:], original[key][n:])
+            np.testing.assert_allclose(scaled["direct_" + key], original["direct_" + key])
         np.testing.assert_array_equal(scaled["valid_replicates"], original["valid_replicates"])
 
     def test_agent_builders_use_the_same_reserved_subprocesses(self):
@@ -272,6 +299,18 @@ class PyAbelBootstrapTests(unittest.TestCase):
             self.assertEqual(curve["type"], "scatterpolar")
             self.assertEqual(list(curve["theta"]), list(range(361)))
             self.assertIn("80% bootstrap percentile interval", curve["hovertemplate"])
+            width = next(element for element in client.elements.values()
+                         if isinstance(element, ui.select) and 10 in element.options)
+            self.assertEqual(width.value, 10)
+            direct = polar["data"][-1]
+            self.assertEqual(direct["name"], "Direct slice")
+            self.assertEqual(list(direct["theta"]), list(range(5, 360, 10)))
+            self.assertIn("80% bootstrap percentile interval", direct["hovertemplate"])
+            width.value = 5
+            self.assertEqual(len(charts[2].update_figure.call_args.args[0]["data"][-1]["theta"]), 72)
+            width.value = 0
+            self.assertFalse(any(t.get("name") == "Direct slice"
+                                 for t in charts[2].update_figure.call_args.args[0]["data"]))
             section.open()
             self.assertIn("80% pointwise percentile interval",
                           charts[3].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
@@ -424,8 +463,12 @@ class PyAbelBootstrapTests(unittest.TestCase):
                                 if isinstance(element, ui.button)))
             with patch.object(ui.download, "content") as download:
                 callbacks["Download uncertainty CSV"]()
-            csv_units = {row["quantity"]: row["value_unit"]
-                         for row in csv.DictReader(io.StringIO(download.call_args.args[0]))}
+            rows = list(csv.DictReader(io.StringIO(download.call_args.args[0])))
+            direct = [row for row in rows if row["kind"] == "direct"]
+            self.assertEqual({int(row["bin_width_deg"]) for row in direct}, set(BIN_WIDTHS))
+            self.assertEqual(sum(row["bin_width_deg"] == "10" for row in direct), 2 * 18)
+            self.assertTrue(all(row["x_unit"] == "degrees" and row["se"] for row in direct))
+            csv_units = {row["quantity"]: row["value_unit"] for row in rows}
             self.assertEqual(csv_units, {"beta": "dimensionless", "yield": "electrons", "spectrum": "electrons/eV",
                                          "dN_dOmega": "electrons/sr"})
             saved = Path(store["pes.checkpoint_fit_file"])

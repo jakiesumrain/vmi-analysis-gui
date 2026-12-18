@@ -116,30 +116,38 @@ def uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_na
     return fig
 
 
-def angular_figure(points, *, percentile_label, show_percentiles):
-    """Mirror polar angles about the vertical axis, preserving any odd Legendre terms."""
-    full = [*points, *(point._replace(x=360 - point.x) for point in points[-2::-1])]
+def _polar_errors(points, show_percentiles, bin_width=0):
     theta, radii, bounds = [], [], []
-    for point in full:
+    cap = min(1.5, bin_width * .25) if bin_width else 1.5
+    for point in points:
         interval = point.interval if show_percentiles else None
         if not show_percentiles and point.se is not None and point.estimate is not None:
             interval = (point.estimate - point.se, point.estimate + point.se)
         bounds.append(" to ".join(map(display_number, interval)) if interval else "unavailable")
-        if interval is None or point.estimate is None or point.x % 15 or point.x == 360:
+        if interval is None or point.estimate is None or (not bin_width and (point.x % 15 or point.x == 360)):
             continue
         # Draw each bar independently of the estimate, which can lie outside a percentile interval.
         low, high = interval
         theta.extend([point.x, point.x, None])
         radii.extend([low, high, None])
         for end in interval:
-            theta.extend([point.x - 1.5, point.x + 1.5, None])
+            theta.extend([point.x - cap, point.x + cap, None])
             radii.extend([end, end, None])
+    return theta, radii, bounds
+
+
+def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin_width=0):
+    """Mirror point angles and interior bin centers about the polarization axis."""
+    full = [*points, *(point._replace(x=360 - point.x) for point in points[-2::-1])]
+    bins = [*direct, *(point._replace(x=360 - point.x) for point in reversed(direct))]
+    theta, radii, bounds = _polar_errors(full, show_percentiles)
+    direct_theta, direct_radii, direct_bounds = _polar_errors(bins, show_percentiles, bin_width)
 
     angles = [point.x for point in full]
     values = [point.estimate for point in full]
-    extent = [v for v in [*values, *radii] if v is not None]
-    minimum = min(0, min(extent))
-    maximum = max(0, max(extent))
+    extent = [v for v in [*values, *radii, *direct_radii, *(p.estimate for p in bins)] if v is not None]
+    minimum = min(0, min(extent, default=0))
+    maximum = max(0, max(extent, default=0))
     pad = (maximum - minimum or 1) * 0.07
     if minimum < 0:
         minimum -= pad
@@ -147,7 +155,7 @@ def angular_figure(points, *, percentile_label, show_percentiles):
     # Keep the scale readable where the curve crosses the radial labels.
     step = float(f"{(maximum - minimum) / 4:.1g}")
     ticks = np.arange(np.ceil(minimum / step), np.ceil(maximum / step)) * step
-    crossing = min(points, key=lambda point: abs(point.x - 72)).estimate
+    crossing = min(points or bins, key=lambda point: abs(point.x - 72)).estimate
     tick_labels = [" " if crossing is not None and abs(tick - crossing) < pad * 1.5 else f"{tick:.3g}"
                    for tick in ticks]
     fig = go.Figure()
@@ -161,14 +169,14 @@ def angular_figure(points, *, percentile_label, show_percentiles):
                                    tickfont_size=11,
                                    showline=False, gridcolor="#dbe3ee")))
     if minimum < 0:
-        fig.add_scatterpolar(theta=angles, r=[0] * len(angles), mode="lines", hoverinfo="skip",
+        fig.add_scatterpolar(theta=list(range(361)), r=[0] * 361, mode="lines", hoverinfo="skip",
                              line=dict(color="#64748b", width=1))
     fig.add_scatterpolar(theta=[0, 0, 180, 180], r=[maximum, minimum, minimum, maximum],
                          mode="lines", hoverinfo="skip", line=dict(color="#64748b", width=1.4, dash="dash"))
     label = percentile_label if show_percentiles else "±1 SE"
     fig.add_scatterpolar(theta=angles, r=values, mode="lines", line=dict(color="#086c9f", width=2.5),
                          fill="toself" if minimum == 0 else "none", fillcolor="rgba(8,108,159,0.09)",
-                         customdata=bounds, hovertemplate="%{theta} · %{r:.6g} electrons/sr<br>"
+                         name="Legendre", customdata=bounds, hovertemplate="Legendre · %{theta} · %{r:.6g} electrons/sr<br>"
                          + label + ": %{customdata}<extra></extra>")
     markers = [point for point in full if point.x % 15 == 0 and point.x < 360]
     fig.add_scatterpolar(theta=[p.x for p in markers], r=[p.estimate for p in markers],
@@ -176,12 +184,20 @@ def angular_figure(points, *, percentile_label, show_percentiles):
                          marker=dict(size=5, color="white", line=dict(color="#086c9f", width=1.3)))
     if radii:
         fig.add_scatterpolar(theta=theta, r=radii, mode="lines", hoverinfo="skip",
-                             line=dict(color="#c75026", width=1.5))
+                             line=dict(color="#086c9f" if bins else "#c75026", width=1.4))
+    if bins:
+        fig.add_scatterpolar(theta=direct_theta, r=direct_radii, mode="lines", hoverinfo="skip",
+                             line=dict(color="#b34719", width=1.4))
+        fig.add_scatterpolar(theta=[p.x for p in bins], r=[p.estimate for p in bins],
+                             mode="markers", name="Direct slice", customdata=direct_bounds,
+                             marker=dict(size=4 if bin_width < 5 else 6, color="#b34719", symbol="diamond"),
+                             hovertemplate=f"Direct slice · {bin_width}° bin centered at "
+                             + "%{theta} · %{r:.6g} electrons/sr<br>" + label + ": %{customdata}<extra></extra>")
     return fig
 
 
 def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label, *,
-                    chart, plot_data, yield_unit, angular_by_peak):
+                    chart, plot_data, yield_unit, angular_by_peak, direct_bins=None, slice_note=""):
     if not yields and not beta_by_peak:
         return
     bootstrap = percentile_label is not None
@@ -196,17 +212,32 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
               for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
     orders = sorted({point.x for _, points in series for point in points})
     polar_charts = {}
+    width = None
     if angular_by_peak:
         ui.label("Angular distributions · dN/dΩ (electrons/sr)").classes("font-medium")
-        ui.label("0° follows the polarization axis. Bars show pointwise uncertainty every 15°.").classes("vmi-caption")
+        if direct_bins:
+            options = {w: f"{w}°" for w in sorted(direct_bins)}
+            options[0] = "Hide direct points"
+            with ui.row().classes("w-full items-center gap-3"):
+                width = ui.select(options, value=10 if 10 in direct_bins else min(direct_bins),
+                                  label="Angular bin width").props("outlined dense").classes("w-48")
+                ui.label("Blue curve · Legendre (bars every 15°)     ◆ Orange diamonds · direct slice (bars per bin)") \
+                    .classes("vmi-caption")
+            ui.label("0° follows the polarization axis. " + slice_note).classes("vmi-caption")
+        else:
+            ui.label("0° follows the polarization axis. Bars show pointwise uncertainty every 15°.").classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 md:grid-cols-2 gap-4 w-full"):
             for index in sorted(angular_by_peak, key=lambda i: peaks[i]["center"]):
                 peak = peaks[index]
                 name = peak.get("name") or f"Peak {peak['peak']}"
                 with ui.column().classes("w-full min-w-0 gap-1"):
                     ui.label(f"{name} · {peak['center']:.6g} {unit}").classes("font-medium break-all")
-                    if any(p.estimate is not None for p in angular_by_peak[index]):
+                    has_curve = any(p.estimate is not None for p in angular_by_peak[index])
+                    if has_curve or (direct_bins and any(p.estimate is not None for group in direct_bins.values()
+                                                         for p in group.get(index, ()))):
                         polar_charts[index] = chart()
+                        if not has_curve:
+                            ui.label("The Legendre curve is unavailable for this window.").classes("vmi-caption")
                     else:
                         ui.label("Insufficient angular data in this FWHM window.").classes("vmi-caption")
 
@@ -219,9 +250,19 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
         if beta_chart is not None:
             beta_chart.update_figure(plot_data(uncertainty_figure(
                 series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders, **options)))
-        for index, polar_chart in polar_charts.items():
-            polar_chart.update_figure(plot_data(angular_figure(angular_by_peak[index], **options)))
+        redraw_polar()
 
+    def redraw_polar():
+        selected = width.value if width is not None else 0
+        bins = direct_bins.get(selected, {}) if direct_bins else {}
+        for index, polar_chart in polar_charts.items():
+            polar_chart.update_figure(plot_data(angular_figure(
+                angular_by_peak[index], percentile_label=percentile_label,
+                show_percentiles=bootstrap and display.value == "percentile",
+                direct=bins.get(index, ()), bin_width=selected)))
+
+    if width is not None:
+        width.on_value_change(lambda _: redraw_polar())
     if bootstrap:
         display.on_value_change(lambda event: redraw(event.value == "percentile"))
     redraw(bootstrap)
