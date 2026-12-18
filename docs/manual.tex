@@ -2353,8 +2353,8 @@ peaks to the same JSON file for the same checkpoint and inversion
 settings. A matching peak center and FWHM updates the name if edited.
 Press Enter in the fit results path field to inspect the saved fits for
 the current spectrum. Use \emph{Delete fit results file} to remove the
-saved JSON after confirming its path. The fitted area describes the model peak. The
-bootstrap yield integrates the PyAbel spectrum over the FWHM window and
+saved JSON after confirming its path. The fitted area describes the model peak.
+With \emph{FWHM integration}, the bootstrap yield integrates the PyAbel spectrum over the FWHM window and
 can include background and neighboring peaks.
 
 Click \emph{Calculate uncertainties} after choosing the replicate count,
@@ -2392,7 +2392,7 @@ the solid reference circle marks zero. The uncertainty CSV includes
 \code{angular} rows at one-degree spacing, with angles in degrees and
 window limits in the spectrum units.
 
-The blue curve shows the Legendre reconstruction. Orange diamonds show
+In \emph{FWHM integration}, the blue curve shows the Legendre reconstruction. Orange diamonds show
 the direct slice average in each angular bin. Select \emph{Angular bin
 width} above the plots to change all peaks without another inversion.
 The default is $10^\circ$. The menu includes whole-degree widths up to
@@ -2524,7 +2524,9 @@ the basis from your workspace or the shared datasets.
         and the other inversion settings, including the detector quadrants.
         Saved fits without a quadrant selection use all four quadrants.
         The selected basis must support
-        the input geometry and cover the fitted windows.
+        the input geometry and cover the fitted windows. To separate overlapping
+        peaks in a shot checkpoint, see
+        \hyperref[sec:pes-joint]{Simultaneous Legendre-component fitting}.
 \end{enumerate}
 
 With \emph{FWHM integration}, the uncertainty table reports integrated yield and $\beta$ with standard
@@ -2577,16 +2579,29 @@ shot checkpoint. Integer counts alone support FWHM integration with
 Poisson errors.
 
 In the uncertainty controls, change \emph{Peak analysis method} to
-\emph{Simultaneous Legendre-component fitting}. The current fit supplies
-initial values. A selected fit file takes precedence. Multiple saved fits
+\emph{Simultaneous Legendre-component fitting}. The joint fit starts from
+the centers and widths in the energy fit results table. The values you
+typed under \emph{Peak fitting} start only the first fit.
+A selected fit file takes precedence over the current table. Multiple saved fits
 use one continuous range from the lowest to the highest limit and must
 have the same baseline type. Fit all relevant peaks in that range.
-The maximum order defaults to 10, limited by the inversion.
-Leave \emph{Order limits} blank to use the same orders for all peaks.
-For two peaks, enter \code{4,8} to fix the first peak's terms above
-order 4 and the second peak's terms above order 8 to zero, in order of
-increasing seed energy. Other peaks and the background can still contribute
-to those orders.
+
+\textbf{Which orders enter the fit?}
+\begin{enumerate}
+  \item The inversion supplies the available orders. PyAbel uses
+        \emph{Maximum $\beta$ order}. PBASEX uses the orders in the HDF5
+        basis. You can test lower peak limits with the same basis. To
+        test a different inversion, select the new basis, generate the
+        spectrum again and repeat the peak fit.
+  \item \emph{Maximum even order} selects the available component spectra
+        through that order for the joint fit. The default is 10.
+  \item \emph{Order limits by increasing peak energy} controls which peaks
+        can contribute to each component. Enter one even number per peak,
+        starting with the lowest fitted energy. A blank field gives every
+        peak the full set of selected orders. Peak names have no effect.
+        Each excluded peak area is fixed at zero. The background remains
+        available in every selected order.
+\end{enumerate}
 
 To require a nonnegative angular intensity for every fitted peak, select
 \emph{Require nonnegative angular distributions}. This option is off by
@@ -2609,8 +2624,15 @@ Each unit-area profile $G_i$ has one center and set of widths shared by
 all even orders. Each order has separate signed areas and an independent
 baseline of the selected type. The yield is the full fitted area, including
 the profile tails. A peak's angular shape is assumed constant across it.
-Check the component residuals for systematic structure and test alternative
-peak models before assigning a state.
+
+\textbf{How to test a peak limit.} A residual is the measured value minus
+the fitted value. Compare \code{4,4,8} with \code{4,6,8} for three peaks.
+Keep the inversion, fitting range, maximum order, weights and bootstrap
+settings fixed. Only the second peak gains an area in $I_6$.
+Look for residuals of the same sign across that peak's width in $I_6$.
+If the extra area removes this pattern, check that the center and width
+remain stable and inspect the interval for $\beta_6$. A single large
+residual away from the peak gives little evidence for changing its limit.
 
 PyAbel repeats the inversion for every draw. PBASEX uses the linear
 inverse of each shot and combines the projections for each draw.
@@ -2637,11 +2659,68 @@ The polar curve uses $\sum_L A_{i,L}P_L(\cos\theta)/(4\pi)$.
 Switch between absolute density and a spherical mean of one. Normalization,
 area ratios and pointwise angular errors use the paired values in each
 draw. The optional dashed curve shows the original FWHM estimate with
-overlap and background. Select one standard error or the configured
+overlap and background. To see direct slice bins, use \emph{FWHM
+integration}. Select one standard error or the configured
 percentile interval. The two CSV downloads contain peak parameters and
 angular curves, or the measured and fitted components and residuals.
 The \code{nonnegative\_fit} column in the peak and angular CSV records
 whether the fit used the constraint.
+
+\paragraph{Worked example with three overlapping Xe peaks.}
+These settings apply to one PBASEX data set. Use the calibration and
+unobstructed quadrants for your own detector.
+\begin{enumerate}
+  \item Use the count image and matching shot checkpoint from Circularize.
+        For this example, use \code{matched\_r512\_k512\_l10\_sigma0p6.h5},
+        one bin per detector pixel, one-based center $(477,474)$,
+        $\alpha=0.000720206488$~eV per detector pixel squared and
+        regularization 1. Rotate $90^\circ$ counterclockwise. Select only
+        Q1 (upper left) and Q2 (lower left) after rotation.
+  \item Generate the spectrum. Enter 0.197789 and 1.447677~eV as the fit
+        limits. Choose a linear baseline. Add three Gaussians at 0.38,
+        0.49 and 0.78~eV, each with an initial FWHM of 0.10~eV.
+        Click \emph{Fit peaks}.
+  \item Leave \emph{Saved fit results (.json)} blank to use this fit.
+        Select \emph{Shot-resolved checkpoint} and
+        \emph{Simultaneous Legendre-component fitting}. Set
+        \emph{Maximum even order} to 10 and enter \code{4,6,8} in
+        \emph{Order limits by increasing peak energy}. Only the linear
+        background contributes to $I_{10}$ in this model.
+  \item Choose \emph{Bootstrap covariance}. Select \emph{Require
+        nonnegative angular distributions}. Use 1,000 replicates,
+        confidence level 0.95, block length 64 shots and random seed 42.
+        Click \emph{Calculate peak uncertainties}.
+\end{enumerate}
+
+\begin{center}
+\begin{tabular*}{0.95\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Peak & $L_{\max}$ & Energy fit center (eV) & Joint center (eV) & Joint FWHM (eV) \\
+\midrule
+1 & 4 & 0.39413 & 0.37207 & 0.08542 \\
+2 & 6 & 0.49496 & 0.45836 & 0.09182 \\
+3 & 8 & 0.78376 & 0.78383 & 0.18421 \\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+All 1,000 refits succeeded in this example. The joint fit uses the angular
+components to separate the first two peaks. The shift in the second center
+shows why a peak label alone cannot identify an intermediate state.
+
+\paragraph{If a center reaches its assignment boundary.}
+The fit divides the energy range at the midpoints between adjacent
+energy fit centers. This keeps the peak numbers consistent across draws.
+For example, a separate fit over 0.189395 to 1.221461~eV gave centers
+of 0.393754 and 0.495300~eV. Their midpoint was 0.444527~eV.
+With the order limits blank, the second center reached this lower limit.
+The pooled fit stopped before the bootstrap refits. With \code{4,6,8},
+the second center was 0.45822~eV in the same range.
+
+First check the selected fit file, the energy fit table and the order
+limits. Clear the saved path to use a new fit. Keep the file on disk.
+If the problem persists, check the background on both sides and compare
+a model with fewer peaks. Use the residuals to justify any restriction.
 
 \subsection{TPX3 Dump}
 \label{sec:tpx3dump}
@@ -3036,9 +3115,9 @@ Binning & \code{vmi\_\allowbreak{}2d\_\allowbreak{}gmd\_\allowbreak{}bin<b>\_\al
 & One 2D histogram per GMD bin, the sum of the bins, and an overview
 figure. The suffix encodes the weighting. \\
 \addlinespace
-PES & \code{pes-spectra-<job>.npz}, spectra, beta, and peak-table CSV downloads
-& Generated spectra and anisotropy arrays. Export the CSV files from the
-panel when needed. \\
+PES & \code{pes-spectra-<job>.npz}, spectra, beta, peak and uncertainty CSV downloads
+& Joint fits also export \code{pes-joint-peaks.csv} for parameters and angular
+curves and \code{pes-components.csv} for component fits and residuals. \\
 \addlinespace
 Dark Frame & \code{dark\_\allowbreak{}mean.\allowbreak{}npy} or \code{dark\_\allowbreak{}median.\allowbreak{}npy},
 \code{dark\_\allowbreak{}\{method\}\_\allowbreak{}info.txt} & Reusable dark frame and its statistics. \\
@@ -3204,7 +3283,9 @@ The current PES and Ion panels use the following command-line modules.
 Run each command with \code{--help} for its arguments and defaults.
 \begin{verbatim}
 uv run python -m vmi_analysis.pes --help
+uv run python -m vmi_analysis.pes_shots --help
 uv run python -m vmi_analysis.pes_julia --help
+uv run python -m vmi_analysis.pes_julia_fit --help
 uv run python -m vmi_analysis.ion_luna --help
 uv run python -m vmi_analysis.ion_tof --help
 uv run python -m vmi_analysis.ion_momenta --help
@@ -3332,17 +3413,15 @@ backend, for example \code{Agg}. \\
 pixels and $\alpha$ in eV/pixel$^2$; the xenon relations in
 Section~\ref{sec:calibration} determine $\alpha$ and $h\nu$.
 
-\paragraph{Angular distribution.} For one-photon ionisation with cylindrical
-symmetry, the photoelectron angular distribution is
+\paragraph{Angular distribution.} The PES panel models a distribution
+with cylindrical symmetry and equal forward and backward intensities as
 \begin{equation}
-  I(\theta) \propto 1 + \beta_1 P_1(\cos\theta)
-                 + \beta_2 P_2(\cos\theta)
-                 + \beta_3 P_3(\cos\theta)
-                 + \beta_4 P_4(\cos\theta),
+  I(\theta) \propto 1 + \sum_{L=2,4,\ldots}^{L_{\max}}
+                 \beta_L P_L(\cos\theta),
 \end{equation}
-where $P_\ell$ are Legendre polynomials and $\theta$ is measured from the
-light polarisation axis. PES can report $\beta_2$ to $\beta_{10}$; for
-the usual experimental geometry the odd terms vanish.
+where $P_L$ are Legendre polynomials and $\theta$ is measured from the
+light polarisation axis. See \hyperref[sec:pes-joint]{the PES fitting
+procedure} for the inversion and peak limits.
 
 \paragraph{Abel inversion and the spectrum.} The 2D image is the line-of-sight
 integral of the 3D distribution. Abel inversion reconstructs the central
