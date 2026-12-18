@@ -14,7 +14,7 @@ from .circularization.checkpoint import event_pixels
 from .imaging.abel_methods import quadrant_transform_options
 from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
                   _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
-from .pes_slice import slice_sectors, summarize_sectors
+from .pes_slice import slice_weights, summarize_sectors
 
 DEFAULT_REPLICATES = 1000
 DEFAULT_SEED = 42
@@ -302,11 +302,11 @@ def bootstrap(path, output, pooled, peaks, settings):
         central = observables(energy, intensity, angular, peaks)
         sectors = None
         if angular is not None and peaks:
-            windows = [peak["window"] for peak in peaks]
+            weights = [slice_weights(peak["window"], meta["alpha"], geometry.resolution) for peak in peaks]
             sectors = cache.create_dataset("sectors", shape=(settings["replicates"] + 1, len(peaks), 180),
                                            dtype="f8", chunks=(min(32, settings["replicates"]), 1, 180))
             pooled_slice = _analyze(image, geometry, meta, return_slice=True)[-1]
-            sectors[0] = slice_sectors(pooled_slice, windows, meta["alpha"], geometry.resolution)
+            sectors[0] = np.array([w.sample(pooled_slice) for w in weights])
             del pooled_slice
         draws = cache.create_dataset("observables", shape=(settings["replicates"], len(central)), dtype="f8",
                                      chunks=(min(settings["replicates"], 32), min(len(central), 128)))
@@ -317,7 +317,7 @@ def bootstrap(path, output, pooled, peaks, settings):
                               return_slice=sectors is not None)
             _, grid, values, _, moments = sample[:5]
             if sectors is not None:
-                sectors[draw + 1] = slice_sectors(sample[5], windows, meta["alpha"], geometry.resolution)
+                sectors[draw + 1] = np.array([w.sample(sample[5]) for w in weights])
             del sample
             if not np.array_equal(grid, energy) or (angular is not None and not np.array_equal(moments[0], angular[0])):
                 raise ValueError("The PyAbel grid changed during the bootstrap.")

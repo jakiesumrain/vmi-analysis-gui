@@ -599,7 +599,7 @@ def _show_uncertainties(jobs, job):
     show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label,
                     chart=_chart, plot_data=_plot_data, yield_unit="Integrated yield (electrons)",
                     angular_by_peak=angular_by_peak, direct_bins=direct_bins,
-                    slice_note="PBASEX integrates its fitted slice. The points and curve share the same angular basis.")
+                    slice_note="Direct points sample the inverted slice as in PyAbel. Both PBASEX traces share the fitted angular orders and symmetry.")
     _table(headers, rows)
     ui.button("Download uncertainty CSV", icon="download",
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")

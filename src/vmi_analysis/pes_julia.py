@@ -17,6 +17,7 @@ import numpy as np
 from .imaging.abel_methods import QUADRANT_ORDER, parse_quadrants
 from .imaging.centering import brightest_pixel
 from .paths import GENERATED_DIR, validate_distinct_output
+from .pes_slice import bin_grid, slice_weights
 
 MODES = {"counts": "Integer count image", "shots": "Shot-resolved checkpoint"}
 HDF5_SUFFIXES = (".h5", ".hdf5")
@@ -272,6 +273,33 @@ def _validate_shot_geometry(source, resolution, image_shape):
                 raise ValueError("The checkpoint must match the count image's histogram shape.")
 
 
+def _write_slice_plan(path, basis, source, options):
+    """Pass the PyAbel pixel quadrature to the Julia adapter, once per peak."""
+    with h5py.File(basis, "r") as file:
+        if "x" not in file:
+            return  # Let the estimator diagnose an invalid basis.
+        x = file["x"][()].ravel()
+        custom = "custom_functions" in file and file["custom_functions"][()].ravel()[0]
+        if (not np.array_equal(x, np.arange(x.size))
+                or ("Ginv" not in file and (custom or "params" not in file))):
+            print("Direct angular bins require a unit pixel grid and a stored slice basis "
+                  "or a built-in radial profile. Showing the Legendre curve only.", file=sys.stderr)
+            return
+    resolution = options.get("resolution")
+    if resolution is None:
+        with h5py.File(source, "r") as file:
+            resolution = _number(float(file["geometry"].attrs["resolution_factor"]), "Checkpoint resolution", strict=True)
+    scale = (options["alpha"] or 1) / resolution**2
+    with h5py.File(path, "w") as plan:
+        plan["widths"], plan["centers"], plan["areas"] = bin_grid()
+        for index, window in enumerate(options["windows"], 1):
+            if not 0 <= window[0] < window[1] <= scale * (len(x) - 1)**2:
+                raise ValueError("Peak window outside the calibrated slice.")
+            group = plan.create_group(str(index))
+            for name, values in slice_weights(window, options["alpha"], resolution)._asdict().items():
+                group[name] = values
+
+
 def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
         fit_record_digest=None, block_diagnostics=False, quadrants=None, brightest_center=False,
         expected_image_shape=None, **settings):
@@ -347,6 +375,8 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
                        "legacy" if settings.get("e_min") is None else "uniform")
         if block_diagnostics:
             output_kind = "block_diagnostics"
+        if output_kind == "peaks":
+            _write_slice_plan(windows_file.with_suffix(".h5"), basis, source, options)
         arguments.extend((windows_file, output_kind))
         if mode == "shots":
             arguments.append(options["window_batch"])

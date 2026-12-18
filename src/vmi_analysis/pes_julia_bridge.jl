@@ -1,9 +1,10 @@
-# Adapter to the public PBASEX estimators. The Python launcher validates inputs
+# Adapter to the PBASEX estimators. The Python launcher validates inputs
 # and publishes the CSV only after this process returns successfully.
 using PBASEX
 using PBASEX.ImageProcessing: rotated_grid
 using Random: Xoshiro
 using Statistics: mean
+include("pes_julia_slice.jl")
 
 function write_block_diagnostics(source, output, settings, windows; replicates, confidence, seed, window_batch)
     isdefined(PBASEX, :pbasex_shot_yields) &&
@@ -69,12 +70,15 @@ function write_windows(io, windows, orders; bootstrap=false)
             angular = w.angular
             for (i, angle) in enumerate(angular.angles)
                 ci = bootstrap ? angular.ci[i] : ("", "")
-                if angle isa Real
-                    csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
-                else
-                    csv_row(io, "direct", "dN_dOmega", low, high, (angle.low + angle.high)/2, "",
-                            angular.dN_dΩ[i], angular.se[i]; ci, bin_width=Int(angle.high - angle.low))
-                end
+                csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
+            end
+        end
+        if hasproperty(w, :direct)
+            d = w.direct
+            for i in eachindex(d.centers)
+                ci = bootstrap ? d.ci[i] : ("", "")
+                csv_row(io, "direct", "dN_dOmega", low, high, d.centers[i], "", d.value[i], d.se[i];
+                        ci, bin_width=d.widths[i])
             end
         end
     end
@@ -102,13 +106,11 @@ function main(args)
     kind = args[15]
     # Older checkouts can still return the original yield and beta tables.
     angular = (;)
+    plan = first(splitext(args[14])) * ".h5"
+    direct = false
     if kind == "peaks"
-        if isdefined(PBASEX, :PolarBin)
-            bins = [PBASEX.PolarBin(a, a + width) for width in 1:45 if 180 % width == 0
-                    for a in 0:width:179]
-            angular = (; angles=[collect(0:180); bins])
-        elseif isdefined(PBASEX, :AngularDistributions)
-            @warn "Update PBASEX-Julia for direct angular bins with uncertainties."
+        if isdefined(PBASEX, :AngularDistributions)
+            direct = isfile(plan)
             angular = (; angles=0:180)
         else
             @warn "Update PBASEX-Julia for angular distributions with uncertainties."
@@ -129,22 +131,28 @@ function main(args)
         batch_label = isone(batch_count) ? "batch" : "batches"
         println("Processing $(length(windows)) energy windows in $batch_count $batch_label with per-shot projection (up to $window_batch per batch).")
         flush(stdout)
-        pbasex_shots(source; settings..., angular..., windows, replicates=parse(Int, args[10]),
-                     confidence=parse(Float64, args[11]), block_length=parse(Int, args[12]),
-                     rng=Xoshiro(parse(Int, args[13])), window_batch, project_shots=true)
+        sampling = (; replicates=parse(Int, args[10]), confidence=parse(Float64, args[11]),
+                     block_length=parse(Int, args[12]), rng=Xoshiro(parse(Int, args[13])), window_batch)
+        if direct
+            slice_shots(source, settings, windows, plan; sampling...)
+        else
+            pbasex_shots(source; settings..., angular..., windows, sampling..., project_shots=true)
+        end
     else
         resolution = parse(Float64, args[10])
         counts = read!(source, Matrix{Float64}(undef, parse(Int, args[11]), parse(Int, args[12])))
         geometry = Symbol(args[13])
         scale = settings.alpha / resolution^2
         isfinite(scale) && scale > 0 || throw(ArgumentError("Invalid energy scale after count-image resolution"))
-        if kind == "spectrum"
+        if kind == "spectrum" || direct
             rows, cols = size(counts)
             origin = something(center, (cols ÷ 2 + 1, rows ÷ 2 + 1))
             turns = mod(settings.rotation ÷ 90, 4)
             grid = rotated_grid(size(counts), origin, turns)
-            pbasex(iszero(turns) ? counts : rotl90(counts, turns);
-                   basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
+            image = iszero(turns) ? counts : rotl90(counts, turns)
+            options = (; center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
+            direct ? slice_counts(image, basis, geometry, options, windows, plan) :
+                     pbasex(image; basis, geometry, options...)
         elseif kind == "peaks"
             pbasex_counts(counts; settings..., angular..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
         else

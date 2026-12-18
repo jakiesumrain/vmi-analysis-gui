@@ -2397,8 +2397,8 @@ The default is $10^\circ$. The menu includes whole-degree widths up to
 $45^\circ$ that divide $180^\circ$ evenly. Each marker lies at the bin
 midpoint. Narrow bins can oversample the detector.
 
-PyAbel samples both sides of the inverted slice about the vertical axis.
-For bin edges $a,b$, it averages the two sides and integrates the density
+Both tabs use bilinear interpolation on the inverted slice.
+For bin edges $a,b$, the GUI averages the two sides of the vertical axis and integrates the density
 $f$ over the same FWHM as the curve.
 \[
   \frac{\int_a^b \sin\theta\,d\theta
@@ -2535,9 +2535,14 @@ With a PBASEX-Julia checkout that supports angular distributions, the
 same polar plots appear below the peak $\beta$ plot. Poisson errors
 propagate the covariance of the integrated Legendre components. The
 bootstrap projects each draw's components onto the angular grid.
-With \code{PolarBin} support, PBASEX integrates each angular bin in
-the fitted central slice basis before estimating the errors. The direct
-points and curve share the same angular orders and regularization.
+The GUI samples the PBASEX central slice with the same pixel weights
+as PyAbel. It reconstructs only the pixels needed for each peak.
+For count images, the GUI propagates Poisson errors through the inversion
+and combines correlated sectors before it calculates each bin's error.
+For shots, each bin uses the same bootstrap draws as the curve.
+Both traces inherit the PBASEX angular orders, symmetry and regularization.
+The direct points require a unit pixel grid and either a stored
+central slice matrix or a built-in radial profile.
 The \code{direct} rows give bin midpoints and \code{bin\_width\_deg}.
 The \code{angular} rows in the uncertainty CSV give the angle in degrees
 in the \code{coordinate} column and the yield density in electrons

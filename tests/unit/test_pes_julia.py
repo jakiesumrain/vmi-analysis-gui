@@ -33,6 +33,29 @@ class JuliaPESBridgeTests(unittest.TestCase):
         runtime.start()
         self.addCleanup(runtime.stop)
 
+    def test_shots_and_counts_share_the_pyabel_slice_quadrature(self):
+        from vmi_analysis.pes_slice import SliceWeights, slice_sectors, bin_grid
+
+        source = self.root / "shots.h5"
+        with h5py.File(self.basis, "a") as file:
+            file["x"] = np.arange(19)
+            file["params"] = [.6]
+        with h5py.File(source, "w") as file:
+            file.create_group("geometry").attrs["resolution_factor"] = np.int64(2)
+        image = np.random.default_rng(42).normal(size=(37, 37))
+        windows = [(.8, 2.3), (3.1, 4.)]
+        expected = slice_sectors(image, windows, .2, 2)
+        for mode in ("counts", "shots"):
+            options = pes_julia.analysis_options(mode, alpha=.2, resolution=2, windows=windows)
+            path = self.root / "windows.h5"
+            pes_julia._write_slice_plan(path, self.basis, source, options)
+            with h5py.File(path) as plan:
+                for key, values in zip(("widths", "centers", "areas"), bin_grid()):
+                    np.testing.assert_array_equal(plan[key], values)
+                for i, target in enumerate(expected, 1):
+                    weights = SliceWeights(*(plan[str(i)][key][()] for key in SliceWeights._fields))
+                    np.testing.assert_array_equal(weights.sample(image), target)
+
     def test_count_image_preserves_detector_rows_and_columns(self):
         counts = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint64)
         source = self.root / "counts.npy"
