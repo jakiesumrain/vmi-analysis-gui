@@ -209,13 +209,14 @@ def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin
 
 
 def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label, *,
-                    chart, plot_data, yield_unit, angular_by_peak, direct_bins=None, slice_note="", joint=None):
+                    chart, plot_data, yield_unit, angular_by_peak, direct_bins=None, slice_note="", joint=None,
+                    default_percentiles=True):
     if not yields and not beta_by_peak:
         return
     bootstrap = percentile_label is not None
     if bootstrap:
         display = ui.select({"percentile": percentile_label, "se": "±1 standard error"},
-                            value="se" if joint else "percentile", label="Error bars").props("outlined dense")
+                            value="percentile" if default_percentiles else "se", label="Error bars").props("outlined dense")
     else:
         ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
     yield_chart = chart() if yields else None
@@ -293,4 +294,4 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
         overlay.on_value_change(lambda _: redraw_polar())
     if bootstrap:
         display.on_value_change(lambda event: redraw(event.value == "percentile"))
-    redraw(bootstrap and not joint)
+    redraw(bootstrap and default_percentiles)

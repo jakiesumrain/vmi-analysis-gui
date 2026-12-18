@@ -208,12 +208,13 @@ def checkpoint_spectrum_job(checkpoint, rotation, **settings):
 
 def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, seed=DEFAULT_SEED,
                        confidence=DEFAULT_CONFIDENCE, block_length=1, method="window", region=None, baseline="Linear",
-                       max_order=10, order_limits="", weighting="covariance"):
+                       max_order=10, order_limits="", weighting="covariance", nonnegative=False):
     settings = bootstrap_settings(replicates, seed, confidence, block_length)
     if method not in pes_joint.METHODS:
         raise ValueError("Choose a peak analysis method.")
     windows = peak_windows(peaks)
-    joint = (pes_joint.joint_model(peaks, region, baseline, max_order, order_limits, weighting)
+    joint = (pes_joint.joint_model(peaks, region, baseline, max_order, order_limits, weighting,
+                                   nonnegative=nonnegative)
              if method == "joint" else None)
     peaks = windows
     if parent.status != "done" or not parent.extra.get("checkpoint"):
@@ -237,7 +238,7 @@ def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, se
         cmd.extend(("--" + key.replace("_", "-"), str(value)))
     if joint:
         cmd.extend(("--joint", json.dumps(joint, allow_nan=False)))
-        settings.update(max_order=max_order, order_limits=order_limits, weighting=weighting)
+        settings.update(max_order=max_order, order_limits=order_limits, weighting=weighting, nonnegative=nonnegative)
     settings["method"] = method
     job = Job(SHOTS_JOB_NAME, cmd=cmd, cwd=parent.cwd, reads=[str(checkpoint), str(pooled)])
     output = generated_dir(GENERATED) / f"pes-pyabel-shots-{job.id}.npz"

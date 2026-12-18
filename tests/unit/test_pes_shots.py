@@ -112,12 +112,14 @@ class PyAbelBootstrapTests(unittest.TestCase):
 
     def test_joint_legendre_refits_the_checkpoint(self):
         from vmi_analysis.pes_joint import joint_model
-        model = joint_model(self.peaks, [.1, 20], "Constant", max_order=2)
+        model = joint_model(self.peaks, [.1, 20], "Constant", max_order=2, nonnegative=True)
         target = self.root / "joint.npz"
         main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),
               "--joint", json.dumps(model), "--replicates", "12", "--output", str(target)])
         meta, data = load_plot_data(target)
         self.assertEqual(meta["engine"], "PyAbel")
+        self.assertTrue(meta["joint"]["nonnegative"])
+        self.assertFalse(any(meta["diagnostics"]["negative"]))
         self.assertEqual(data["area_draws"].shape, (13, 1, 2))
         self.assertEqual(data["observed"].shape[0], 2)
         self.assertEqual(data["angular"].shape, (5, 1, 181))
@@ -257,8 +259,10 @@ class PyAbelBootstrapTests(unittest.TestCase):
         with patch.object(panel, "generated_dir", return_value=self.root):
             fit, _ = panel._prepare_shot_bootstrap(manager, {
                 "spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 12, "method": "joint",
-                "region": [.1, 20], "baseline": "Constant", "max_order": 2})
+                "region": [.1, 20], "baseline": "Constant", "max_order": 2, "nonnegative": True})
         self.assertEqual(fit.extra["panel_form"]["method"], "joint")
+        self.assertTrue(fit.extra["panel_form"]["nonnegative"])
+        self.assertTrue(json.loads(fit.cmd[fit.cmd.index("--joint") + 1])["nonnegative"])
         self.assertEqual(json.loads(fit.cmd[fit.cmd.index("--joint") + 1])["max_order"], 2)
         subprocess.run(job.cmd, cwd=self.root, check=True, capture_output=True, timeout=30)
         self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())

@@ -175,7 +175,8 @@ def _fit_panel_settings(job):
 
 def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
                     basis=None, window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False,
-                    method="window", max_order=10, order_limits="", weighting="covariance", **settings):
+                    method="window", max_order=10, order_limits="", weighting="covariance",
+                    nonnegative=False, **settings):
     if method not in pes_joint.METHODS or (method == "joint" and (mode != "shots" or block_diagnostics)):
         raise ValueError("Simultaneous Legendre fitting requires a shot-resolved checkpoint.")
     if not shared.julia_backend_available("pbasex"):
@@ -229,7 +230,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     elif method == "joint":
         domain = fit_domain(archive["fits"] if fit_archive else [record])
         model = pes_joint.joint_model(peaks, **domain, max_order=max_order,
-                                      order_limits=order_limits, weighting=weighting)
+                                      order_limits=order_limits, weighting=weighting, nonnegative=nonnegative)
         job = _julia_job(ERROR_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
                          (*arguments, "--joint", json.dumps(model, allow_nan=False)), JOINT_RESULT,
                          cwd=cwd, reads=(record_path,))
@@ -240,7 +241,7 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     if not block_diagnostics:
         panel_form["method"] = method
     if method == "joint":
-        panel_form.update(max_order=max_order, order_limits=order_limits, weighting=weighting)
+        panel_form.update(max_order=max_order, order_limits=order_limits, weighting=weighting, nonnegative=nonnegative)
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
     job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form,

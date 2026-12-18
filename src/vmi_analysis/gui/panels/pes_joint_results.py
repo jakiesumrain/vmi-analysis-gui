@@ -36,9 +36,13 @@ def joint_fields(prefix):
                 .props("outlined dense").classes("w-full")
             weights = ui.select({"covariance": "Bootstrap covariance", "diagonal": "Pointwise standard errors"},
                                 label="Fit weighting", value="covariance").props("outlined dense").classes("w-full")
+            nonnegative = ui.checkbox("Require nonnegative angular distributions", value=False)
+        ui.label("When enabled, each peak must have dN/dΩ ≥ 0 every 0.25° in the fit and all bootstrap draws. "
+                 "β values and backgrounds can be negative.").classes("vmi-caption")
     return dict(method=method, max_order=persist(maximum, f"{prefix}.max_order"),
                 order_limits=persist(limits, f"{prefix}.order_limits"),
-                weighting=persist(weights, f"{prefix}.weighting"))
+                weighting=persist(weights, f"{prefix}.weighting"),
+                nonnegative=persist(nonnegative, f"{prefix}.nonnegative"))
 
 
 def component_figure(data, index, names, unit):
@@ -92,12 +96,12 @@ def joint_csv(meta, data):
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["peak", "name", "quantity", "unit", "angle_deg", "estimate", "se", "ci_lower", "ci_upper",
-                     "valid_draws", "confidence"])
+                     "valid_draws", "confidence", "nonnegative_fit"])
     names = [p["name"] for p in meta["joint"]["peaks"]]
 
     def write(i, label, unit, point, angle=""):
         writer.writerow([i+1, names[i], label, unit, angle, *(float(v) if np.isfinite(v) else "" for v in point[:4]),
-                         int(point[4]), meta["bootstrap"]["confidence"]])
+                         int(point[4]), meta["bootstrap"]["confidence"], meta["joint"].get("nonnegative", False)])
 
     for i, label, unit, point in parameter_rows(meta, data):
         write(i, label, unit, point)
@@ -142,12 +146,22 @@ def show_joint(meta, data, chart, plot_data):
              f"{model['baseline']} background per order · {meta['shots']} shots · "
              f"block length {settings['block_length']} · seed {settings['seed']}").classes("vmi-caption")
     ui.label(f"{diag['valid']} / {settings['replicates']} valid refits · {diag['failed']} failed · "
-             f"{diag['ambiguous']} ambiguous · {diag['bounded']} at a bound · "
+             f"{diag['ambiguous']} ambiguous · {diag['bounded']} at a width bound · "
              f"{diag['omitted']} energy samples omitted").classes("vmi-caption")
-    ui.label(f"{diag['weighting']} · weighted residual sum {diag['cost']:.5g} · {diag['dof']} degrees of freedom. "
+    ui.label(f"{diag['weighting']} · weighted residual sum {diag['cost']:.5g} · {diag['dof']} nominal degrees of freedom. "
              "Inspect residuals for changes in angular shape across each peak.").classes("vmi-caption")
     ui.label(f"Fitted orders · {', '.join(map(str, data['orders']))} · "
              f"Peak limits in energy order · {model['order_limits'] or 'all fitted orders'}").classes("vmi-caption")
+    if model.get("nonnegative", False):
+        ui.label("Nonnegative angular distributions · enforced every 0.25° for each fitted peak. "
+                 "A zero at the constraint boundary alone does not establish a physical node.").classes("vmi-caption")
+        for i, (touches, draws) in enumerate(zip(diag["angular_boundary"], diag["angular_boundary_draws"])):
+            if touches or draws:
+                state = "reaches zero" if touches else "stays above zero"
+                ui.label(f"Peak {i+1} {state} in the pooled fit. {draws} of {diag['valid']} valid refits reach zero.") \
+                    .classes("vmi-caption")
+    else:
+        ui.label("Angular distributions · unconstrained fit").classes("vmi-caption")
     if diag["valid"] < .9 * settings["replicates"]:
         ui.label("Fewer than 90% of the refits were valid. Fit uncertainties are unavailable.").classes("text-negative")
     if diag["pooled_bound"]:
@@ -181,8 +195,12 @@ def show_joint(meta, data, chart, plot_data):
     yields = [_point(p["center"], data["stats"][:, i, 2]) for i, p in enumerate(peaks)]
     beta = {i: [_point(order, data["stats"][:, i, j+2]) for j, order in enumerate(data["orders"])
                 if 0 < order <= p["limit"]] for i, p in enumerate(peaks)}
+    if model.get("nonnegative", False):
+        ui.label("Percentile intervals respect the zero boundary. Symmetric ±1 SE bars can extend below zero.") \
+            .classes("vmi-caption")
     curves = {key: {i: [_point(angle, pt) for angle, pt in zip(data["angles"], data[key][:, i].T)]
                     for i in range(len(peaks))} for key in ("angular", "angular_normalized", "window", "window_normalized")}
     show_peak_plots(yields, names, {k: v for k, v in beta.items() if v}, peaks, unit,
                     f"{confidence} bootstrap percentile interval", chart=chart, plot_data=plot_data,
-                    yield_unit="Full fitted yield (electrons)", angular_by_peak=curves["angular"], joint=curves)
+                    yield_unit="Full fitted yield (electrons)", angular_by_peak=curves["angular"], joint=curves,
+                    default_percentiles=model.get("nonnegative", False))

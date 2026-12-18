@@ -2588,6 +2588,15 @@ order 4 and the second peak's terms above order 8 to zero, in order of
 increasing seed energy. Other peaks and the background can still contribute
 to those orders.
 
+To require a nonnegative angular intensity for every fitted peak, select
+\emph{Require nonnegative angular distributions}. This option is off by
+default. It applies during the pooled fit and every bootstrap refit.
+The GUI checks each peak on a $0.25^\circ$ grid from $0^\circ$ to
+$90^\circ$. Even orders give the same values in the other quadrants.
+The constraint applies at the grid points only. It leaves the individual
+$\beta$ values and backgrounds free to have either sign and does not
+change the FWHM comparison.
+
 Choose the bootstrap settings and run the uncertainty calculation.
 The GUI fits the signed component spectra on their native energy grid,
 including the isotropic harmonic. For PyAbel this grid can differ slightly
@@ -2616,8 +2625,13 @@ weights limit its use as a formal goodness-of-fit test.
 Midpoints between seed centers separate the allowed center ranges.
 The GUI reports ambiguous assignments, failed fits including nonpositive
 yields, and fits at a width bound. It withholds uncertainties when fewer
-than two or fewer than 90\% of draws are usable. Check any warning about
-negative angular intensity. The display preserves signed values.
+than two or fewer than 90\% of draws are usable. The default fit warns
+about negative angular intensity and displays signed values.
+With the constraint enabled, check which peaks reach zero and how many
+valid refits reach zero. A minimum at this boundary alone cannot establish
+a physical node. Compare the component residuals with the default fit.
+Constrained fits show percentile intervals by default. Symmetric error
+bars can extend below zero even when every fitted intensity is nonnegative.
 
 The polar curve uses $\sum_L A_{i,L}P_L(\cos\theta)/(4\pi)$.
 Switch between absolute density and a spherical mean of one. Normalization,
@@ -2626,6 +2640,8 @@ draw. The optional dashed curve shows the original FWHM estimate with
 overlap and background. Select one standard error or the configured
 percentile interval. The two CSV downloads contain peak parameters and
 angular curves, or the measured and fitted components and residuals.
+The \code{nonnegative\_fit} column in the peak and angular CSV records
+whether the fit used the constraint.
 
 \subsection{TPX3 Dump}
 \label{sec:tpx3dump}
