@@ -2374,6 +2374,22 @@ The $\beta$ uncertainty requires at least two valid draws and at least
 90\% valid draws. Download the results CSV and the settings JSON from
 the shot-bootstrap console.
 
+\textbf{Peak angular distributions.} With fitted windows and $\beta$ enabled,
+the uncertainty results show one polar plot per FWHM window below the
+peak $\beta$ plot. The radius is the electron yield per steradian,
+\[
+  \frac{dN}{d\Omega}(\theta) =
+  \frac{Y}{4\pi}\left[1+\sum_{\ell>0}\beta_\ell P_\ell(\cos\theta)\right].
+\]
+Here $Y$ is the integrated window yield. Each draw uses its own $Y$ and
+$\beta_\ell$ together. The vertical dashed line marks the polarization
+axis after rotation. The plot mirrors $0^\circ$ to $180^\circ$ about
+this axis. Radial bars every $15^\circ$ follow the \emph{Error bars}
+selector. The intervals are pointwise. When values extend below zero,
+the solid reference circle marks zero. The uncertainty CSV includes
+\code{angular} rows at one-degree spacing, with angles in degrees and
+window limits in the spectrum units.
+
 \textbf{Angular anisotropy.} When enabled, the $\beta$ plot appears directly
 below the spectrum. Use \emph{$\beta$ spectrum} to select an image.
 \emph{Spectrum axes} sets the shared X limits, and \emph{$\beta$ plot axes}
@@ -2494,6 +2510,15 @@ errors for each window. The shot-bootstrap table also reports percentile
 intervals. A block length above one resamples groups of consecutive shots.
 \emph{Windows per batch} defaults to 8. Larger batches reuse reads and use
 more RAM. Overlapping FWHM windows include shared signal.
+
+With a PBASEX-Julia checkout that supports angular distributions, the
+same polar plots appear below the peak $\beta$ plot. Poisson errors
+propagate the covariance of the integrated Legendre components. The
+bootstrap projects each draw's components onto the angular grid.
+The \code{angular} rows in the uncertainty CSV give the angle in degrees
+in the \code{coordinate} column and the yield density in electrons
+per steradian. For either PES tab, rerun the uncertainty calculation
+to add polar plots to an older result.
 
 For shot-bootstrap errors, click \emph{Ask Agent about block length}, send
 the prepared request, and approve the diagnostic in PBASEX. It plots the

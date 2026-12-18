@@ -418,7 +418,7 @@ def agent_operations():
     }
     shots = {
         "panel": JOB_NAME, "manual": "PyAbel shot bootstrap",
-        "summary": "Resample corrected shots and estimate PyAbel spectrum and fixed-window uncertainties.",
+        "summary": "Bootstrap the PyAbel spectrum and fixed-window yields, β and angular distributions from corrected shots.",
         "parameters": {
             "spectrum_job_id": {"type": "job ID", "description": "Completed PyAbel spectrum job from a corrected checkpoint."},
             "peaks": {"type": "list of objects", "description": "Optional peaks with center, window [lower, upper], "

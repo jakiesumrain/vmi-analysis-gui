@@ -408,10 +408,13 @@ class JuliaAgentOperationsTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             output = Path(folder) / "uncertainties.csv"
             output.write_text(
-                "kind,quantity,lower,upper,x,order,value,se,ci_lower,ci_upper,valid_replicates\n"
+                "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates\n"
                 "window,yield,9,11,10,0,20,2,19,25,100\n"
                 "window,beta,9,11,10,2,0.8,0.1,0.2,0.4,100\n"
-                "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n",
+                "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n"
+                "angular,dN_dOmega,9,11,0,,3,0.5,1,2,\n"
+                "angular,dN_dOmega,9,11,90,,1,0.3,0.8,1.5,\n"
+                "angular,dN_dOmega,9,11,180,,2,0.2,1.6,2.4,\n",
                 encoding="utf-8",
             )
             job = Job(panel.ERROR_JOB_NAME, status="done", extra={
@@ -420,9 +423,15 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             })
             client = Client(ui.page("/_test_pbasex_percentile_display"))
             self.addCleanup(client.delete)
-            yield_chart, beta_chart = Mock(), Mock()
-            with client, patch.object(panel, "_chart", side_effect=[yield_chart, beta_chart]):
+            yield_chart, beta_chart, polar_chart = Mock(), Mock(), Mock()
+            with client, patch.object(panel, "_chart", side_effect=[yield_chart, beta_chart, polar_chart]):
                 panel._show_uncertainties(JobManager(), job)
+                angular = polar_chart.update_figure.call_args.args[0]["data"]
+                curve = next(trace for trace in angular if "hovertemplate" in trace)
+                self.assertEqual(list(curve["r"]), [3, 1, 2, 1, 3])
+                self.assertEqual(list(curve["theta"]), [0, 90, 180, 270, 360])
+                bars = next(trace for trace in angular if None in trace["r"])
+                self.assertEqual(list(bars["r"][:2]), [1, 2])
                 selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
                 self.assertEqual(selector.value, "percentile")
                 self.assertIn("92.5% bootstrap percentile interval", selector.options.values())
@@ -438,6 +447,9 @@ class JuliaAgentOperationsTests(unittest.TestCase):
                     self.assertEqual(interval["offsetgroup"], marker["offsetgroup"])
                 self.assertEqual(marker["customdata"][1][1], "unavailable")
                 selector.value = "se"
+                angular = polar_chart.update_figure.call_args.args[0]["data"]
+                bars = next(trace for trace in angular if None in trace["r"])
+                self.assertEqual(list(bars["r"][:2]), [2.5, 3.5])
                 for chart, values, errors in ((yield_chart, [20], [2]), (beta_chart, [.8, .1], [.1, .02])):
                     marker, = chart.update_figure.call_args.args[0]["data"]
                     self.assertEqual(list(marker["y"]), values)

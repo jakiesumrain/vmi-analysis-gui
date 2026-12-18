@@ -330,7 +330,7 @@ def agent_operations():
             "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS), "default": DEFAULT_FIT_BASELINE},
             ARCHIVE: {"type": "path", "description": "Optional .json file to append this fit to."},
         }, _prepare_fit, FIT, ARCHIVE),
-        operation(ERROR_OPERATION, ERROR_JOB_NAME, "Calculate yield and β uncertainties in saved fitted FWHM windows.", {
+        operation(ERROR_OPERATION, ERROR_JOB_NAME, "Estimate yield, β and angular distribution errors in fitted FWHM windows.", {
             "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit job. Supply this or fit_archive."},
             ARCHIVE: {"type": "path", "description": "Saved .json fit results file. Supply this or fit_job_id."},
             "basis": {"type": "path", "description": "Optional pBASEX basis. Defaults to the basis used for the fit."},
@@ -561,10 +561,11 @@ def _show_uncertainties(jobs, job):
     yields = []
     yield_names = []
     beta_by_peak = {}
+    angular_by_peak = {}
     peaks = job.extra["peak_windows"]
     peak_index = -1
     for row in csv.DictReader(io.StringIO(content)):
-        if row["kind"] != "window" or row["quantity"] == "spectrum":
+        if row["kind"] not in ("window", "angular") or row["quantity"] == "spectrum":
             continue
         if row["quantity"] == "yield":
             peak_index += 1
@@ -575,6 +576,9 @@ def _show_uncertainties(jobs, job):
         error = float(row["se"] or "nan")
         interval = _percentile_interval(row) if bootstrap else None
         estimate = (value if np.isfinite(value) else None, error if np.isfinite(error) else None, interval)
+        if row["kind"] == "angular":
+            angular_by_peak.setdefault(peak_index, []).append(_UncertaintyPoint(float(row["coordinate"]), *estimate))
+            continue
         if row["quantity"] == "yield":
             yields.append(_UncertaintyPoint(center, *estimate))
             yield_names.append(label)
@@ -591,7 +595,8 @@ def _show_uncertainties(jobs, job):
     if bootstrap:
         headers.update(ci=percentile_label, valid="Valid β draws")
     show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label,
-                    chart=_chart, plot_data=_plot_data, yield_unit="Integrated yield (electrons)")
+                    chart=_chart, plot_data=_plot_data, yield_unit="Integrated yield (electrons)",
+                    angular_by_peak=angular_by_peak)
     _table(headers, rows)
     ui.button("Download uncertainty CSV", icon="download",
               on_click=lambda: ui.download.content(content, path.name, "text/csv")).props("flat")

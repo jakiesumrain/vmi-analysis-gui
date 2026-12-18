@@ -65,6 +65,13 @@ function write_windows(io, windows, orders; bootstrap=false)
             csv_row(io, "window", "beta", low, high, center, order, w.betas[j], w.beta_se[j];
                     ci, diagnostics...)
         end
+        if hasproperty(w, :angular)
+            angular = w.angular
+            for (i, angle) in enumerate(angular.angles)
+                ci = bootstrap ? angular.ci[i] : ("", "")
+                csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
+            end
+        end
     end
 end
 
@@ -88,6 +95,15 @@ function main(args)
     settings = (; basis, center, alpha=parse(Float64, alpha), reg=parse(Float64, reg),
                  rotation=parse(Int, rotation), quadrants...)
     kind = args[15]
+    # Older checkouts can still return the original yield and beta tables.
+    angular = (;)
+    if kind == "peaks"
+        if isdefined(PBASEX, :AngularDistributions)
+            angular = (; angles=0:180)
+        else
+            @warn "Update PBASEX-Julia for angular distributions with uncertainties."
+        end
+    end
     windows = [Tuple(parse.(Float64, split(line))) for line in eachline(args[14])]
     analysis = if bootstrap
         hasmethod(pbasex_shots, Tuple{typeof(source)}, (:project_shots,)) ||
@@ -103,7 +119,7 @@ function main(args)
         batch_label = isone(batch_count) ? "batch" : "batches"
         println("Processing $(length(windows)) energy windows in $batch_count $batch_label with per-shot projection (up to $window_batch per batch).")
         flush(stdout)
-        pbasex_shots(source; settings..., windows, replicates=parse(Int, args[10]),
+        pbasex_shots(source; settings..., angular..., windows, replicates=parse(Int, args[10]),
                      confidence=parse(Float64, args[11]), block_length=parse(Int, args[12]),
                      rng=Xoshiro(parse(Int, args[13])), window_batch, project_shots=true)
     else
@@ -120,7 +136,7 @@ function main(args)
             pbasex(iszero(turns) ? counts : rotl90(counts, turns);
                    basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
         elseif kind == "peaks"
-            pbasex_counts(counts; settings..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
+            pbasex_counts(counts; settings..., angular..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
         else
             pbasex_counts(counts; settings..., alpha=scale, geometry, windows, make_images=false)
         end

@@ -116,8 +116,72 @@ def uncertainty_figure(series, title, x_title, y_title, *, orders=None, point_na
     return fig
 
 
+def angular_figure(points, *, percentile_label, show_percentiles):
+    """Mirror polar angles about the vertical axis, preserving any odd Legendre terms."""
+    full = [*points, *(point._replace(x=360 - point.x) for point in points[-2::-1])]
+    theta, radii, bounds = [], [], []
+    for point in full:
+        interval = point.interval if show_percentiles else None
+        if not show_percentiles and point.se is not None and point.estimate is not None:
+            interval = (point.estimate - point.se, point.estimate + point.se)
+        bounds.append(" to ".join(map(display_number, interval)) if interval else "unavailable")
+        if interval is None or point.estimate is None or point.x % 15 or point.x == 360:
+            continue
+        # Draw each bar independently of the estimate, which can lie outside a percentile interval.
+        low, high = interval
+        theta.extend([point.x, point.x, None])
+        radii.extend([low, high, None])
+        for end in interval:
+            theta.extend([point.x - 1.5, point.x + 1.5, None])
+            radii.extend([end, end, None])
+
+    angles = [point.x for point in full]
+    values = [point.estimate for point in full]
+    extent = [v for v in [*values, *radii] if v is not None]
+    minimum = min(0, min(extent))
+    maximum = max(0, max(extent))
+    pad = (maximum - minimum or 1) * 0.07
+    if minimum < 0:
+        minimum -= pad
+    maximum += pad
+    # Keep the scale readable where the curve crosses the radial labels.
+    step = float(f"{(maximum - minimum) / 4:.1g}")
+    ticks = np.arange(np.ceil(minimum / step), np.ceil(maximum / step)) * step
+    crossing = min(points, key=lambda point: abs(point.x - 72)).estimate
+    tick_labels = [" " if crossing is not None and abs(tick - crossing) < pad * 1.5 else f"{tick:.3g}"
+                   for tick in ticks]
+    fig = go.Figure()
+    _style(fig, "")
+    fig.update_layout(
+        height=410, margin=dict(l=48, r=48, t=44, b=44),
+        polar=dict(bgcolor="white",
+                   angularaxis=dict(rotation=90, direction="clockwise", dtick=30, ticksuffix="°",
+                                    gridcolor="#dbe3ee", linecolor="#b6c6d9"),
+                   radialaxis=dict(range=[minimum, maximum], angle=18, tickvals=ticks.tolist(), ticktext=tick_labels,
+                                   tickfont_size=11,
+                                   showline=False, gridcolor="#dbe3ee")))
+    if minimum < 0:
+        fig.add_scatterpolar(theta=angles, r=[0] * len(angles), mode="lines", hoverinfo="skip",
+                             line=dict(color="#64748b", width=1))
+    fig.add_scatterpolar(theta=[0, 0, 180, 180], r=[maximum, minimum, minimum, maximum],
+                         mode="lines", hoverinfo="skip", line=dict(color="#64748b", width=1.4, dash="dash"))
+    label = percentile_label if show_percentiles else "±1 SE"
+    fig.add_scatterpolar(theta=angles, r=values, mode="lines", line=dict(color="#086c9f", width=2.5),
+                         fill="toself" if minimum == 0 else "none", fillcolor="rgba(8,108,159,0.09)",
+                         customdata=bounds, hovertemplate="%{theta} · %{r:.6g} electrons/sr<br>"
+                         + label + ": %{customdata}<extra></extra>")
+    markers = [point for point in full if point.x % 15 == 0 and point.x < 360]
+    fig.add_scatterpolar(theta=[p.x for p in markers], r=[p.estimate for p in markers],
+                         mode="markers", hoverinfo="skip",
+                         marker=dict(size=5, color="white", line=dict(color="#086c9f", width=1.3)))
+    if radii:
+        fig.add_scatterpolar(theta=theta, r=radii, mode="lines", hoverinfo="skip",
+                             line=dict(color="#c75026", width=1.5))
+    return fig
+
+
 def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label, *,
-                    chart, plot_data, yield_unit):
+                    chart, plot_data, yield_unit, angular_by_peak):
     if not yields and not beta_by_peak:
         return
     bootstrap = percentile_label is not None
@@ -131,6 +195,20 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
     series = [(escape(peaks[index].get("name") or f"Peak {peaks[index]['peak']}"), beta_by_peak[index])
               for index in sorted(beta_by_peak, key=lambda index: peaks[index]["center"])]
     orders = sorted({point.x for _, points in series for point in points})
+    polar_charts = {}
+    if angular_by_peak:
+        ui.label("Angular distributions · dN/dΩ (electrons/sr)").classes("font-medium")
+        ui.label("0° follows the polarization axis. Bars show pointwise uncertainty every 15°.").classes("vmi-caption")
+        with ui.element("div").classes("grid grid-cols-1 md:grid-cols-2 gap-4 w-full"):
+            for index in sorted(angular_by_peak, key=lambda i: peaks[i]["center"]):
+                peak = peaks[index]
+                name = peak.get("name") or f"Peak {peak['peak']}"
+                with ui.column().classes("w-full min-w-0 gap-1"):
+                    ui.label(f"{name} · {peak['center']:.6g} {unit}").classes("font-medium break-all")
+                    if any(p.estimate is not None for p in angular_by_peak[index]):
+                        polar_charts[index] = chart()
+                    else:
+                        ui.label("Insufficient angular data in this FWHM window.").classes("vmi-caption")
 
     def redraw(show_percentiles):
         options = {"percentile_label": percentile_label, "show_percentiles": show_percentiles}
@@ -141,6 +219,8 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
         if beta_chart is not None:
             beta_chart.update_figure(plot_data(uncertainty_figure(
                 series, "Peak angular anisotropy", "Legendre order (L)", "β (dimensionless)", orders=orders, **options)))
+        for index, polar_chart in polar_charts.items():
+            polar_chart.update_figure(plot_data(angular_figure(angular_by_peak[index], **options)))
 
     if bootstrap:
         display.on_value_change(lambda event: redraw(event.value == "percentile"))

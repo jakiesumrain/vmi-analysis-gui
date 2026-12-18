@@ -179,6 +179,31 @@ def _summarize(samples, settings, beta_start):
     return result
 
 
+def _angular_distributions(central, draws, settings, spectrum_size, peak_count, beta_order):
+    """Project paired window yields and β values before discarding the bootstrap draws."""
+    angles = np.arange(181)
+    basis = np.polynomial.legendre.legvander(np.cos(np.deg2rad(angles)), beta_order)[:, 2::2]
+    order_count = beta_order // 2
+    # observables() stores yields just after the spectrum and window β values last, by peak.
+    beta_start = len(central) - peak_count * order_count
+    estimate = np.empty((peak_count, len(angles)))
+    summary = np.empty((4, peak_count, len(angles)))
+    for peak in range(peak_count):
+        start = beta_start + peak * order_count
+        orders = slice(start, start + order_count)
+        yield_index = spectrum_size + peak
+        estimate[peak] = central[yield_index] * (1 + basis @ central[orders]) / (4 * np.pi)
+        yields = draws[:, yield_index][:, None]
+        betas = draws[:, orders]
+        # Bound memory independently of the number of windows and angular samples.
+        for part in _chunks(len(angles), 16):
+            density = yields * (1 + betas @ basis[part].T) / (4 * np.pi)
+            summary[:, peak, part] = _summarize(density, settings, beta_start=0)
+    return dict(angles_deg=angles, angular_estimate=estimate, angular_se=summary[0],
+                angular_ci_lower=summary[1], angular_ci_upper=summary[2],
+                angular_valid_replicates=summary[3].astype(np.int64))
+
+
 def _analyze(image, geometry, settings):
     return _analyze_image(image, geometry, settings["alpha"], settings["abel_method"], settings["beta_order"],
                           use_quadrants=parse_quadrants(",".join(settings["quadrants"])),
@@ -284,8 +309,11 @@ def bootstrap(path, output, pooled, peaks, settings):
                 raise ValueError("The PyAbel grid changed during the bootstrap.")
             draws[draw] = observables(grid, values, moments, peaks)
         summary = _summarize(draws, settings, len(energy) + len(peaks))
+        distributions = {}
+        if angular is not None and peaks:
+            distributions = _angular_distributions(central, draws, settings, len(energy), len(peaks), meta["beta_order"])
     data = dict(energy=energy, estimate=central, se=summary[0], ci_lower=summary[1], ci_upper=summary[2],
-                valid_replicates=summary[3].astype(np.int64))
+                valid_replicates=summary[3].astype(np.int64), **distributions)
     if angular is not None:
         data["beta_energy"] = angular[0]
     save_plot_data(output, dict(meta, bootstrap=settings, peaks=peaks, minimum_valid_beta_fraction=MIN_VALID_BETA), **data)
