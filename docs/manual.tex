@@ -2362,7 +2362,9 @@ confidence level, block length, and random seed. The job resamples the full
 shot roster, including zero-hit shots, and runs one inversion per draw.
 Length 1 samples individual shots. A longer length samples contiguous
 blocks with replacement. The last block is trimmed to the original shot
-count. The inversion settings and fitted windows stay fixed.
+count. With \emph{FWHM integration}, the inversion settings and fitted
+windows stay fixed. For the alternative full peak model in both tabs,
+see \hyperref[sec:pes-joint]{Simultaneous Legendre-component fitting}.
 
 The spectrum and enabled $\beta$ orders show pointwise percentile bands.
 The job reports peak yield and $\beta$ for all windows in the selected
@@ -2525,7 +2527,7 @@ the basis from your workspace or the shared datasets.
         the input geometry and cover the fitted windows.
 \end{enumerate}
 
-The uncertainty table reports integrated yield and $\beta$ with standard
+With \emph{FWHM integration}, the uncertainty table reports integrated yield and $\beta$ with standard
 errors for each window. The shot-bootstrap table also reports percentile
 intervals. A block length above one resamples groups of consecutive shots.
 \emph{Windows per batch} defaults to 8. Larger batches reuse reads and use
@@ -2562,6 +2564,68 @@ across all measured lags. The sweep treats
 the checkpoint as one acquisition and requires room for at least ten full
 blocks at lengths above one. Click \emph{Apply} to set \emph{Block length (shots)}
 before calculating peak uncertainties.
+
+\subsubsection{Simultaneous Legendre-component fitting}
+\label{sec:pes-joint}
+
+Use this method to separate peaks from an angular background. In either
+tab, first fit the energy spectrum. Select a range that covers the peaks
+and enough background on each side. Choose Gaussian or Voigt profiles
+and a baseline. For PyAbel, use a corrected checkpoint and enable
+$\beta$ before generating the spectrum. For PBASEX, select the matching
+shot checkpoint. Integer counts alone support FWHM integration with
+Poisson errors.
+
+In the uncertainty controls, change \emph{Peak analysis method} to
+\emph{Simultaneous Legendre-component fitting}. The current fit supplies
+initial values. A selected fit file takes precedence. Multiple saved fits
+use one continuous range from the lowest to the highest limit and must
+have the same baseline type. Fit all relevant peaks in that range.
+The maximum order defaults to 10, limited by the inversion.
+Leave \emph{Order limits} blank to use the same orders for all peaks.
+For two peaks, enter \code{4,8} to fix the first peak's terms above
+order 4 and the second peak's terms above order 8 to zero, in order of
+increasing seed energy. Other peaks and the background can still contribute
+to those orders.
+
+Choose the bootstrap settings and run the uncertainty calculation.
+The GUI fits the signed component spectra on their native energy grid,
+including the isotropic harmonic. For PyAbel this grid can differ slightly
+from the plotted speed spectrum. The model is
+\[
+ I_L(E) = C_L(E) + \sum_i A_{i,L}\,G_i(E), \qquad
+ Y_i=A_{i,0},\qquad \beta_{i,L}=A_{i,L}/Y_i.
+\]
+Each unit-area profile $G_i$ has one center and set of widths shared by
+all even orders. Each order has separate signed areas and an independent
+baseline of the selected type. The yield is the full fitted area, including
+the profile tails. A peak's angular shape is assumed constant across it.
+Check the component residuals for systematic structure and test alternative
+peak models before assigning a state.
+
+PyAbel repeats the inversion for every draw. PBASEX uses the linear
+inverse of each shot and combines the projections for each draw.
+Both methods refit all model parameters using the same weights as the
+pooled fit. The default estimates the bootstrap correlation matrix and
+mixes it with 20\% identity before applying the standard errors. For more
+than 600 observations the fit uses diagonal weights to limit memory.
+Select pointwise standard errors to compare the diagonal fit.
+The weighted residual sum is a diagnostic. Estimated and regularized
+weights limit its use as a formal goodness-of-fit test.
+
+Midpoints between seed centers separate the allowed center ranges.
+The GUI reports ambiguous assignments, failed fits including nonpositive
+yields, and fits at a width bound. It withholds uncertainties when fewer
+than two or fewer than 90\% of draws are usable. Check any warning about
+negative angular intensity. The display preserves signed values.
+
+The polar curve uses $\sum_L A_{i,L}P_L(\cos\theta)/(4\pi)$.
+Switch between absolute density and a spherical mean of one. Normalization,
+area ratios and pointwise angular errors use the paired values in each
+draw. The optional dashed curve shows the original FWHM estimate with
+overlap and background. Select one standard error or the configured
+percentile interval. The two CSV downloads contain peak parameters and
+angular curves, or the measured and fitted components and residuals.
 
 \subsection{TPX3 Dump}
 \label{sec:tpx3dump}

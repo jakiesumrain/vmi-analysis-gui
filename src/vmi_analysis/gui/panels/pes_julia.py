@@ -14,6 +14,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from vmi_analysis.paths import WORKSPACE_ROOT
+from vmi_analysis import pes_joint
+from vmi_analysis.centroiding.plot_data import load_plot_data
 from vmi_analysis.imaging.abel_methods import QUADRANT_LABELS, QUADRANT_ORDER
 from vmi_analysis.pes_block_length import read_diagnostics, recommend
 from vmi_analysis.pes import (BASELINE_PARAMETERS, anisotropy_values, default_uniform_bin_width,
@@ -31,6 +33,7 @@ from ..agent_panels import PanelOperation, PanelView, require_completed_job
 from ..centroid_plots import SERIES_COLORS, _style, linear_axis_limits, plot_options
 from ..jobs import Job, ResourceBusyError
 from .abel_quadrants import detector_quadrant_fields
+from .pes_joint_results import joint_fields, fit_domain, show_joint
 from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input, path_input,
                      persist)
 from .pes import BETA_AXIS_SPACING, PES_SAMPLE_MARKER, _aligned_beta_ranges, _csv_download, _style_comparison_plot
@@ -51,6 +54,7 @@ SPECTRUM = "pes_julia_spectrum"
 FIT = "pes_julia_peak_fit"
 ARCHIVE = "fit_archive"
 RESULT = "pes_julia_csv"
+JOINT_RESULT = "pes_julia_components"
 BLOCK_RESULT = "pes_julia_block_diagnostics"
 BLOCK_REPLICATES = 5000
 BLOCK_DIAGNOSTIC_PLOT_HEIGHT = 400
@@ -107,7 +111,8 @@ def _julia_job(name, mode, source, basis, repo, options, arguments, artifact, *,
     for key, value in options.items():
         if value is not None and key != "windows":
             args.extend(("--" + key.replace("_", "-"), value))
-    return _job(name, "vmi_analysis.pes_julia", args, (source, basis, repo, *reads), artifact, ".csv", cwd=cwd)
+    suffix = ".npz" if artifact == JOINT_RESULT else ".csv"
+    return _job(name, "vmi_analysis.pes_julia", args, (source, basis, repo, *reads), artifact, suffix, cwd=cwd)
 
 
 def spectrum_job(source, basis, pbasex_repo, **settings):
@@ -169,7 +174,10 @@ def _fit_panel_settings(job):
 
 
 def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive="",
-                    basis=None, window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False, **settings):
+                    basis=None, window_batch=DEFAULT_WINDOW_BATCH, block_diagnostics=False,
+                    method="window", max_order=10, order_limits="", weighting="covariance", **settings):
+    if method not in pes_joint.METHODS or (method == "joint" and (mode != "shots" or block_diagnostics)):
+        raise ValueError("Simultaneous Legendre fitting requires a shot-resolved checkpoint.")
     if not shared.julia_backend_available("pbasex"):
         raise ValueError(LOCAL_MESSAGE)
     if not isinstance(mode, str) or mode not in MODES:
@@ -218,10 +226,21 @@ def uncertainty_job(jobs, fit_job=None, mode="counts", shots="", *, fit_archive=
     if block_diagnostics:
         job = _julia_job(BLOCK_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
                          (*arguments, "--block-diagnostics"), BLOCK_RESULT, cwd=cwd, reads=(record_path,))
+    elif method == "joint":
+        domain = fit_domain(archive["fits"] if fit_archive else [record])
+        model = pes_joint.joint_model(peaks, **domain, max_order=max_order,
+                                      order_limits=order_limits, weighting=weighting)
+        job = _julia_job(ERROR_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
+                         (*arguments, "--joint", json.dumps(model, allow_nan=False)), JOINT_RESULT,
+                         cwd=cwd, reads=(record_path,))
     else:
         job = _julia_job(ERROR_JOB_NAME, mode, source, basis, form["pbasex_repo"], options,
                          arguments, RESULT, cwd=cwd, reads=(record_path,))
     panel_form = dict(mode=mode, fit_archive=str(record_path) if fit_archive else "")
+    if not block_diagnostics:
+        panel_form["method"] = method
+    if method == "joint":
+        panel_form.update(max_order=max_order, order_limits=order_limits, weighting=weighting)
     if mode == "shots":
         panel_form.update(shots=str(source), **{key: options[key] for key in _BOOTSTRAP})
     job.extra.update(links, peak_windows=peaks, alpha=form["alpha"], panel_form=panel_form,
@@ -258,6 +277,8 @@ def _prepare_uncertainty(jobs, params):
     job = uncertainty_job(jobs, fit_job, **settings)
     form = job.extra["panel_form"]
     return job, {"Estimator": MODES[form["mode"]], "Input": job.reads[0], "Fit": job.extra["fit_record"],
+                 "Peak analysis": pes_joint.METHODS[form["method"]],
+                 **{key: form[key] for key in pes_joint.PARAMETERS if key in form},
                  "Basis": job.extra["basis"],
                  "Detector quadrants after rotation": _quadrant_description(job.extra["quadrants"]),
                  "FWHM windows": [peak["window"] for peak in job.extra["peak_windows"]],
@@ -330,7 +351,8 @@ def agent_operations():
             "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS), "default": DEFAULT_FIT_BASELINE},
             ARCHIVE: {"type": "path", "description": "Optional .json file to append this fit to."},
         }, _prepare_fit, FIT, ARCHIVE),
-        operation(ERROR_OPERATION, ERROR_JOB_NAME, "Estimate yield, β and angular distribution errors in fitted FWHM windows.", {
+        operation(ERROR_OPERATION, ERROR_JOB_NAME, "Estimate FWHM errors or refit Legendre components in each shot draw.", {
+            **pes_joint.PARAMETERS,
             "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit job. Supply this or fit_archive."},
             ARCHIVE: {"type": "path", "description": "Saved .json fit results file. Supply this or fit_job_id."},
             "basis": {"type": "path", "description": "Optional pBASEX basis. Defaults to the basis used for the fit."},
@@ -344,7 +366,7 @@ def agent_operations():
             "block_length": {"type": "integer", "default": 1},
             "seed": {"type": "integer", "default": DEFAULT_SEED},
             "window_batch": {"type": "integer", "default": DEFAULT_WINDOW_BATCH},
-        }, _prepare_uncertainty, RESULT),
+        }, _prepare_uncertainty, RESULT, JOINT_RESULT),
         operation(BLOCK_OPERATION, BLOCK_JOB_NAME,
                   "Diagnose shot-yield autocorrelation and moving-block bootstrap sensitivity for fitted peaks.", {
             "fit_job_id": {"type": "job ID", "description": "Completed pBASEX fit. Supply this or fit_archive."},
@@ -544,6 +566,11 @@ def _show_uniform(energy, intensity, beta, unit, x_label, name):
 def _show_uncertainties(jobs, job):
     if job.status != "done":
         return
+    if JOINT_RESULT in job.extra:
+        path = shared.checked_path(job.extra[JOINT_RESULT])
+        with jobs.preview_read_access([path]):
+            meta, arrays = load_plot_data(path)
+        return show_joint(meta, arrays, _chart, _plot_data)
     path = shared.checked_path(job.extra[RESULT])
     with jobs.preview_read_access([path]):
         content = path.read_text(encoding="utf-8")
@@ -1206,7 +1233,7 @@ def build(jobs, *, status_slot, ask_agent=None):
 
     with theme.panel_card().classes("vmi-pes-julia"):
         theme.panel_header("Peak uncertainties", view=uncertainty_view)
-        ui.label("Uses each saved FWHM window. Overlapping windows include shared signal.").classes("vmi-caption")
+        ui.label("FWHM integration includes overlapping signal. Simultaneous fitting uses shot data.").classes("vmi-caption")
         archive_input = form_field(error_fields, ARCHIVE,
                                    path_input("Saved fit results (.json)", browse="file", filters=[".json"]))
         ui.label("Leave blank to use the current fit. Select a file to use all peaks saved in it.").classes("vmi-caption")
@@ -1218,6 +1245,12 @@ def build(jobs, *, status_slot, ask_agent=None):
         show_fit_quadrants()
         mode = form_field(error_fields, "mode", ui.select(
             MODES, value="counts", label="Uncertainty input").props("outlined dense").classes("w-full"))
+        error_fields.update(joint_fields(OPERATION))
+        method = error_fields["method"]
+        method.on_value_change(lambda e: mode.set_value("shots") if e.value == "joint" else None)
+        mode.on_value_change(lambda e: method.set_value("window") if e.value == "counts" else None)
+        if method.value == "joint":
+            mode.set_value("shots")
         with ui.column().classes("w-full").bind_visibility_from(mode, "value", lambda value: value == "shots"):
             form_field(error_fields, "shots", path_input("Matching shot-resolved checkpoint (.h5)",
                        str(target / "localizations_circularized.h5"), browse="file", filters=list(HDF5_SUFFIXES)))
@@ -1227,7 +1260,8 @@ def build(jobs, *, status_slot, ask_agent=None):
                     ("block_length", "Block length (shots)", 1), ("seed", "Random seed", DEFAULT_SEED),
                 ):
                     form_field(error_fields, key, num_input(label, value, step="any" if key == "confidence" else 1))
-                form_field(error_fields, "window_batch", num_input("Windows per batch", DEFAULT_WINDOW_BATCH, step=1))
+                form_field(error_fields, "window_batch", num_input("Windows per batch", DEFAULT_WINDOW_BATCH, step=1)) \
+                    .bind_visibility_from(method, "value", lambda v: v == "window")
                 if ask_agent:
                     block_view = JobView(jobs, job_name=BLOCK_JOB_NAME,
                                          results_builder=lambda job: _show_block_diagnostics(jobs, job, apply_block_length))

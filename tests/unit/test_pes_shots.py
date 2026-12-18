@@ -110,6 +110,18 @@ class PyAbelBootstrapTests(unittest.TestCase):
         for name, expected_array in arrays.items():
             np.testing.assert_array_equal(actual[name], expected_array)
 
+    def test_joint_legendre_refits_the_checkpoint(self):
+        from vmi_analysis.pes_joint import joint_model
+        model = joint_model(self.peaks, [.1, 20], "Constant", max_order=2)
+        target = self.root / "joint.npz"
+        main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),
+              "--joint", json.dumps(model), "--replicates", "12", "--output", str(target)])
+        meta, data = load_plot_data(target)
+        self.assertEqual(meta["engine"], "PyAbel")
+        self.assertEqual(data["area_draws"].shape, (13, 1, 2))
+        self.assertEqual(data["observed"].shape[0], 2)
+        self.assertEqual(data["angular"].shape, (5, 1, 181))
+
     def test_shot_yields_keep_empty_shots_and_add_up_to_the_pooled_spectrum(self):
         windows = [(0., 2.), (1.5, 4.), (4., 8.)]
         options = dict(rotation=90, alpha=.4, method="three_point", quadrants=("ur", "ll"), symmetry_axis="both")
@@ -242,6 +254,12 @@ class PyAbelBootstrapTests(unittest.TestCase):
                 manager, {"spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 3})
         self.assertEqual(job.reads, [str(self.checkpoint), str(self.pooled)])
         self.assertEqual(job.writes, [job.extra[panel.SHOTS_RESULT]])
+        with patch.object(panel, "generated_dir", return_value=self.root):
+            fit, _ = panel._prepare_shot_bootstrap(manager, {
+                "spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 12, "method": "joint",
+                "region": [.1, 20], "baseline": "Constant", "max_order": 2})
+        self.assertEqual(fit.extra["panel_form"]["method"], "joint")
+        self.assertEqual(json.loads(fit.cmd[fit.cmd.index("--joint") + 1])["max_order"], 2)
         subprocess.run(job.cmd, cwd=self.root, check=True, capture_output=True, timeout=30)
         self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())
         with self.assertRaisesRegex(ValueError, "cannot exceed"):

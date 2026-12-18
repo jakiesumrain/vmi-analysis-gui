@@ -136,16 +136,21 @@ def _polar_errors(points, show_percentiles, bin_width=0):
     return theta, radii, bounds
 
 
-def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin_width=0):
+def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin_width=0,
+                   reference=(), normalized=False):
     """Mirror point angles and interior bin centers about the polarization axis."""
     full = [*points, *(point._replace(x=360 - point.x) for point in points[-2::-1])]
     bins = [*direct, *(point._replace(x=360 - point.x) for point in reversed(direct))]
+    comparison = [*reference, *(point._replace(x=360 - point.x) for point in reference[-2::-1])]
+    other_theta, other_radii, other_bounds = _polar_errors(comparison, show_percentiles)
+    unit = " × spherical mean" if normalized else " electrons/sr"
     theta, radii, bounds = _polar_errors(full, show_percentiles)
     direct_theta, direct_radii, direct_bounds = _polar_errors(bins, show_percentiles, bin_width)
 
     angles = [point.x for point in full]
     values = [point.estimate for point in full]
-    extent = [v for v in [*values, *radii, *direct_radii, *(p.estimate for p in bins)] if v is not None]
+    extent = [v for v in [*values, *radii, *direct_radii, *other_radii,
+                          *(p.estimate for p in bins + comparison)] if v is not None]
     minimum = min(0, min(extent, default=0))
     maximum = max(0, max(extent, default=0))
     pad = (maximum - minimum or 1) * 0.07
@@ -176,7 +181,7 @@ def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin
     label = percentile_label if show_percentiles else "±1 SE"
     fig.add_scatterpolar(theta=angles, r=values, mode="lines", line=dict(color="#086c9f", width=2.5),
                          fill="toself" if minimum == 0 else "none", fillcolor="rgba(8,108,159,0.09)",
-                         name="Legendre", customdata=bounds, hovertemplate="Legendre · %{theta} · %{r:.6g} electrons/sr<br>"
+                         name="Legendre", customdata=bounds, hovertemplate="Legendre · %{theta} · %{r:.6g}" + unit + "<br>"
                          + label + ": %{customdata}<extra></extra>")
     markers = [point for point in full if point.x % 15 == 0 and point.x < 360]
     fig.add_scatterpolar(theta=[p.x for p in markers], r=[p.estimate for p in markers],
@@ -184,7 +189,14 @@ def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin
                          marker=dict(size=5, color="white", line=dict(color="#086c9f", width=1.3)))
     if radii:
         fig.add_scatterpolar(theta=theta, r=radii, mode="lines", hoverinfo="skip",
-                             line=dict(color="#086c9f" if bins else "#c75026", width=1.4))
+                             line=dict(color="#086c9f" if bins or comparison else "#c75026", width=1.4))
+    if comparison:
+        fig.add_scatterpolar(theta=[p.x for p in comparison], r=[p.estimate for p in comparison],
+                             mode="lines", name="FWHM window", line=dict(color="#b34719", dash="dash", width=2),
+                             customdata=other_bounds, hovertemplate="FWHM · %{theta} · %{r:.6g}" + unit +
+                             "<br>" + label + ": %{customdata}<extra></extra>")
+        fig.add_scatterpolar(theta=other_theta, r=other_radii, mode="lines", hoverinfo="skip",
+                             line=dict(color="#b34719", width=1.2))
     if bins:
         fig.add_scatterpolar(theta=direct_theta, r=direct_radii, mode="lines", hoverinfo="skip",
                              line=dict(color="#b34719", width=1.4))
@@ -197,13 +209,13 @@ def angular_figure(points, *, percentile_label, show_percentiles, direct=(), bin
 
 
 def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_label, *,
-                    chart, plot_data, yield_unit, angular_by_peak, direct_bins=None, slice_note=""):
+                    chart, plot_data, yield_unit, angular_by_peak, direct_bins=None, slice_note="", joint=None):
     if not yields and not beta_by_peak:
         return
     bootstrap = percentile_label is not None
     if bootstrap:
         display = ui.select({"percentile": percentile_label, "se": "±1 standard error"},
-                            value="percentile", label="Error bars").props("outlined dense")
+                            value="se" if joint else "percentile", label="Error bars").props("outlined dense")
     else:
         ui.label("Error bars show ±1 standard error.").classes("vmi-caption")
     yield_chart = chart() if yields else None
@@ -214,7 +226,16 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
     polar_charts = {}
     width = None
     if angular_by_peak:
-        ui.label("Angular distributions · dN/dΩ (electrons/sr)").classes("font-medium")
+        if joint:
+            ui.label("Fitted angular distributions").classes("font-medium")
+            with ui.row().classes("w-full items-center gap-4"):
+                scale = ui.select({"angular": "Absolute (electrons/sr)", "angular_normalized": "Spherical mean = 1"},
+                                  value="angular", label="Angular scale").props("outlined dense").classes("w-60")
+                overlay = ui.checkbox("Overlay FWHM window", value=False)
+            ui.label("Blue · full peak     Dashed orange · original window including background and overlap. "
+                     "0° follows the polarization axis. Bars show pointwise uncertainty every 15°.").classes("vmi-caption")
+        else:
+            ui.label("Angular distributions · dN/dΩ (electrons/sr)").classes("font-medium")
         if direct_bins:
             options = {w: f"{w}°" for w in sorted(direct_bins)}
             options[0] = "Hide direct points"
@@ -224,7 +245,7 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
                 ui.label("Blue curve · Legendre (bars every 15°)     ◆ Orange diamonds · direct slice (bars per bin)") \
                     .classes("vmi-caption")
             ui.label("0° follows the polarization axis. " + slice_note).classes("vmi-caption")
-        else:
+        elif not joint:
             ui.label("0° follows the polarization axis. Bars show pointwise uncertainty every 15°.").classes("vmi-caption")
         with ui.element("div").classes("grid grid-cols-1 md:grid-cols-2 gap-4 w-full"):
             for index in sorted(angular_by_peak, key=lambda i: peaks[i]["center"]):
@@ -255,14 +276,21 @@ def show_peak_plots(yields, yield_names, beta_by_peak, peaks, unit, percentile_l
     def redraw_polar():
         selected = width.value if width is not None else 0
         bins = direct_bins.get(selected, {}) if direct_bins else {}
+        normalized = joint is not None and scale.value == "angular_normalized"
+        curves = joint[scale.value] if joint else angular_by_peak
+        comparison = joint["window_normalized" if normalized else "window"] if joint and overlay.value else {}
         for index, polar_chart in polar_charts.items():
             polar_chart.update_figure(plot_data(angular_figure(
-                angular_by_peak[index], percentile_label=percentile_label,
+                curves[index], percentile_label=percentile_label, normalized=normalized,
+                reference=comparison.get(index, ()),
                 show_percentiles=bootstrap and display.value == "percentile",
                 direct=bins.get(index, ()), bin_width=selected)))
 
     if width is not None:
         width.on_value_change(lambda _: redraw_polar())
+    if joint:
+        scale.on_value_change(lambda _: redraw_polar())
+        overlay.on_value_change(lambda _: redraw_polar())
     if bootstrap:
         display.on_value_change(lambda event: redraw(event.value == "percentile"))
-    redraw(bootstrap)
+    redraw(bootstrap and not joint)

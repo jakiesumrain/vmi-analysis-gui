@@ -209,6 +209,9 @@ def show_shot_results(jobs, job, result_key, chart):
         path = checked_path(job.extra[result_key])
         with jobs.preview_read_access([path]):
             meta, arrays = load_plot_data(path)
+        if "joint" in meta:
+            from .pes_joint_results import show_joint
+            return show_joint(meta, arrays, chart, plot_options)
         spectrum, yields, beta, window_beta, angular, direct = _result_rows(meta, arrays)
     except (OSError, RuntimeError, KeyError, ValueError) as exc:
         ui.label(f"Could not open the shot-bootstrap result. {exc}").classes("text-negative")

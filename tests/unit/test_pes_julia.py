@@ -569,6 +569,11 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
             self.assertEqual(errors.cmd[errors.cmd.index("--quadrants") + 1], "ur,lr")
+        joint, review = registry.prepare(jobs, panel.ERROR_OPERATION, dict(params, method="joint", order_limits="4"))
+        self.assertIn(panel.JOINT_RESULT, joint.extra)
+        self.assertEqual(review["method"], "joint")
+        self.assertEqual(json.loads(joint.cmd[joint.cmd.index("--joint") + 1])["region"], [4, 16])
+        self.assertEqual(joint.extra["panel_form"]["order_limits"], "4")
         diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
                                                {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99,
                                                 "basis": str(alternate_basis)})

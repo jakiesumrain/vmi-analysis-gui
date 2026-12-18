@@ -103,7 +103,38 @@ function slice_counts(image, path, geometry, options, windows, plan_path)
     return (; windows=summaries, legendre_orders=basis.l)
 end
 
-function slice_shots(source, settings, windows, plan_path; replicates, confidence, block_length, rng, window_batch)
+# Project the *signed* radial coefficients before division by I0. The inverse is
+# linear, so summing per-shot projections gives the inversion of each resample.
+function component_draws(path, fit, projected, resample, windows, region, max_order)
+    shots = PBASEX.ShotUncertainties
+    selected = findall(l -> iseven(l) && l <= max_order, fit.orders)
+    energy_rows = findall(e -> region[1] <= e <= region[2], fit.energy)
+    length(selected) >= 2 && length(energy_rows) >= 3 ||
+        throw(ArgumentError("Select a wider fit range and a basis with nonzero even orders."))
+    nl = length(fit.orders)
+    coords = shots.shot_window_coordinates(fit, windows, nl)
+    totals = coords' * projected'
+    reference = hcat(sum(totals; dims=2), resample(totals))
+    samples = zeros(length(energy_rows), length(selected), size(reference,2))
+    for (i,j) in enumerate(selected)
+        rows = (j-1)*fit.nk+1:j*fit.nk
+        response = (fit.radial[:,energy_rows]' * fit.V[rows,:]) .* fit.h'
+        spectra = response * projected'
+        samples[:,i,1] .= vec(sum(spectra; dims=2))
+        samples[:,i,2:end] .= resample(spectra)
+    end
+    shots.h5open(path, "w") do out
+        out["energy"] = fit.energy[energy_rows]
+        out["orders"] = fit.orders[selected]
+        out["samples"] = samples
+        out["shots"] = size(projected,1)
+        out["reference"] = reshape(reference, nl, length(windows), :)
+        out["reference_orders"] = fit.orders
+    end
+end
+
+function slice_shots(source, settings, windows, plan_path; replicates, confidence, block_length, rng, window_batch,
+                     components=nothing)
     shots = PBASEX.ShotUncertainties
     _, filter, turns = shots.shot_analysis_settings(windows, settings.alpha, settings.reg,
         get(settings, :quadrant_filter, [1,1,1,1]), settings.rotation, nothing)
@@ -120,6 +151,10 @@ function slice_shots(source, settings, windows, plan_path; replicates, confidenc
             columns = max(1, (64*1024^2) ÷ (8*fit.pixels))
             projected = shots.project_shot_coordinates(fit.U, columns, file, layout, ids, index,
                                                        weights, fit.lookup, fit.fraction, 65536)
+            if !isnothing(components)
+                return component_draws(components.path, fit, projected, resample, windows,
+                                       components.region, components.max_order)
+            end
             grid = shots.angular_grid(collect(0.0:180.0), fit.orders, Float64)
             nl = length(fit.orders)
             summaries = NamedTuple[]

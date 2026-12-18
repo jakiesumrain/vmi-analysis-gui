@@ -16,6 +16,7 @@ from nicegui import ui
 from plotly.subplots import make_subplots
 
 from vmi_analysis.centroiding.plot_data import load_plot_data
+from vmi_analysis import pes_joint
 from vmi_analysis.pes import (ABEL_METHODS, BASELINE_PARAMETERS, BETA_ORDERS,
                               QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry, PeakGuess, anisotropy_values,
                               average_anisotropy, default_uniform_bin_width, evaluate_fit_for_plot,
@@ -35,6 +36,7 @@ from .common import (GENERATED, REPO_ROOT, JobView, action_bar, adopt_agent_form
 from .pes_result_display import add_fit_overlay, display_number, result_table, spectrum_density_title, spectrum_density_units
 from .pes_shot_results import (checkpoint_archive_peaks, load_checkpoint_fits, read_checkpoint_fit,
                                save_checkpoint_fit, show_shot_results)
+from .pes_joint_results import joint_fields, fit_domain
 from .picker import LocalFilePicker
 
 JOB_NAME = "PES"
@@ -205,9 +207,15 @@ def checkpoint_spectrum_job(checkpoint, rotation, **settings):
 
 
 def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, seed=DEFAULT_SEED,
-                       confidence=DEFAULT_CONFIDENCE, block_length=1):
+                       confidence=DEFAULT_CONFIDENCE, block_length=1, method="window", region=None, baseline="Linear",
+                       max_order=10, order_limits="", weighting="covariance"):
     settings = bootstrap_settings(replicates, seed, confidence, block_length)
-    peaks = peak_windows(peaks)
+    if method not in pes_joint.METHODS:
+        raise ValueError("Choose a peak analysis method.")
+    windows = peak_windows(peaks)
+    joint = (pes_joint.joint_model(peaks, region, baseline, max_order, order_limits, weighting)
+             if method == "joint" else None)
+    peaks = windows
     if parent.status != "done" or not parent.extra.get("checkpoint"):
         raise ValueError("Generate the pooled spectrum from a corrected checkpoint first.")
     pooled = checked_path(parent.extra["pes_spectra"])
@@ -218,6 +226,8 @@ def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, se
         raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
     if settings["block_length"] > meta["shots"]:
         raise ValueError("Block length cannot exceed the number of shots.")
+    if joint and (not meta["beta_order"] or settings["block_length"] == meta["shots"]):
+        raise ValueError("Enable β and choose a block shorter than the shot sequence for simultaneous fitting.")
     energy = arrays["x_0"]
     if any(low < energy[0] or high > energy[-1] for low, high in (peak["window"] for peak in peaks)):
         raise ValueError("Every peak window must lie inside the native spectrum.")
@@ -225,6 +235,10 @@ def shot_bootstrap_job(jobs, parent, peaks, *, replicates=DEFAULT_REPLICATES, se
            "--peaks", json.dumps(peaks, ensure_ascii=True)]
     for key, value in settings.items():
         cmd.extend(("--" + key.replace("_", "-"), str(value)))
+    if joint:
+        cmd.extend(("--joint", json.dumps(joint, allow_nan=False)))
+        settings.update(max_order=max_order, order_limits=order_limits, weighting=weighting)
+    settings["method"] = method
     job = Job(SHOTS_JOB_NAME, cmd=cmd, cwd=parent.cwd, reads=[str(checkpoint), str(pooled)])
     output = generated_dir(GENERATED) / f"pes-pyabel-shots-{job.id}.npz"
     job.cmd.extend(("--output", str(output)))
@@ -327,10 +341,11 @@ def _prepare_spectra(jobs, params):
 
 def _prepare_shot_bootstrap(jobs, params):
     parent = require_completed_job(jobs, params.get("spectrum_job_id"), name=JOB_NAME)
-    settings = {key: params[key] for key in ("replicates", "confidence", "block_length", "seed") if key in params}
+    keys = ("replicates", "confidence", "block_length", "seed", "region", "baseline", *pes_joint.PARAMETERS)
+    settings = {key: params[key] for key in keys if key in params}
     job = shot_bootstrap_job(jobs, parent, params.get("peaks", []), **settings)
     return job, {"Corrected checkpoint": job.extra["checkpoint"], "Pooled spectrum job": parent.id,
-                 "Fixed peak windows": job.extra["peak_windows"], **job.extra["panel_form"]}
+                 "Peak windows": job.extra["peak_windows"], **settings, **job.extra["panel_form"]}
 
 
 def _measure_uniform_bin(jobs, job, parameters):
@@ -418,8 +433,11 @@ def agent_operations():
     }
     shots = {
         "panel": JOB_NAME, "manual": "PyAbel shot bootstrap",
-        "summary": "Bootstrap the PyAbel spectrum and fixed-window yields, β and angular distributions from corrected shots.",
+        "summary": "Bootstrap PyAbel FWHM windows or jointly refit Legendre spectra in every shot draw.",
         "parameters": {
+            **pes_joint.PARAMETERS,
+            "region": {"type": "pair of numbers", "description": "Required fit range for joint analysis."},
+            "baseline": {"type": "string", "choices": list(BASELINE_PARAMETERS), "default": "Linear"},
             "spectrum_job_id": {"type": "job ID", "description": "Completed PyAbel spectrum job from a corrected checkpoint."},
             "peaks": {"type": "list of objects", "description": "Optional peaks with center, window [lower, upper], "
                       "and name in the completed spectrum's units."},
@@ -1389,10 +1407,15 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
             if state["fit_busy"]:
                 raise ValueError("Wait for the current fit to finish.")
             peaks = fitted[0][-1] if fitted else []
+            settings = {key: field.value for key, field in shot_fields.items()}
             if (fit_file.value or "").strip() and (path := fit_file_path()).exists():
                 with jobs.preview_read_access([path]):
-                    peaks = checkpoint_archive_peaks(read_checkpoint_fit(path, context=state["fit_context"]))
-            settings = {key: field.value for key, field in shot_fields.items()}
+                    archive = read_checkpoint_fit(path, context=state["fit_context"])
+                    peaks = checkpoint_archive_peaks(archive)
+                    if settings["method"] == "joint":
+                        settings.update(fit_domain(archive["fits"]))
+            elif fitted and settings["method"] == "joint":
+                settings.update(region=[fitted[0][0][0], fitted[0][0][-1]], baseline=fitted[1])
             shots_view.attach(jobs.submit(shot_bootstrap_job(jobs, parent, peaks, **settings)))
         except (OSError, ValueError, KeyError, ResourceBusyError) as exc:
             ui.notify(str(exc), type="warning")
@@ -1423,10 +1446,12 @@ def build(jobs: JobManager, *, ask_agent=None, status_slot=None) -> None:
                          results_builder=lambda job: show_shot_results(jobs, job, SHOTS_RESULT, _scientific_plot))
     with theme.panel_card() as shots_card:
         theme.form_section("Shot-bootstrap uncertainties")
-        ui.label("Uses all FWHM windows in the selected fit results file. Without a saved file, it uses the current fit. "
+        ui.label("Uses peaks from the selected fit results file or the current fit. "
                  "Each draw reruns the current spectrum’s PyAbel inversion.").classes("vmi-subtitle")
+        methods = joint_fields("pes.shots")
         with field_grid():
             shot_fields = {
+                **methods,
                 "replicates": persist(num_input("Replicates", DEFAULT_REPLICATES, step=1), "pes.shots.replicates"),
                 "confidence": persist(num_input("Confidence level", DEFAULT_CONFIDENCE, step="any"), "pes.shots.confidence"),
                 "block_length": persist(num_input("Block length (shots)", 1, step=1), "pes.shots.block_length"),

@@ -281,7 +281,43 @@ def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, sym
     return shot_ids[shot_positions], yields
 
 
-def bootstrap(path, output, pooled, peaks, settings):
+def _joint_bootstrap(output, meta, arrays, image, pairs, geometry, model, settings):
+    from .pes_joint import joint_model, save_joint, window_curves
+
+    model = joint_model(**model)
+    if not meta["beta_order"]:
+        raise ValueError("Enable β extraction before simultaneous fitting.")
+    peaks = model["peaks"]
+    x = arrays["beta_x_0"]
+    low, high = model["region"]
+    keep = (x >= low) & (x <= high)
+    all_orders = np.arange(0, meta["beta_order"]+1, 2)
+    orders = all_orders[all_orders <= model["max_order"]]
+    count = settings["replicates"]
+    data = np.empty((count+1, len(orders), int(keep.sum())))
+    reference = np.empty((count+1, len(peaks), len(all_orders)))
+    rng = np.random.default_rng(settings["seed"])
+    for i in tqdm(range(count+1), desc="PyAbel component spectra"):
+        if i == 0:
+            energy, intensity, moments = arrays["x_0"], arrays["y_0"], arrays["moments_0"]
+        else:
+            weights = shot_multiplicities(rng, meta["shots"], settings["block_length"])
+            _, energy, intensity, _, (grid, moments) = _analyze(
+                resampled_image(image, pairs, weights), geometry, meta)
+            if not np.array_equal(grid, x):
+                raise ValueError("The PyAbel grid changed during the bootstrap.")
+        data[i] = moments[:len(orders), keep]
+        # The existing window estimator integrates the speed spectrum for yield
+        # and takes ratios of integrated harmonics for the angular terms.
+        values = observables(energy, intensity, (x, moments), peaks)
+        reference[i, :, 0] = values[len(energy):len(energy)+len(peaks)]
+        beta = values[-len(peaks)*(len(all_orders)-1):].reshape(len(peaks), -1)
+        reference[i, :, 1:] = beta * reference[i, :, :1]
+    save_joint(output, dict(meta, engine="PyAbel"), model, settings, x[keep], orders, data,
+               window_curves(reference, all_orders))
+
+
+def bootstrap(path, output, pooled, peaks, settings, *, joint=None):
     meta, arrays = load_plot_data(pooled)
     if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
         raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
@@ -298,6 +334,12 @@ def bootstrap(path, output, pooled, peaks, settings):
         energy, intensity = arrays["x_0"], arrays["y_0"]
         if any(low < energy[0] or high > energy[-1] for low, high in (peak["window"] for peak in peaks)):
             raise ValueError("Every peak window must lie inside the native spectrum.")
+        if joint:
+            if settings["block_length"] >= nshots:
+                raise ValueError("Choose a bootstrap block shorter than the shot sequence.")
+            if peak_windows(joint["peaks"]) != peaks:
+                raise ValueError("Component seeds do not match the peak windows.")
+            return _joint_bootstrap(output, meta, arrays, image, pairs, geometry, joint, settings)
         angular = (arrays["beta_x_0"], arrays["moments_0"]) if meta["beta_order"] else None
         central = observables(energy, intensity, angular, peaks)
         sectors = None
@@ -340,6 +382,7 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pooled", type=Path, help="Run bootstrap using this pooled spectrum bundle")
     parser.add_argument("--peaks", type=json.loads, default=[])
+    parser.add_argument("--joint", type=json.loads, help="Shared Legendre fit model as JSON")
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--confidence", type=float, default=DEFAULT_CONFIDENCE)
@@ -357,7 +400,9 @@ def main(argv=None):
             raise ValueError("Choose a distinct .npz output file.")
         if args.pooled:
             settings = bootstrap_settings(args.replicates, args.seed, args.confidence, args.block_length)
-            bootstrap(args.checkpoint, args.output, args.pooled, peak_windows(args.peaks), settings)
+            bootstrap(args.checkpoint, args.output, args.pooled, peak_windows(args.peaks), settings, joint=args.joint)
+        elif args.joint:
+            raise ValueError("Simultaneous fitting requires a pooled checkpoint spectrum.")
         else:
             if args.alpha is not None and (not np.isfinite(args.alpha) or args.alpha <= 0):
                 raise ValueError("Alpha must be finite and positive.")

@@ -133,7 +133,11 @@ function main(args)
         flush(stdout)
         sampling = (; replicates=parse(Int, args[10]), confidence=parse(Float64, args[11]),
                      block_length=parse(Int, args[12]), rng=Xoshiro(parse(Int, args[13])), window_batch)
-        if direct
+        if kind == "components"
+            components = (; path=output, region=parse.(Float64, args[18:19]), max_order=parse(Int, args[20]))
+            slice_shots(source, settings, windows, plan; sampling..., components)
+            return
+        elseif direct
             slice_shots(source, settings, windows, plan; sampling...)
         else
             pbasex_shots(source; settings..., angular..., windows, sampling..., project_shots=true)
