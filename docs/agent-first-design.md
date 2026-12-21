@@ -15,6 +15,8 @@ VMI Analysis is a scientific workbench for electron and ion velocity-map imaging
 
 The table describes the registered actions in the current application. The Agent can discover their inputs through `vmi_panel describe`. A registration covers the listed action. Each panel may have additional manual controls.
 
+For [simultaneous PES fits](manual.pdf#nameddest=subsubsection.5.9.3), specify `max_order` and `order_limits` separately. The first selects the available even components up to the requested order. The second takes a comma-separated list of even limits, one per peak in increasing energy order. An empty string lets each peak use all selected orders. Check the energy fit centers and any selected fit file before retrying an ambiguous fit.
+
 | Panel | Operation ID | Agent capability |
 | --- | --- | --- |
 | GMD Map | `gmd_map` | Prepare the timestamp-based GMD map. |
@@ -25,8 +27,8 @@ The table describes the registered actions in the current application. The Agent
 | Binning | `binning` | Prepare GMD-weighted binning. |
 | Trig Calibration | `trig_calibration_fit` | Review and fit a selected ring from the panel's **Ask Agent** control. Inspect the fit before choosing **Accept ring** in the panel. |
 | Circularize | `circularize`, `circularize_checkpoint` | Correct an image, or export measured or circularized centroids with a shot roster and an integer histogram. |
-| PES (PyAbel) | `pes`, `pes_fit`, `pes_shot_bootstrap` | Generate spectra and anisotropy from VMI images or a corrected checkpoint. Measure a uniform-grid bin, review a peak fit from **Ask Agent**, or bootstrap a completed checkpoint spectrum and optional fixed peak windows. |
-| PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks, estimate yield and β errors, and check how those errors change with the shot-bootstrap block length. Uncertainties and diagnostics inherit the fit's quadrant selection. Shared pBASEX uses the administrator's prepared Julia environment. |
+| PES (PyAbel) | `pes`, `pes_fit`, `pes_shot_bootstrap` | Generate spectra and anisotropy from VMI images or a corrected checkpoint. Measure a uniform-grid bin, review a peak fit from **Ask Agent**, or bootstrap a completed checkpoint spectrum. With β enabled, use fixed windows with direct slice bins or supply peaks and a region for `method=joint` to refit shared shapes and independent Legendre backgrounds on each draw. Set `nonnegative=true` to constrain each fitted peak's angular intensity on a 0.25° grid. |
+| PES → PBASEX | `pes_julia`, `pes_julia_fit`, `pes_julia_uncertainties`, `pes_julia_block_length` | Generate a native spectrum from selected detector quadrants, fit peaks and estimate yield, β and angular errors. Use fixed windows with direct slice bins, or choose `mode=shots` and `method=joint` to bootstrap simultaneous component fits from the saved or current fit. Set `nonnegative=true` to constrain each fitted peak's angular intensity on a 0.25° grid. Block-length diagnostics use fixed windows. Both methods inherit the fit's detector quadrants. Shared pBASEX uses the administrator's prepared Julia environment. |
 | TPX3 Dump | `tpx3_dump`, `tpx3_timewalk`, `tpx3_timewalk_calibration` | Prepare a LUNA dump, correct a dump or collection, or build or extend a master timewalk calibration from ordered recordings and optionally correct a separate target. |
 | TPX3 Dump (tune ion clustering) | `ion_clustering_sweep`, `ion_clustering_diagnostics` | Review a raw TOF gate and flash sample, run LUNA at several gaps, score pair replays, and compare paired-shot yield. Each diagnostic plot appears in its Agent workflow card. |
 | Ion TOF | `ion_tof`, `ion_tof_gate`, `ion_tof_fit` | Prepare spectra, GMD2 gating with optional per-shot weighting, and Gaussian fits. Inspect linked completed spectra and saved fits through registered measurements. |

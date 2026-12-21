@@ -22,9 +22,35 @@ from vmi_analysis.gui.panels.pes_shot_results import (
     save_checkpoint_fit, show_shot_results,
 )
 from vmi_analysis.pes import Geometry, PeakGuess, _analyze_image, fit_peaks, integrate_spectral_bins, main as image_main
+from vmi_analysis.pes_slice import BIN_WIDTHS, slice_sectors, summarize_sectors
 from vmi_analysis.pes_shots import (
     bootstrap_settings, index_checkpoint, main, observables, peak_windows, shot_multiplicities, shot_window_yields,
 )
+
+
+class SliceTests(unittest.TestCase):
+    def test_sector_volume_and_vertical_direction(self):
+        y, x = np.indices((51, 61))
+        # Exact bilinear field. Left/right asymmetry cancels, top/bottom survives.
+        image = 30. + (25 - y) + (x - 30)
+        sectors = slice_sectors(image, [[1., 4.]], .25, 2)
+        data = summarize_sectors(np.stack([sectors, sectors * .5, sectors * 1.5]), .80)
+        for width in BIN_WIDTHS:
+            mask = data["direct_width_deg"] == width
+            mu = np.cos(np.deg2rad(np.arange(0, 181, width)))
+            expected = 30 * (8**3 - 4**3) / 3 + (8**4 - 4**4) / 4 * (mu[1:] + mu[:-1]) / 2
+            np.testing.assert_allclose(data["direct_estimate"][0, mask], expected, rtol=.001)
+            np.testing.assert_allclose(data["direct_se"][0, mask], expected / np.sqrt(2), rtol=.001)
+            np.testing.assert_allclose(data["direct_ci_lower"][0, mask], expected * .6, rtol=.001)
+            np.testing.assert_allclose(data["direct_ci_upper"][0, mask], expected * 1.4, rtol=.001)
+
+    def test_anticorrelated_subbins_cancel_before_uncertainty(self):
+        base = slice_sectors(np.ones((31, 31)), [[4, 9]], None, 1)
+        noise = np.tile([1., -1.], (1, 90))
+        result = summarize_sectors(np.stack([base, base + noise, base - noise]), .95)
+        mask = result["direct_width_deg"] == 10
+        np.testing.assert_allclose(result["direct_estimate"][0, mask], 19 / 3)
+        np.testing.assert_allclose(result["direct_se"][0, mask], 0, atol=1e-10)
 
 
 class PyAbelBootstrapTests(unittest.TestCase):
@@ -84,6 +110,20 @@ class PyAbelBootstrapTests(unittest.TestCase):
         for name, expected_array in arrays.items():
             np.testing.assert_array_equal(actual[name], expected_array)
 
+    def test_joint_legendre_refits_the_checkpoint(self):
+        from vmi_analysis.pes_joint import joint_model
+        model = joint_model(self.peaks, [.1, 20], "Constant", max_order=2, nonnegative=True)
+        target = self.root / "joint.npz"
+        main([str(self.checkpoint), "--pooled", str(self.pooled), "--peaks", json.dumps(self.peaks),
+              "--joint", json.dumps(model), "--replicates", "12", "--output", str(target)])
+        meta, data = load_plot_data(target)
+        self.assertEqual(meta["engine"], "PyAbel")
+        self.assertTrue(meta["joint"]["nonnegative"])
+        self.assertFalse(any(meta["diagnostics"]["negative"]))
+        self.assertEqual(data["area_draws"].shape, (13, 1, 2))
+        self.assertEqual(data["observed"].shape[0], 2)
+        self.assertEqual(data["angular"].shape, (5, 1, 181))
+
     def test_shot_yields_keep_empty_shots_and_add_up_to_the_pooled_spectrum(self):
         windows = [(0., 2.), (1.5, 4.), (4., 8.)]
         options = dict(rotation=90, alpha=.4, method="three_point", quadrants=("ur", "ll"), symmetry_axis="both")
@@ -136,6 +176,15 @@ class PyAbelBootstrapTests(unittest.TestCase):
                 central = _analyze_image(self.histogram(range(5)), self.geometry, 0.4, "three_point", 2,
                                          use_quadrants=(True, False, True, False), symmetry_axis=(0, 1))
                 np.testing.assert_allclose(result["estimate"], self.measure(*central[1:3], central[4]), atol=1e-13)
+                # Evaluate each draw's own window yield and beta together at 0, 90 and 180 degrees.
+                def density(row):
+                    return row[len(result["energy"])] * (1 + row[-1] * np.array([1, -.5, 1])) / (4 * np.pi)
+
+                polar = np.array([density(row) for row in samples])
+                np.testing.assert_allclose(result["angular_estimate"][0, ::90], density(result["estimate"]))
+                np.testing.assert_allclose(result["angular_se"][0, ::90], np.nanstd(polar, axis=0, ddof=1))
+                np.testing.assert_allclose(result["angular_ci_lower"][0, ::90], np.nanquantile(polar, .1, axis=0))
+                np.testing.assert_allclose(result["angular_ci_upper"][0, ::90], np.nanquantile(polar, .9, axis=0))
                 for index, column in enumerate(np.asarray(samples).T):
                     valid = column[np.isfinite(column)]
                     self.assertEqual(result["valid_replicates"][index], len(valid))
@@ -167,6 +216,7 @@ class PyAbelBootstrapTests(unittest.TestCase):
         self.assertEqual(result["valid_replicates"][-1], 0)
         for key in ("estimate", "se", "ci_lower", "ci_upper"):
             self.assertTrue(np.isnan(result[key][-1]))
+            self.assertTrue(np.isnan(result["angular_" + key]).all())
         angular = (np.arange(1., 5.), np.array([[0., 0., 0., 0.], [1., 1., 1., 1.]]))
         result = observables(angular[0], np.ones(4), angular, [{"window": [1., 3.]}])
         self.assertTrue(np.isnan(result[-1]))
@@ -188,6 +238,7 @@ class PyAbelBootstrapTests(unittest.TestCase):
         for key in ("estimate", "se", "ci_lower", "ci_upper"):
             np.testing.assert_allclose(scaled[key][:n], original[key][:n] / 2)
             np.testing.assert_allclose(scaled[key][n:], original[key][n:])
+            np.testing.assert_allclose(scaled["direct_" + key], original["direct_" + key])
         np.testing.assert_array_equal(scaled["valid_replicates"], original["valid_replicates"])
 
     def test_agent_builders_use_the_same_reserved_subprocesses(self):
@@ -205,6 +256,14 @@ class PyAbelBootstrapTests(unittest.TestCase):
                 manager, {"spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 3})
         self.assertEqual(job.reads, [str(self.checkpoint), str(self.pooled)])
         self.assertEqual(job.writes, [job.extra[panel.SHOTS_RESULT]])
+        with patch.object(panel, "generated_dir", return_value=self.root):
+            fit, _ = panel._prepare_shot_bootstrap(manager, {
+                "spectrum_job_id": parent.id, "peaks": self.peaks, "replicates": 12, "method": "joint",
+                "region": [.1, 20], "baseline": "Constant", "max_order": 2, "nonnegative": True})
+        self.assertEqual(fit.extra["panel_form"]["method"], "joint")
+        self.assertTrue(fit.extra["panel_form"]["nonnegative"])
+        self.assertTrue(json.loads(fit.cmd[fit.cmd.index("--joint") + 1])["nonnegative"])
+        self.assertEqual(json.loads(fit.cmd[fit.cmd.index("--joint") + 1])["max_order"], 2)
         subprocess.run(job.cmd, cwd=self.root, check=True, capture_output=True, timeout=30)
         self.assertTrue(Path(job.extra[panel.SHOTS_RESULT]).is_file())
         with self.assertRaisesRegex(ValueError, "cannot exceed"):
@@ -243,7 +302,7 @@ class PyAbelBootstrapTests(unittest.TestCase):
         client = Client(ui.page("/_test_pyabel_shot_result"))
         self.addCleanup(client.delete)
         job = panel.Job(panel.SHOTS_JOB_NAME, status="done", extra={panel.SHOTS_RESULT: str(output)})
-        charts = [Mock() for _ in range(4)]
+        charts = [Mock() for _ in range(5)]
         create_chart = Mock(side_effect=charts)
         with client:
             show_shot_results(JobManager(), job, panel.SHOTS_RESULT, create_chart)
@@ -255,19 +314,37 @@ class PyAbelBootstrapTests(unittest.TestCase):
             section = next(element for element in client.elements.values()
                            if isinstance(element, ui.expansion) and element.text == "Pointwise uncertainties")
             self.assertFalse(section.value)
-            self.assertEqual(create_chart.call_count, 2)
+            self.assertEqual(create_chart.call_count, 3)
+            polar = charts[2].update_figure.call_args.args[0]
+            self.assertEqual(polar["layout"]["polar"]["angularaxis"]["rotation"], 90)
+            curve = next(t for t in polar["data"] if "hovertemplate" in t)
+            self.assertEqual(curve["type"], "scatterpolar")
+            self.assertEqual(list(curve["theta"]), list(range(361)))
+            self.assertIn("80% bootstrap percentile interval", curve["hovertemplate"])
+            width = next(element for element in client.elements.values()
+                         if isinstance(element, ui.select) and 10 in element.options)
+            self.assertEqual(width.value, 10)
+            direct = polar["data"][-1]
+            self.assertEqual(direct["name"], "Direct slice")
+            self.assertEqual(list(direct["theta"]), list(range(5, 360, 10)))
+            self.assertIn("80% bootstrap percentile interval", direct["hovertemplate"])
+            width.value = 5
+            self.assertEqual(len(charts[2].update_figure.call_args.args[0]["data"][-1]["theta"]), 72)
+            width.value = 0
+            self.assertFalse(any(t.get("name") == "Direct slice"
+                                 for t in charts[2].update_figure.call_args.args[0]["data"]))
             section.open()
             self.assertIn("80% pointwise percentile interval",
-                          charts[2].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
-            self.assertEqual(charts[2].update_figure.call_args.args[0]["layout"]["yaxis"]["title"]["text"],
+                          charts[3].update_figure.call_args.args[0]["data"][-1]["hovertemplate"])
+            self.assertEqual(charts[3].update_figure.call_args.args[0]["layout"]["yaxis"]["title"]["text"],
                              "dN/dE (electrons/eV)")
             self.assertEqual(charts[0].update_figure.call_args.args[0]["layout"]["yaxis"]["title"]["text"],
                              "Integrated yield (electrons)")
-            self.assertEqual(charts[3].update_figure.call_args.args[0]["layout"]["title"]["text"],
+            self.assertEqual(charts[4].update_figure.call_args.args[0]["layout"]["title"]["text"],
                              "Angular anisotropy uncertainty")
             section.close()
             section.open()
-            self.assertEqual(create_chart.call_count, 4)
+            self.assertEqual(create_chart.call_count, 5)
             selector.value = "se"
             self.assertIn("error_y", charts[0].update_figure.call_args.args[0]["data"][0])
 
@@ -408,9 +485,14 @@ class PyAbelBootstrapTests(unittest.TestCase):
                                 if isinstance(element, ui.button)))
             with patch.object(ui.download, "content") as download:
                 callbacks["Download uncertainty CSV"]()
-            csv_units = {row["quantity"]: row["value_unit"]
-                         for row in csv.DictReader(io.StringIO(download.call_args.args[0]))}
-            self.assertEqual(csv_units, {"beta": "dimensionless", "yield": "electrons", "spectrum": "electrons/eV"})
+            rows = list(csv.DictReader(io.StringIO(download.call_args.args[0])))
+            direct = [row for row in rows if row["kind"] == "direct"]
+            self.assertEqual({int(row["bin_width_deg"]) for row in direct}, set(BIN_WIDTHS))
+            self.assertEqual(sum(row["bin_width_deg"] == "10" for row in direct), 2 * 18)
+            self.assertTrue(all(row["x_unit"] == "degrees" and row["se"] for row in direct))
+            csv_units = {row["quantity"]: row["value_unit"] for row in rows}
+            self.assertEqual(csv_units, {"beta": "dimensionless", "yield": "electrons", "spectrum": "electrons/eV",
+                                         "dN_dOmega": "electrons/sr"})
             saved = Path(store["pes.checkpoint_fit_file"])
             path_field = next(element for element in client.elements.values()
                               if getattr(element, "label", None) == "Fit results file (.json)")

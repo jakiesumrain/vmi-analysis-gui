@@ -3,6 +3,7 @@
 import csv
 from html import escape
 import io
+from itertools import chain
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -143,7 +144,22 @@ def _result_rows(meta, arrays):
     beta = {order: [row("point", "beta", x, order=order) for x in arrays["beta_energy"]] for order in orders}
     window_beta = [[row("window", "beta", peak["center"], order=order, peak=peak["peak"], peak_name=peak["name"],
                         lower=peak["window"][0], upper=peak["window"][1]) for order in orders] for peak in peaks]
-    return spectrum, yields, beta, window_beta
+    angular, direct = {}, {}
+    for kind, grid in (("angular", "angles_deg"), ("direct", "direct_angles_deg")):
+        if grid not in arrays:
+            continue
+        for index, peak in enumerate(peaks):
+            for column, angle in enumerate(arrays[grid]):
+                width = int(arrays["direct_width_deg"][column]) if kind == "direct" else ""
+                target = direct.setdefault(width, {}) if width else angular
+                target.setdefault(index, []).append(dict(
+                    kind=kind, quantity="dN_dOmega", order="", peak=peak["peak"], peak_name=peak["name"],
+                    x=angle, lower=peak["window"][0], upper=peak["window"][1], bin_width_deg=width,
+                    value=arrays[f"{kind}_estimate"][index, column], se=arrays[f"{kind}_se"][index, column],
+                    ci_lower=arrays[f"{kind}_ci_lower"][index, column],
+                    ci_upper=arrays[f"{kind}_ci_upper"][index, column],
+                    valid_replicates=arrays[f"{kind}_valid_replicates"][index, column]))
+    return spectrum, yields, beta, window_beta, angular, direct
 
 
 def _point(row, x):
@@ -193,7 +209,10 @@ def show_shot_results(jobs, job, result_key, chart):
         path = checked_path(job.extra[result_key])
         with jobs.preview_read_access([path]):
             meta, arrays = load_plot_data(path)
-        spectrum, yields, beta, window_beta = _result_rows(meta, arrays)
+        if "joint" in meta:
+            from .pes_joint_results import show_joint
+            return show_joint(meta, arrays, chart, plot_options)
+        spectrum, yields, beta, window_beta, angular, direct = _result_rows(meta, arrays)
     except (OSError, RuntimeError, KeyError, ValueError) as exc:
         ui.label(f"Could not open the shot-bootstrap result. {exc}").classes("text-negative")
         return
@@ -216,6 +235,10 @@ def show_shot_results(jobs, job, result_key, chart):
                         [escape(row["peak_name"] or f"Peak {row['peak']}") for row in yields],
                         {i: [_point(row, row["order"]) for row in rows] for i, rows in enumerate(window_beta) if rows},
                         meta["peaks"], unit, interval_label, chart=chart, plot_data=plot_options,
+                        angular_by_peak={i: [_point(row, row["x"]) for row in rows] for i, rows in angular.items()},
+                        direct_bins={width: {i: [_point(row, row["x"]) for row in rows] for i, rows in group.items()}
+                                     for width, group in direct.items()},
+                        slice_note="PyAbel averages both sides of the inverted slice about the polarization axis.",
                         yield_unit=f"Integrated yield ({yield_unit})")
         peak_rows = []
         for yield_row, beta_rows in zip(yields, window_beta, strict=True):
@@ -251,14 +274,16 @@ def show_shot_results(jobs, job, result_key, chart):
 
     def download():
         stream = io.StringIO(newline="")
-        writer = csv.DictWriter(stream, (*RESULT_COLUMNS, "x_unit", "value_unit"))
+        writer = csv.DictWriter(stream, (*RESULT_COLUMNS, "x_unit", "value_unit", "bin_width_deg"))
         writer.writeheader()
         windows = [row for group in zip(yields, window_beta, strict=True) for row in (group[0], *group[1])]
-        for row in (*windows, *spectrum, *(row for rows in beta.values() for row in rows)):
-            value_unit = {"spectrum": density_unit, "yield": yield_unit, "beta": "dimensionless"}[row["quantity"]]
+        units = {"spectrum": density_unit, "yield": yield_unit, "beta": "dimensionless", "dN_dOmega": "electrons/sr"}
+        bins = (row for group in direct.values() for rows in group.values() for row in rows)
+        for row in chain(windows, spectrum, *beta.values(), *angular.values(), bins):
+            x_unit = "degrees" if row["kind"] in ("angular", "direct") else unit
             values = {key: "" if isinstance(value, float) and not np.isfinite(value) else value
                       for key, value in row.items()}
-            writer.writerow(dict(values, x_unit=unit, value_unit=value_unit))
+            writer.writerow(dict(values, x_unit=x_unit, value_unit=units[row["quantity"]]))
         ui.download.content(stream.getvalue(), "pyabel-shot-uncertainties.csv", "text/csv")
 
     with ui.row().classes("gap-2"):

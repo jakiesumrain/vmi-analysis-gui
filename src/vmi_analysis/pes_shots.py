@@ -14,6 +14,7 @@ from .circularization.checkpoint import event_pixels
 from .imaging.abel_methods import quadrant_transform_options
 from .pes import (ABEL_METHODS, BETA_ORDERS, QUADRANT_ORDER, SPECTRUM_DENSITY_VERSION, SYMMETRY_AXES, Geometry,
                   _analyze_image, anisotropy_values, integrate_spectral_bins, parse_quadrants)
+from .pes_slice import slice_weights, summarize_sectors
 
 DEFAULT_REPLICATES = 1000
 DEFAULT_SEED = 42
@@ -179,10 +180,35 @@ def _summarize(samples, settings, beta_start):
     return result
 
 
-def _analyze(image, geometry, settings):
+def _angular_distributions(central, draws, settings, spectrum_size, peak_count, beta_order):
+    """Project paired window yields and β values before discarding the bootstrap draws."""
+    angles = np.arange(181)
+    basis = np.polynomial.legendre.legvander(np.cos(np.deg2rad(angles)), beta_order)[:, 2::2]
+    order_count = beta_order // 2
+    # observables() stores yields just after the spectrum and window β values last, by peak.
+    beta_start = len(central) - peak_count * order_count
+    estimate = np.empty((peak_count, len(angles)))
+    summary = np.empty((4, peak_count, len(angles)))
+    for peak in range(peak_count):
+        start = beta_start + peak * order_count
+        orders = slice(start, start + order_count)
+        yield_index = spectrum_size + peak
+        estimate[peak] = central[yield_index] * (1 + basis @ central[orders]) / (4 * np.pi)
+        yields = draws[:, yield_index][:, None]
+        betas = draws[:, orders]
+        # Bound memory independently of the number of windows and angular samples.
+        for part in _chunks(len(angles), 16):
+            density = yields * (1 + betas @ basis[part].T) / (4 * np.pi)
+            summary[:, peak, part] = _summarize(density, settings, beta_start=0)
+    return dict(angles_deg=angles, angular_estimate=estimate, angular_se=summary[0],
+                angular_ci_lower=summary[1], angular_ci_upper=summary[2],
+                angular_valid_replicates=summary[3].astype(np.int64))
+
+
+def _analyze(image, geometry, settings, *, return_slice=False):
     return _analyze_image(image, geometry, settings["alpha"], settings["abel_method"], settings["beta_order"],
                           use_quadrants=parse_quadrants(",".join(settings["quadrants"])),
-                          symmetry_axis=SYMMETRY_AXES[settings["symmetry_axis"]])
+                          symmetry_axis=SYMMETRY_AXES[settings["symmetry_axis"]], return_slice=return_slice)
 
 
 def pooled_spectrum(path, output, rotation, settings):
@@ -255,7 +281,43 @@ def shot_window_yields(path, windows, *, rotation, alpha, method, quadrants, sym
     return shot_ids[shot_positions], yields
 
 
-def bootstrap(path, output, pooled, peaks, settings):
+def _joint_bootstrap(output, meta, arrays, image, pairs, geometry, model, settings):
+    from .pes_joint import joint_model, save_joint, window_curves
+
+    model = joint_model(**model)
+    if not meta["beta_order"]:
+        raise ValueError("Enable β extraction before simultaneous fitting.")
+    peaks = model["peaks"]
+    x = arrays["beta_x_0"]
+    low, high = model["region"]
+    keep = (x >= low) & (x <= high)
+    all_orders = np.arange(0, meta["beta_order"]+1, 2)
+    orders = all_orders[all_orders <= model["max_order"]]
+    count = settings["replicates"]
+    data = np.empty((count+1, len(orders), int(keep.sum())))
+    reference = np.empty((count+1, len(peaks), len(all_orders)))
+    rng = np.random.default_rng(settings["seed"])
+    for i in tqdm(range(count+1), desc="PyAbel component spectra"):
+        if i == 0:
+            energy, intensity, moments = arrays["x_0"], arrays["y_0"], arrays["moments_0"]
+        else:
+            weights = shot_multiplicities(rng, meta["shots"], settings["block_length"])
+            _, energy, intensity, _, (grid, moments) = _analyze(
+                resampled_image(image, pairs, weights), geometry, meta)
+            if not np.array_equal(grid, x):
+                raise ValueError("The PyAbel grid changed during the bootstrap.")
+        data[i] = moments[:len(orders), keep]
+        # The existing window estimator integrates the speed spectrum for yield
+        # and takes ratios of integrated harmonics for the angular terms.
+        values = observables(energy, intensity, (x, moments), peaks)
+        reference[i, :, 0] = values[len(energy):len(energy)+len(peaks)]
+        beta = values[-len(peaks)*(len(all_orders)-1):].reshape(len(peaks), -1)
+        reference[i, :, 1:] = beta * reference[i, :, :1]
+    save_joint(output, dict(meta, engine="PyAbel"), model, settings, x[keep], orders, data,
+               window_curves(reference, all_orders))
+
+
+def bootstrap(path, output, pooled, peaks, settings, *, joint=None):
     meta, arrays = load_plot_data(pooled)
     if meta.get("density_version") != SPECTRUM_DENSITY_VERSION:
         raise ValueError("Generate a new pooled spectrum before running a density-based bootstrap.")
@@ -272,20 +334,43 @@ def bootstrap(path, output, pooled, peaks, settings):
         energy, intensity = arrays["x_0"], arrays["y_0"]
         if any(low < energy[0] or high > energy[-1] for low, high in (peak["window"] for peak in peaks)):
             raise ValueError("Every peak window must lie inside the native spectrum.")
+        if joint:
+            if settings["block_length"] >= nshots:
+                raise ValueError("Choose a bootstrap block shorter than the shot sequence.")
+            if peak_windows(joint["peaks"]) != peaks:
+                raise ValueError("Component seeds do not match the peak windows.")
+            return _joint_bootstrap(output, meta, arrays, image, pairs, geometry, joint, settings)
         angular = (arrays["beta_x_0"], arrays["moments_0"]) if meta["beta_order"] else None
         central = observables(energy, intensity, angular, peaks)
+        sectors = None
+        if angular is not None and peaks:
+            weights = [slice_weights(peak["window"], meta["alpha"], geometry.resolution) for peak in peaks]
+            sectors = cache.create_dataset("sectors", shape=(settings["replicates"] + 1, len(peaks), 180),
+                                           dtype="f8", chunks=(min(32, settings["replicates"]), 1, 180))
+            pooled_slice = _analyze(image, geometry, meta, return_slice=True)[-1]
+            sectors[0] = np.array([w.sample(pooled_slice) for w in weights])
+            del pooled_slice
         draws = cache.create_dataset("observables", shape=(settings["replicates"], len(central)), dtype="f8",
                                      chunks=(min(settings["replicates"], 32), min(len(central), 128)))
         rng = np.random.default_rng(settings["seed"])
         for draw in tqdm(range(settings["replicates"]), desc="PyAbel shot bootstrap"):
             multiplicities = shot_multiplicities(rng, nshots, settings["block_length"])
-            _, grid, values, _, moments = _analyze(resampled_image(image, pairs, multiplicities), geometry, meta)
+            sample = _analyze(resampled_image(image, pairs, multiplicities), geometry, meta,
+                              return_slice=sectors is not None)
+            _, grid, values, _, moments = sample[:5]
+            if sectors is not None:
+                sectors[draw + 1] = np.array([w.sample(sample[5]) for w in weights])
+            del sample
             if not np.array_equal(grid, energy) or (angular is not None and not np.array_equal(moments[0], angular[0])):
                 raise ValueError("The PyAbel grid changed during the bootstrap.")
             draws[draw] = observables(grid, values, moments, peaks)
         summary = _summarize(draws, settings, len(energy) + len(peaks))
+        distributions = {}
+        if sectors is not None:
+            distributions = _angular_distributions(central, draws, settings, len(energy), len(peaks), meta["beta_order"])
+            distributions.update(summarize_sectors(sectors, settings["confidence"]))
     data = dict(energy=energy, estimate=central, se=summary[0], ci_lower=summary[1], ci_upper=summary[2],
-                valid_replicates=summary[3].astype(np.int64))
+                valid_replicates=summary[3].astype(np.int64), **distributions)
     if angular is not None:
         data["beta_energy"] = angular[0]
     save_plot_data(output, dict(meta, bootstrap=settings, peaks=peaks, minimum_valid_beta_fraction=MIN_VALID_BETA), **data)
@@ -297,6 +382,7 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pooled", type=Path, help="Run bootstrap using this pooled spectrum bundle")
     parser.add_argument("--peaks", type=json.loads, default=[])
+    parser.add_argument("--joint", type=json.loads, help="Shared Legendre fit model as JSON")
     parser.add_argument("--replicates", type=int, default=DEFAULT_REPLICATES)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--confidence", type=float, default=DEFAULT_CONFIDENCE)
@@ -314,7 +400,9 @@ def main(argv=None):
             raise ValueError("Choose a distinct .npz output file.")
         if args.pooled:
             settings = bootstrap_settings(args.replicates, args.seed, args.confidence, args.block_length)
-            bootstrap(args.checkpoint, args.output, args.pooled, peak_windows(args.peaks), settings)
+            bootstrap(args.checkpoint, args.output, args.pooled, peak_windows(args.peaks), settings, joint=args.joint)
+        elif args.joint:
+            raise ValueError("Simultaneous fitting requires a pooled checkpoint spectrum.")
         else:
             if args.alpha is not None and (not np.isfinite(args.alpha) or args.alpha <= 0):
                 raise ValueError("Alpha must be finite and positive.")
