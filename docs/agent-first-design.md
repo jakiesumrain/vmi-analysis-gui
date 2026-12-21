@@ -15,7 +15,7 @@ VMI Analysis is a scientific workbench for electron and ion velocity-map imaging
 
 The table describes the registered actions in the current application. The Agent can discover their inputs through `vmi_panel describe`. A registration covers the listed action. Each panel may have additional manual controls.
 
-For [simultaneous PES fits](manual.pdf#nameddest=subsubsection.5.9.3), specify `max_order` and `order_limits` separately. For example, `max_order=10` and `order_limits="4,6,8"` retain the available even components through 10 and limit the three peaks in increasing energy order. An empty string lets each peak use all selected orders. Check the energy fit centers and any selected fit file before retrying an ambiguous fit.
+For [simultaneous PES fits](manual.pdf#nameddest=subsubsection.5.9.3), specify `max_order` and `order_limits` separately. The first selects the available even components up to the requested order. The second takes a comma-separated list of even limits, one per peak in increasing energy order. An empty string lets each peak use all selected orders. Check the energy fit centers and any selected fit file before retrying an ambiguous fit.
 
 | Panel | Operation ID | Agent capability |
 | --- | --- | --- |
