@@ -56,7 +56,7 @@ def extract_spectrum(image, geometry=Geometry(), alpha=None, *, method="hansenla
 
 
 def _analyze_image(image, geometry, alpha, method, beta_order,
-                   use_quadrants=(True, True, True, True), symmetry_axis=None):
+                   use_quadrants=(True, True, True, True), symmetry_axis=None, *, return_slice=False):
     if geometry.center is None:
         y, x = brightest_pixel(image)
     else:
@@ -96,7 +96,8 @@ def _analyze_image(image, geometry, alpha, method, beta_order,
     if not energy.size or not np.isfinite(energy).all() or not np.isfinite(intensity).all():
         raise ValueError("Abel inversion did not produce a finite spectrum.")
     angular = _angular_moments(inverted, int(radius_limit), beta_order, geometry.resolution, alpha) if beta_order else None
-    return q_detector, energy, intensity, (float(x), float(y)), angular
+    result = q_detector, energy, intensity, (float(x), float(y)), angular
+    return (*result, inverted) if return_slice else result
 
 
 def _angular_moments(image, rmax, order, resolution, alpha):

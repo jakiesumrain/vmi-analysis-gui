@@ -1,9 +1,10 @@
-# Adapter to the public PBASEX estimators. The Python launcher validates inputs
+# Adapter to the PBASEX estimators. The Python launcher validates inputs
 # and publishes the CSV only after this process returns successfully.
 using PBASEX
 using PBASEX.ImageProcessing: rotated_grid
 using Random: Xoshiro
 using Statistics: mean
+include("pes_julia_slice.jl")
 
 function write_block_diagnostics(source, output, settings, windows; replicates, confidence, seed, window_batch)
     isdefined(PBASEX, :pbasex_shot_yields) &&
@@ -44,8 +45,8 @@ function write_block_diagnostics(source, output, settings, windows; replicates, 
 end
 
 function csv_row(io, kind, quantity, low, high, coordinate, order, value, se;
-                 ci=("", ""), valid="", invalid="")
-    println(io, join((kind, quantity, low, high, coordinate, order, value, se, ci..., valid, invalid), ','))
+                 ci=("", ""), valid="", invalid="", bin_width="")
+    println(io, join((kind, quantity, low, high, coordinate, order, value, se, ci..., valid, invalid, bin_width), ','))
 end
 
 function write_windows(io, windows, orders; bootstrap=false)
@@ -64,6 +65,21 @@ function write_windows(io, windows, orders; bootstrap=false)
             ci = bootstrap ? w.beta_ci[j] : ("", "")
             csv_row(io, "window", "beta", low, high, center, order, w.betas[j], w.beta_se[j];
                     ci, diagnostics...)
+        end
+        if hasproperty(w, :angular)
+            angular = w.angular
+            for (i, angle) in enumerate(angular.angles)
+                ci = bootstrap ? angular.ci[i] : ("", "")
+                csv_row(io, "angular", "dN_dOmega", low, high, angle, "", angular.dN_dΩ[i], angular.se[i]; ci)
+            end
+        end
+        if hasproperty(w, :direct)
+            d = w.direct
+            for i in eachindex(d.centers)
+                ci = bootstrap ? d.ci[i] : ("", "")
+                csv_row(io, "direct", "dN_dOmega", low, high, d.centers[i], "", d.value[i], d.se[i];
+                        ci, bin_width=d.widths[i])
+            end
         end
     end
 end
@@ -88,6 +104,18 @@ function main(args)
     settings = (; basis, center, alpha=parse(Float64, alpha), reg=parse(Float64, reg),
                  rotation=parse(Int, rotation), quadrants...)
     kind = args[15]
+    # Older checkouts can still return the original yield and beta tables.
+    angular = (;)
+    plan = first(splitext(args[14])) * ".h5"
+    direct = false
+    if kind == "peaks"
+        if isdefined(PBASEX, :AngularDistributions)
+            direct = isfile(plan)
+            angular = (; angles=0:180)
+        else
+            @warn "Update PBASEX-Julia for angular distributions with uncertainties."
+        end
+    end
     windows = [Tuple(parse.(Float64, split(line))) for line in eachline(args[14])]
     analysis = if bootstrap
         hasmethod(pbasex_shots, Tuple{typeof(source)}, (:project_shots,)) ||
@@ -103,24 +131,34 @@ function main(args)
         batch_label = isone(batch_count) ? "batch" : "batches"
         println("Processing $(length(windows)) energy windows in $batch_count $batch_label with per-shot projection (up to $window_batch per batch).")
         flush(stdout)
-        pbasex_shots(source; settings..., windows, replicates=parse(Int, args[10]),
-                     confidence=parse(Float64, args[11]), block_length=parse(Int, args[12]),
-                     rng=Xoshiro(parse(Int, args[13])), window_batch, project_shots=true)
+        sampling = (; replicates=parse(Int, args[10]), confidence=parse(Float64, args[11]),
+                     block_length=parse(Int, args[12]), rng=Xoshiro(parse(Int, args[13])), window_batch)
+        if kind == "components"
+            components = (; path=output, region=parse.(Float64, args[18:19]), max_order=parse(Int, args[20]))
+            slice_shots(source, settings, windows, plan; sampling..., components)
+            return
+        elseif direct
+            slice_shots(source, settings, windows, plan; sampling...)
+        else
+            pbasex_shots(source; settings..., angular..., windows, sampling..., project_shots=true)
+        end
     else
         resolution = parse(Float64, args[10])
         counts = read!(source, Matrix{Float64}(undef, parse(Int, args[11]), parse(Int, args[12])))
         geometry = Symbol(args[13])
         scale = settings.alpha / resolution^2
         isfinite(scale) && scale > 0 || throw(ArgumentError("Invalid energy scale after count-image resolution"))
-        if kind == "spectrum"
+        if kind == "spectrum" || direct
             rows, cols = size(counts)
             origin = something(center, (cols ÷ 2 + 1, rows ÷ 2 + 1))
             turns = mod(settings.rotation ÷ 90, 4)
             grid = rotated_grid(size(counts), origin, turns)
-            pbasex(iszero(turns) ? counts : rotl90(counts, turns);
-                   basis, geometry, center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
+            image = iszero(turns) ? counts : rotl90(counts, turns)
+            options = (; center=grid.center, alpha=scale, reg=settings.reg, make_images=false, quadrants...)
+            direct ? slice_counts(image, basis, geometry, options, windows, plan) :
+                     pbasex(image; basis, geometry, options...)
         elseif kind == "peaks"
-            pbasex_counts(counts; settings..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
+            pbasex_counts(counts; settings..., angular..., alpha=scale, geometry, windows, make_images=false, native_errors=false)
         else
             pbasex_counts(counts; settings..., alpha=scale, geometry, windows, make_images=false)
         end
@@ -128,7 +166,7 @@ function main(args)
     bootstrap && println("Bootstrapped $(analysis.shots) shots with $(analysis.bootstrap_replicates) replicates.")
     orders = analysis.legendre_orders[2:end]
     open(output, "w") do io
-        println(io, "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,invalid_fraction")
+        println(io, "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,invalid_fraction,bin_width_deg")
         if kind == "spectrum"
             write_native(io, analysis, orders)
         else

@@ -33,6 +33,29 @@ class JuliaPESBridgeTests(unittest.TestCase):
         runtime.start()
         self.addCleanup(runtime.stop)
 
+    def test_shots_and_counts_share_the_pyabel_slice_quadrature(self):
+        from vmi_analysis.pes_slice import SliceWeights, slice_sectors, bin_grid
+
+        source = self.root / "shots.h5"
+        with h5py.File(self.basis, "a") as file:
+            file["x"] = np.arange(19)
+            file["params"] = [.6]
+        with h5py.File(source, "w") as file:
+            file.create_group("geometry").attrs["resolution_factor"] = np.int64(2)
+        image = np.random.default_rng(42).normal(size=(37, 37))
+        windows = [(.8, 2.3), (3.1, 4.)]
+        expected = slice_sectors(image, windows, .2, 2)
+        for mode in ("counts", "shots"):
+            options = pes_julia.analysis_options(mode, alpha=.2, resolution=2, windows=windows)
+            path = self.root / "windows.h5"
+            pes_julia._write_slice_plan(path, self.basis, source, options)
+            with h5py.File(path) as plan:
+                for key, values in zip(("widths", "centers", "areas"), bin_grid()):
+                    np.testing.assert_array_equal(plan[key], values)
+                for i, target in enumerate(expected, 1):
+                    weights = SliceWeights(*(plan[str(i)][key][()] for key in SliceWeights._fields))
+                    np.testing.assert_array_equal(weights.sample(image), target)
+
     def test_count_image_preserves_detector_rows_and_columns(self):
         counts = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint64)
         source = self.root / "counts.npy"
@@ -408,10 +431,15 @@ class JuliaAgentOperationsTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             output = Path(folder) / "uncertainties.csv"
             output.write_text(
-                "kind,quantity,lower,upper,x,order,value,se,ci_lower,ci_upper,valid_replicates\n"
+                "kind,quantity,lower,upper,coordinate,order,value,se,ci_lower,ci_upper,valid_replicates,bin_width_deg\n"
                 "window,yield,9,11,10,0,20,2,19,25,100\n"
                 "window,beta,9,11,10,2,0.8,0.1,0.2,0.4,100\n"
-                "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n",
+                "window,beta,9,11,10,4,0.1,0.02,,0.4,100\n"
+                "angular,dN_dOmega,9,11,0,,3,0.5,1,2,\n"
+                "angular,dN_dOmega,9,11,90,,1,0.3,0.8,1.5,\n"
+                "angular,dN_dOmega,9,11,180,,2,0.2,1.6,2.4,\n"
+                "direct,dN_dOmega,9,11,5,,4,0.5,2,6,,10\n"
+                "direct,dN_dOmega,9,11,175,,3,0.3,1,5,,10\n",
                 encoding="utf-8",
             )
             job = Job(panel.ERROR_JOB_NAME, status="done", extra={
@@ -420,9 +448,17 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             })
             client = Client(ui.page("/_test_pbasex_percentile_display"))
             self.addCleanup(client.delete)
-            yield_chart, beta_chart = Mock(), Mock()
-            with client, patch.object(panel, "_chart", side_effect=[yield_chart, beta_chart]):
+            yield_chart, beta_chart, polar_chart = Mock(), Mock(), Mock()
+            with client, patch.object(panel, "_chart", side_effect=[yield_chart, beta_chart, polar_chart]):
                 panel._show_uncertainties(JobManager(), job)
+                angular = polar_chart.update_figure.call_args.args[0]["data"]
+                curve = next(trace for trace in angular if "hovertemplate" in trace)
+                self.assertEqual(list(curve["r"]), [3, 1, 2, 1, 3])
+                self.assertEqual(list(curve["theta"]), [0, 90, 180, 270, 360])
+                bars = next(trace for trace in angular if None in trace["r"])
+                self.assertEqual(list(bars["r"][:2]), [1, 2])
+                self.assertEqual(list(angular[-1]["theta"]), [5, 175, 185, 355])
+                self.assertEqual(list(angular[-2]["r"][:2]), [2, 6])
                 selector = next(element for element in client.elements.values() if isinstance(element, ui.select))
                 self.assertEqual(selector.value, "percentile")
                 self.assertIn("92.5% bootstrap percentile interval", selector.options.values())
@@ -438,6 +474,10 @@ class JuliaAgentOperationsTests(unittest.TestCase):
                     self.assertEqual(interval["offsetgroup"], marker["offsetgroup"])
                 self.assertEqual(marker["customdata"][1][1], "unavailable")
                 selector.value = "se"
+                angular = polar_chart.update_figure.call_args.args[0]["data"]
+                bars = next(trace for trace in angular if None in trace["r"])
+                self.assertEqual(list(bars["r"][:2]), [2.5, 3.5])
+                self.assertEqual(list(angular[-2]["r"][:2]), [3.5, 4.5])
                 for chart, values, errors in ((yield_chart, [20], [2]), (beta_chart, [.8, .1], [.1, .02])):
                     marker, = chart.update_figure.call_args.args[0]["data"]
                     self.assertEqual(list(marker["y"]), values)
@@ -529,6 +569,15 @@ class JuliaAgentOperationsTests(unittest.TestCase):
             self.assertEqual(review["FWHM windows"], [peak["window"] for peak in pes_julia_fit.load_fit(fit.extra[panel.FIT])["peaks"]])
             self.assertIn("--fit-record", errors.cmd)
             self.assertEqual(errors.cmd[errors.cmd.index("--quadrants") + 1], "ur,lr")
+        joint, review = registry.prepare(jobs, panel.ERROR_OPERATION,
+                                         dict(params, method="joint", order_limits="4", nonnegative=True))
+        self.assertIn(panel.JOINT_RESULT, joint.extra)
+        self.assertEqual(review["method"], "joint")
+        self.assertTrue(review["nonnegative"])
+        self.assertTrue(joint.extra["panel_form"]["nonnegative"])
+        self.assertTrue(json.loads(joint.cmd[joint.cmd.index("--joint") + 1])["nonnegative"])
+        self.assertEqual(json.loads(joint.cmd[joint.cmd.index("--joint") + 1])["region"], [4, 16])
+        self.assertEqual(joint.extra["panel_form"]["order_limits"], "4")
         diagnostic, summary = registry.prepare(jobs, panel.BLOCK_OPERATION,
                                                {"fit_job_id": fit.id, "shots": str(shots), "confidence": .99,
                                                 "basis": str(alternate_basis)})

@@ -1,6 +1,7 @@
 """Run a Julia pBASEX uncertainty analysis from a count image or checkpoint."""
 
 import argparse
+import json
 from hashlib import sha256
 from math import isclose, isfinite
 import os
@@ -17,6 +18,7 @@ import numpy as np
 from .imaging.abel_methods import QUADRANT_ORDER, parse_quadrants
 from .imaging.centering import brightest_pixel
 from .paths import GENERATED_DIR, validate_distinct_output
+from .pes_slice import bin_grid, slice_weights
 
 MODES = {"counts": "Integer count image", "shots": "Shot-resolved checkpoint"}
 HDF5_SUFFIXES = (".h5", ".hdf5")
@@ -272,9 +274,38 @@ def _validate_shot_geometry(source, resolution, image_shape):
                 raise ValueError("The checkpoint must match the count image's histogram shape.")
 
 
+def _write_slice_plan(path, basis, source, options):
+    """Pass the PyAbel pixel quadrature to the Julia adapter, once per peak."""
+    with h5py.File(basis, "r") as file:
+        if "x" not in file:
+            return  # Let the estimator diagnose an invalid basis.
+        x = file["x"][()].ravel()
+        custom = "custom_functions" in file and file["custom_functions"][()].ravel()[0]
+        if (not np.array_equal(x, np.arange(x.size))
+                or ("Ginv" not in file and (custom or "params" not in file))):
+            print("Direct angular bins require a unit pixel grid and a stored slice basis "
+                  "or a built-in radial profile. Showing the Legendre curve only.", file=sys.stderr)
+            return
+    resolution = options.get("resolution")
+    if resolution is None:
+        with h5py.File(source, "r") as file:
+            resolution = _number(float(file["geometry"].attrs["resolution_factor"]), "Checkpoint resolution", strict=True)
+    scale = (options["alpha"] or 1) / resolution**2
+    with h5py.File(path, "w") as plan:
+        plan["widths"], plan["centers"], plan["areas"] = bin_grid()
+        for index, window in enumerate(options["windows"], 1):
+            if not 0 <= window[0] < window[1] <= scale * (len(x) - 1)**2:
+                raise ValueError("Peak window outside the calibrated slice.")
+            group = plan.create_group(str(index))
+            for name, values in slice_weights(window, options["alpha"], resolution)._asdict().items():
+                group[name] = values
+
+
 def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, fit_record=None,
         fit_record_digest=None, block_diagnostics=False, quadrants=None, brightest_center=False,
-        expected_image_shape=None, **settings):
+        expected_image_shape=None, joint=None, **settings):
+    if joint and (mode != "shots" or not fit_record or block_diagnostics or Path(output).suffix.lower() != ".npz"):
+        raise ValueError("Simultaneous fitting requires a shot checkpoint, fitted peaks and .npz output.")
     if block_diagnostics and (mode != "shots" or not fit_record):
         raise ValueError("Block-length diagnostics require a shot checkpoint and a fitted peak record.")
     if spectrum_only and (mode != "counts" or fit_record or settings.get("windows") or settings.get("e_min") is not None):
@@ -306,6 +337,12 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
             quadrants = saved_quadrants
         extra_inputs.append(("fitted peak record", fit_record))
     options = analysis_options(mode, quadrants=quadrants, **settings)
+    if joint:
+        from .pes_joint import joint_model, save_joint, window_curves
+        joint = joint_model(**joint)
+        if [tuple(p["window"]) for p in joint["peaks"]] != sorted(options["windows"], key=lambda w: sum(w)):
+            raise ValueError("The component seeds differ from the saved fit. Prepare the job again.")
+        options["windows"] = [tuple(p["window"]) for p in joint["peaks"]]
     source = input_file(source, INPUT_SUFFIXES[mode], MODES[mode].lower())
     if mode == "shots" and (archived_inversion is not None or expected_image_shape is not None):
         resolution = _number(settings.get("resolution", 1), "Bins per detector pixel", strict=True)
@@ -347,15 +384,30 @@ def run(mode, source, basis, output, *, pbasex_repo=None, spectrum_only=False, f
                        "legacy" if settings.get("e_min") is None else "uniform")
         if block_diagnostics:
             output_kind = "block_diagnostics"
+        if joint:
+            output_kind = "components"
+        if output_kind == "peaks":
+            _write_slice_plan(windows_file.with_suffix(".h5"), basis, source, options)
         arguments.extend((windows_file, output_kind))
         if mode == "shots":
             arguments.append(options["window_batch"])
-        if options["quadrants"] != ALL_QUADRANTS:
+        if joint or options["quadrants"] != ALL_QUADRANTS:
             quadrant_filter = parse_quadrants(options["quadrants"])
             arguments.append(",".join(str(int(selected)) for selected in quadrant_filter))
+        if joint:
+            arguments.extend((*joint["region"], joint["max_order"]))
         script = Path(__file__).with_name("pes_julia_bridge.jl")
         subprocess.run([binary, *julia_flags(), f"--project={environment}", str(script),
                         *map(str, arguments)], env=_julia_environment(), check=True)
+        if joint:
+            sampling = {key: options[key] for key in ("replicates", "seed", "block_length", "confidence")}
+            with h5py.File(pending, "r") as f:
+                meta = dict(engine="PBASEX", alpha=options["alpha"], shots=int(f["shots"][()]),
+                            source=str(source), basis=str(basis), inversion=options)
+                reference = window_curves(f["reference"][()], f["reference_orders"][()])
+                save_joint(folder / "joint.npz", meta, joint, sampling, f["energy"][()], f["orders"][()],
+                           f["samples"][()], reference)
+            pending = folder / "joint.npz"
         pending.replace(output)
     print(f"Results saved to {output}")
 
@@ -372,6 +424,7 @@ def main():
                         help="Use the brightest pixel if no spectrum center is supplied")
     parser.add_argument("--fit-record", help="Use saved FWHM windows and the inversion settings in a fit archive")
     parser.add_argument("--fit-record-digest", help=argparse.SUPPRESS)
+    parser.add_argument("--joint", type=json.loads, help="Shared Legendre fit model as JSON, shot input only")
     parser.add_argument("--expected-image-shape", nargs=2, type=int, metavar=("ROWS", "COLUMNS"),
                         help="Require a shot checkpoint with the histogram shape of the fitted count image")
     parser.add_argument("--block-diagnostics", action="store_true",
