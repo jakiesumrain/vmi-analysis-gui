@@ -7,6 +7,20 @@ and [architecture](docs/architecture.md) for the product and implementation.
 Use the [panel playbook](docs/panel-development.md) and [GUI design](docs/DESIGN.md)
 when developing panels.
 
+## Experimental data privacy
+
+- **Never commit, push, upload, or publish real experimental data or derived
+  results.** Keep them local. This includes raw files, measurements, fitted
+  values, run-specific settings, metadata, plots, screenshots, and logs.
+  Permission to publish code or documentation does not cover these materials.
+- Describe methods in documentation. Use only synthetic data for examples,
+  tests, and demonstrations. Renaming files or removing identifiers does
+  not make real data synthetic.
+- Review staged changes before committing and every outgoing commit before
+  pushing. Check generated PDFs, attachments, commit messages, and PR or
+  issue text. If the origin of any data is unclear, keep it local.
+  Deleting a file in a later commit leaves it in history.
+
 ## Development
 
 - Keep application code under `src/vmi_analysis/`, with CSS and JavaScript
