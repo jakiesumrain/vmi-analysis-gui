@@ -64,6 +64,16 @@ Connect a model provider before sending a skill command. You can send the
 full `/skill:<name>` command as the first message. The `/skill` suggestions
 appear after the first message starts Pi, the Agent runtime.
 
+Send `/skill:vmi-scan-report` with a VMI recording or scan, the available
+detectors, and any local settings or reference scan. The Agent checks the
+acquisition and proposes the panel jobs and reviewed analyses needed for a
+PowerPoint report and numerical archive. It can also resume from verified
+outputs. It records missing channels and uses single-position plots for a
+recording with no sweep. A full report includes the supported peak fits,
+angular diagnostics, controls, sideband and ATI tests. Request a focused
+report for a spectrum atlas, a peak study or a cross-scan comparison.
+See the [workflow and slide guide](../src/vmi_analysis/agent_skills/vmi-scan-report/SKILL.md).
+
 In **TPX3 Dump**, click **Ask Agent to tune clustering** to start
 `/skill:tune-ion-clustering` with the selected input and timing settings.
 Review the raw TOF gate and sample flashes before the sweep. The Agent uses
