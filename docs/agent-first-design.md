@@ -64,6 +64,13 @@ Connect a model provider before sending a skill command. You can send the
 full `/skill:<name>` command as the first message. The `/skill` suggestions
 appear after the first message starts Pi, the Agent runtime.
 
+Send `/skill:odl-scan-report` with a xenon delay scan, its camera and ion
+locations, and any local settings or reference scan. The Agent checks the
+acquisition and proposes the panel jobs and reviewed analyses needed for a
+PowerPoint report and numerical archive. It can also resume from verified
+outputs. It records missing channels and uses single-position plots for a
+recording with no delay sweep. See the [workflow and slide guide](../src/vmi_analysis/agent_skills/odl-scan-report/SKILL.md).
+
 In **TPX3 Dump**, click **Ask Agent to tune clustering** to start
 `/skill:tune-ion-clustering` with the selected input and timing settings.
 Review the raw TOF gate and sample flashes before the sweep. The Agent uses
