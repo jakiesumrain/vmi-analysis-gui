@@ -20,19 +20,20 @@ from vmi_analysis.agent_backend import install_bundled_skills
 from vmi_analysis.analysis_worker import run
 
 
-class OdlScanReportTest(unittest.TestCase):
+class VmiScanReportTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         install_bundled_skills(self.root)
-        self.skill = self.root / "skills" / "odl-scan-report"
+        self.skill = self.root / "skills" / "vmi-scan-report"
         self.stats = runpy.run_path(str(self.skill / "scripts/statistics_core.py"))
 
     def test_installed_resources_and_reviewed_assembly(self):
         entry = (self.skill / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("name: odl-scan-report", entry)
-        for topic in ("acquisition", "analysis", "presentation"):
+        self.assertIn("name: vmi-scan-report", entry)
+        for topic in ("acquisition", "analysis", "peak-fitting", "controls-and-ati", "presentation"):
+            self.assertIn(f"(references/{topic}.md)", entry)
             self.assertTrue((self.skill / "references" / (topic + ".md")).is_file())
 
         png = BytesIO()

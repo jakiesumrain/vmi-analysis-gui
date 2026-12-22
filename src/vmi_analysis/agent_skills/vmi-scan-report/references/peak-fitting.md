@@ -1,0 +1,41 @@
+# From the pooled spectrum to a fit at each setting
+
+Use this branch when the data contain candidate resonances or when asked for a peak study. It also describes the one-component diagnostic atlas. Separate the all-frame fit sample from any monitor-selected sample throughout. Read [analysis](analysis.md) for definitions of I_L and error bars.
+
+## Establish a reference
+
+1. Build the pooled histogram by adding integer counts. Verify that a single inversion agrees with the sum of individual inversions under the same linear operator. Divide by total valid exposures for a per-frame plot. Preserve the total-count spectrum for fits. Repeat the energy-scale check separately if a lower-order calibration basis is used. Compare any earlier reconstruction on the same frames, geometry, angular coverage, energy bins and normalization. Report offsets with the uncertainty of paired differences.
+2. Inspect I₀, signed higher orders, background and neighboring features on the native grid. Identify the smallest measured interval that covers both flanks of the candidate group. Declare a common analysis range, plausible start values, width bounds and any fixed reference guides before fitting the sweep. A guide from the first valid fit stays fixed on subsequent plots. Label its origin.
+3. Fit I₀ with area-normalized Gaussian peaks and a linear background to obtain ordered seeds. A Voigt comparison is appropriate when the data constrain both widths. Record the local noise and sample spacing. A maximum or shoulder occupying a single radial sample needs a resolution check. Do not infer multiple states solely from a shoulder.
+
+## Simultaneous Legendre-component fitting
+
+Fit the signed spectra, before dividing by I₀. Use the registered PES jobs in [analysis](analysis.md) or the equivalent reviewed calculation on verified per-shot components. Supply all candidate seeds in a single fit for the chosen spectrum. Check that any saved fit belongs to this image, geometry, rotation, basis, mask and interval.
+
+    I_L(E) = b_L + m_L (E − E_ref) + Σ_j A_{j,L} g(E; center_j, FWHM_j)
+
+Use a shared center and width per peak across orders, unit full integral of g, a separate background per order and independent signed areas for allowed orders. Use the panel's bootstrap covariance weighting, recording any fallback or regularization. Solve linear amplitudes at each trial shape. When selected, enforce Σ_L A_{j,L} P_L(cos θ) ≥ 0 on the panel angular grid for each peak in every solve. Record constraint activity and compare an unconstrained fit. Backgrounds and individual anisotropies may be negative.
+
+- Hold the observed orders and weighting fixed when testing peak caps. Set forbidden A terms to zero while keeping those orders in the residuals. A pBASEX basis determines the available inversion orders. Reducing a peak cap needs no new basis. To change the inversion limit itself, choose a matched basis and reproject all relevant shots. With PyAbel, verify the selected transform, symmetry and maximum extracted order before comparing.
+- For the candidate xenon triplet, test caps (4,6,8) by increasing energy against a lower-order restriction and a common higher-order model within the basis. Test (6,8) for a blended low pair plus an upper peak and (8) for one broad envelope. These are model choices. Derive alternatives from the proposed outgoing waves and available resolution. For a highest outgoing orbital order ℓ, the simple single-channel intensity expansion reaches at most 2ℓ.
+- Show measured minus fitted I_L and standardized residuals at every retained order including orders above the caps. Check for structure across the width of a peak, repeated across resamples, positions and clean quadrants. Compare fitted residuals on the identical grid with a common cost definition. A localized residual that moves with the detector center, or an isolated noisy bin, weakens the case for another order. Check an adjacent feature or a curved background before changing the cap. Never identify a state solely from the improvement in cost.
+
+## Resampling and deciding what to report
+
+Anchor assignments in increasing energy. Try pooled shapes, local spectrum seeds and plausible narrow and broad alternatives within the same assignment bounds. Save each start, converged cost, final shape and boundary status. If a center hits an assignment boundary, inspect the fit interval and seeds, then test a revised common range with measured flanks. Keep previous attempts in the audit. Do not force labels by rearranging fitted centers.
+
+For the moving-block peak workflow, draw starts uniformly with replacement from all complete contiguous blocks within each run. Append blocks to the original run length, truncating the last one. Sum contributions across runs in each draw. Refit all shapes and amplitudes starting from the best data solution. The non-overlapping block multiplicities used for paired trends are a separate estimator. Record block scheme, seed, order of runs and valid counts. Count ambiguous solutions, numerical failures and bound hits separately.
+
+For reproduction, use the following reporting screens unless the campaign defines others. Record stricter checks separately. These are pragmatic resolution checks, not a significance test.
+
+1. Require at least 90% successful refits and finite uncertainty. Flag active shape bounds, FWHM smaller than the local native spacing or either half-maximum point outside the measured fit interval. Inspect residuals, background and the fraction of the area outside the interval.
+2. For the three-peak split require each quoted area to reach three bootstrap standard errors. The lower 95% limit on the separation of the lower centers must reach one local energy spacing. Require a lower weighted cost than the two-component model. Check the correlation between the lower areas. A nearly equal solution within two cost units that moves a center by more than one sample or an area by more than two standard errors makes that assignment provisional.
+3. If either lower component fails, flag both. Evaluate the blended model independently. If the upper component also loses support, test the single envelope on the same data. Do not switch models at a preset position. A one-component width and center describe the envelope only. If free shapes fail, fixed pooled shapes with resampled amplitudes can illustrate the ambiguity. Label all such error bars conditional. Keep a measured window yield even when no peak is reportable.
+
+## Slides and numerical records
+
+- Show pooled data with error bars, baseline, components, joint fit, alternative residuals and a table of centers, FWHM, full areas per frame, β values and uncertainties. Show the fitted polar distributions on a companion page.
+- For each setting put the measured momentum and spectrum page before its fit page. Show fitted and observed I₀, the residual, and one polar plot per selected component. Give the model, exposure count, accepted draws, flags and radial units. Split across slides when necessary. A focused single-envelope study can use just the fit pages.
+- For total-count areas use yield A₀/N and β_L = A_L/A₀ for supported positive areas. Compute dN/dΩ from the fitted A_L divided by N via angular_density. Sum full A₀ values within each draw before dividing by N. Retain the covariance of the peaks. Do not add the background or count the blend and its constituents twice.
+- Overlay a direct slice check only when the reconstructed slice and its normalization are available. Use the same radial window and angular bin edges each draw. Integrate the 3D density with r² dr and the solid-angle measure, normalize per steradian and compare with the bin-averaged window reconstruction. An unsubtracted slice includes neighbors and background. Use the matching window moments for that comparison. State symmetry averaging and any shared angular basis. Never call a fitted slice an independent measurement.
+- Plot component yields, β by order, summed area and measured band yield versus the recorded coordinate. Show separate markers for changed models, hollow diagnostic estimates and no connecting line across missing estimates. Include representative successful and failed splits. Export all estimates, bounds, selected models, residuals, order limits, uncertainty definitions and failure reasons.

@@ -53,8 +53,9 @@ def install_bundled_skills(config_dir: Path) -> None:
     for skill, resources in (
         (CLUSTERING_SKILL, ("SKILL.md", "references/review.md", "scripts/review.py")),
         (SKILL_RESOURCES / "calibrate-tpx3-timewalk", ("SKILL.md",)),
-        (SKILL_RESOURCES / "odl-scan-report", (
+        (SKILL_RESOURCES / "vmi-scan-report", (
             "SKILL.md", "references/acquisition.md", "references/analysis.md",
+            "references/peak-fitting.md", "references/controls-and-ati.md",
             "references/presentation.md", "scripts/statistics_core.py", "scripts/build_report.py",
         )),
     ):
