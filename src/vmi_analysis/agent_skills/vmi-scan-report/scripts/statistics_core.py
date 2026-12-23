@@ -57,7 +57,7 @@ def block_counts(segment, frame, length, draws, seed):
     return counts
 
 
-def equal_bins(gmd, edges, counts):
+def equal_bins(gmd, edges, counts, *, require_observed=True):
     """Return normalized weights and a validity mask in original draw order."""
     gmd, edges, counts = map(np.asarray, (gmd, edges, counts))
     if (gmd.ndim != 1 or not np.all(np.isfinite(gmd) & (gmd > 0))
@@ -73,23 +73,97 @@ def equal_bins(gmd, edges, counts):
         total = counts[:, cols].sum(axis=1)
         valid &= total > 0
         weights[:, cols] = counts[:, cols] / np.where(total > 0, total, 1)[:, None]
-    if not valid[0]:
+    if require_observed and not valid[0]:
         raise ValueError("Empty observed bin. Choose a shared range with actual support.")
     weights[~valid] = np.nan
     return weights / (len(edges) - 1), valid
 
 
-def residual_stats(ions, electrons, gmd):
-    """Linear partial covariance and r. Input rows are paired shots, repeated for a draw."""
+def matched_yields(values, gmd, edges, counts, *, min_pairs=8, min_valid=0.90):
+    """Return estimates in draw order and diagnostics, including failed support."""
+    gmd, edges, counts, data = map(np.asarray, (gmd, edges, counts, values))
+    if (data.ndim not in (1, 2) or len(data) != len(gmd) or not np.isfinite(data).all()
+            or counts.ndim != 2 or len(counts) < 2 or not np.all(counts[0] == 1)
+            or min_pairs < 1 or not 0 < min_valid <= 1):
+        raise ValueError("Supply paired signals, observed counts, resamples and support limits.")
+    weights, valid = equal_bins(gmd, edges, counts, require_observed=False)
+    sizes = np.array([np.count_nonzero((lo <= gmd) & (gmd < hi))
+                      for lo, hi in zip(edges[:-1], edges[1:])])
+    supported = bool(sizes.min() >= min_pairs and valid[1:].mean() >= min_valid)
+    estimates = weights @ data
+    if not supported:
+        estimates[:] = np.nan
+    return estimates, {"supported": supported, "pairs_per_bin": sizes,
+                       "valid_draws": valid[1:], "observed_weights": weights[0]}
+
+
+def quantile_cuts(gmd, groups=20):
+    """Fix cuts once per acquisition. Equal readings stay in the same group."""
     gmd = np.asarray(gmd, dtype=float)
-    design = np.column_stack((np.ones(len(gmd)), gmd))
+    if (gmd.ndim != 1 or not np.isfinite(gmd).all() or np.any(gmd <= 0)
+            or not isinstance(groups, (int, np.integer)) or not 2 <= groups < len(gmd)):
+        raise ValueError("Use positive currents and fewer groups than paired shots.")
+    cuts = np.unique(np.quantile(gmd, np.arange(1, groups) / groups))
+    cuts = cuts[cuts > gmd.min()]
+    if not len(cuts):
+        raise ValueError("No distinct current groups. Check monitor variation and ties.")
+    return cuts
+
+
+def _group_means(gmd, data, cuts):
+    """Compute occupied group means with fixed interior cuts for one draw."""
+    cuts = np.asarray(cuts, dtype=float)
+    if (cuts.ndim != 1 or not len(cuts) or not np.isfinite(cuts).all()
+            or np.any(np.diff(cuts) <= 0)):
+        raise ValueError("Supply increasing interior current cuts.")
+    labels = np.searchsorted(cuts, gmd, side="right")
+    _, group, size = np.unique(labels, return_inverse=True, return_counts=True)
+    sums = np.zeros((len(size), data.shape[1]))
+    np.add.at(sums, group, data)
+    return group, sums / size[:, None]
+
+
+def local_mean(values, gmd, cuts, reference):
+    """Interpolate group means for one draw. Return NaN outside the group centers."""
+    gmd = np.asarray(gmd, dtype=float)
+    data = np.column_stack((gmd, values))
+    if (gmd.ndim != 1 or not len(gmd) or not np.isfinite(data).all()
+            or np.any(gmd <= 0) or not np.isfinite(reference)):
+        raise ValueError("Supply finite paired values, currents and reference.")
+    _, means = _group_means(gmd, data, cuts)
+    if len(means) < 2:
+        return np.full(data.shape[1] - 1, np.nan)
+    return np.array([np.interp(reference, means[:, 0], column, left=np.nan, right=np.nan)
+                     for column in means[:, 1:].T])
+
+
+def residual_stats(ions, electrons, gmd, *, cuts=None, knots=None):
+    """Linear, grouped or continuous piecewise-linear residual covariance and r."""
+    gmd = np.asarray(gmd, dtype=float)
     data = np.column_stack((ions, electrons))
-    if (gmd.ndim != 1 or len(gmd) < 3 or not np.isfinite(design).all()
+    if (gmd.ndim != 1 or len(gmd) < 3 or not np.isfinite(gmd).all() or np.any(gmd <= 0)
             or len(data) != len(gmd) or not np.isfinite(data).all()
-            or np.linalg.matrix_rank(design) != 2):
+            or np.ptp(gmd) == 0):
         raise ValueError("Check complete pairs and GMD2 variation.")
-    fit = np.linalg.lstsq(design, data, rcond=None)[0]
-    residual = data - design @ fit
+    if knots is not None and cuts is not None:
+        raise ValueError("Choose grouped means or a continuous fit for each comparison.")
+    if cuts is None:
+        design = np.column_stack((np.ones(len(gmd)), gmd))
+        if knots is not None:
+            knots = np.asarray(knots, dtype=float)
+            if (knots.ndim != 1 or not len(knots) or not np.isfinite(knots).all()
+                    or np.any(np.diff(knots) <= 0)):
+                raise ValueError("Supply increasing interior knots.")
+            design = np.column_stack((design, np.maximum(gmd[:, None] - knots, 0)))
+        fit, _, rank, _ = np.linalg.lstsq(design, data, rcond=None)
+        if rank != design.shape[1] or rank >= len(gmd):
+            raise ValueError("Insufficient current coverage for the fitted model.")
+        residual = data - design @ fit
+    else:
+        group, means = _group_means(gmd, data, cuts)
+        if len(means) < 2 or len(means) == len(gmd):
+            raise ValueError("Need multiple current groups and residual variation.")
+        residual = data - means[group]
     split = 1 if np.ndim(ions) == 1 else np.shape(ions)[1]
     cross = residual[:, :split].T @ residual[:, split:]
     norm = np.linalg.norm(residual, axis=0)
@@ -98,6 +172,28 @@ def residual_stats(ions, electrons, gmd):
     return cross / (len(gmd) - 1), np.divide(
         cross, scale, out=np.full_like(cross, np.nan), where=scale > 0
     )
+
+
+def paired_contrast(first, second, *, min_valid=0.90):
+    """Compare two scalar estimates with aligned block draws. Row zero is observed."""
+    first, second = map(lambda a: np.asarray(a, dtype=float), (first, second))
+    if (first.ndim != 1 or first.shape != second.shape or len(first) < 3
+            or not 0 < min_valid <= 1):
+        raise ValueError("Supply aligned observed values and at least two resamples.")
+    valid = np.isfinite(first) & np.isfinite(second)
+    draws = valid[1:]
+    if not valid[0] or draws.mean() < min_valid or draws.sum() < 2:
+        raise ValueError("Insufficient shared support for the contrast.")
+    a, b = first[1:][draws], second[1:][draws]
+    lo, hi = np.quantile([a, b, b - a], [0.025, 0.975], axis=1)
+    return {
+        "valid_draws": draws,
+        "first": (first[0], lo[0], hi[0]),
+        "second": (second[0], lo[1], hi[1]),
+        "second_minus_first": (second[0] - first[0], lo[2], hi[2]),
+        "sign_change": bool(first[0] * second[0] < 0),
+        "opposite_intervals": bool(hi[0] < 0 < lo[1] or hi[1] < 0 < lo[0]),
+    }
 
 
 def modulation_test(energy, spectra, period, window):
