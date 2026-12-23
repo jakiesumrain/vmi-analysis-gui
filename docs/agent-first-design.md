@@ -72,6 +72,10 @@ outputs. It records missing channels and uses single-position plots for a
 recording with no sweep. A full report includes the supported peak fits,
 angular diagnostics, controls, sideband and ATI tests. Request a focused
 report for a spectrum atlas, a peak study or a cross-scan comparison.
+For monitor corrections it distinguishes matched mean yields, predictions at
+one current and correlations within an acquisition. It can also turn a
+verified physics report into slides with original figures, editable tables
+and detailed speaker notes.
 See the [workflow and slide guide](../src/vmi_analysis/agent_skills/vmi-scan-report/SKILL.md).
 
 In **TPX3 Dump**, click **Ask Agent to tune clustering** to start
