@@ -487,7 +487,8 @@ Earlier results stay in the chat when you approve a later step. Expand
 A skill gives the Agent instructions for a workflow. Send a full skill
 command as the first message if you know its name. The \code{/skill}
 suggestions appear after the first message starts Pi, the Agent runtime.
-See Section~\ref{sec:tpx3dump} for the TPX3 skills.
+See Section~\ref{sec:scan-report} for scan reports and
+Section~\ref{sec:tpx3dump} for the TPX3 skills.
 
 In Ion momenta, the result view's \emph{Ask Agent} controls apply or clear
 position and TOF gates, fit the current position-filtered spectrum, append
@@ -545,6 +546,65 @@ review. On a shared server, the worker reads your workspace, your analysis
 records, and the shared datasets. Its only writable persistent folder is
 this run's output folder. Other accounts cannot open your analysis records
 or cancel your runs.
+
+\subsection{Prepare a VMI scan report}
+\label{sec:scan-report}
+
+Use \code{/skill:vmi-scan-report} in Agent chat for a single recording,
+a scan, or a comparison. The skill is available locally and on a sandboxed
+shared server. Manual-only shared servers disable the Agent.
+
+\paragraph{Start a report.}
+Connect a provider as described in Section~\ref{sec:agent}. Give the
+recording paths, the quantity that changes during the scan, its units,
+and the available detectors. Specify the calibration, detector regions
+to exclude, and any reference measurement. Leave unknown conditions
+unknown. For example, with a synthetic scan in the workspace, send
+
+\begin{quote}
+\code{/skill:vmi-scan-report} Use the synthetic scan in \code{example-scan}.
+Show the momentum images and energy spectra at each position. Compare
+the measured and adjusted yields. Include uncertainty intervals and
+the numerical tables.
+\end{quote}
+
+Review the input files, settings, and output paths before approving each
+panel job. For a proposed Python analysis, also inspect its source and
+parameters (Section~\ref{sec:agent-analysis}). Check how many frames have
+matching ion and monitor records. Keep valid shots with zero counts.
+If a channel is missing, request the measurements the other channels
+support. One position cannot establish a trend.
+
+\paragraph{Read the monitor correction.}
+GMD2 measures a current that tracks the free-electron laser pulse energy.
+Three comparisons answer different questions.
+
+\begin{description}
+\item[Mean yield across settings.] Start with the measured mean of the
+paired shots. For the adjusted mean, use the same current intervals at
+each setting. Average the yield within each interval, then give those
+means equal weight. Check the number of shots in each interval.
+\item[Yield at one current.] The Agent can interpolate between nearby
+group means that bracket the requested current. A straight line can
+predict a negative count when the response curves. A negative net
+spectral area can also occur when the estimated background exceeds
+the measured area.
+\item[Ion and electron fluctuations.] Within one acquisition, group
+shots with similar currents. Subtract each group's mean from each
+signal. Partial covariance compares the residuals on the same shots.
+The corresponding correlation has no units. This analysis can use all
+complete pairs even when a setting lacks enough shots for the adjusted
+mean.
+\end{description}
+
+\paragraph{Find or revise the results.}
+Open \emph{Agent} $\rightarrow$ \emph{Analysis runs} to download the
+PowerPoint file and slide index from the assembly run. The numerical
+archive can come from a separate run. For a revision, identify the
+source report and its figure and table archive. Ask for a new copy with
+the original plots, editable tables, and detailed speaker notes. If
+you exclude a scan, check that the totals, comparisons, and archive
+also reflect that exclusion.
 
 \subsection{Server lifecycle, ports and reconnecting}
 \label{sec:lifecycle}

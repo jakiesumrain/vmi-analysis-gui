@@ -66,6 +66,13 @@ modes also support [Live Electron](#enable-live-electron) with these checkouts.
    if needed. Rebuild when the app or lockfile changes. Keep the runtime's
    outbound access limited to services the Agent is authorized to use.
 
+   After an upgrade, check that the server selects the rebuilt image.
+   Restart the service with the updated application and start a fresh
+   Agent session. The server installs the bundled skills when the session
+   starts. An older image can start Pi without copying those skills.
+   A missing `pptx` module during report assembly also indicates that the
+   worker image needs the current dependencies.
+
    On Linux, the same image runs approved Python analyses and saved
    analysis panels. The job worker runs without networking or the model
    API key. It mounts the signed-in account's files, analysis records,
@@ -312,7 +319,19 @@ with the account's provider connection. If a reply is running in another
 chat, finish or stop that reply first. Reconnect the provider after a server
 restart.
 
-The Agent includes the TPX3 clustering and timewalk calibration skills.
+For a [VMI scan report](agent-first-design.md#vmi-scan-reports), send
+`/skill:vmi-scan-report` with the input paths and requested outputs.
+Use `/datasets` for shared recordings and `/workspace` for your own files.
+The Agent can read earlier analysis records through `/analysis`.
+Review each job and proposed Python script. The worker saves its files
+in the run's output folder. Open **Agent → Analysis runs** to download them.
+
+To check an installation, start Pi with a first message and look for the
+skill in the `/skill` suggestions. Use a synthetic scan to test report
+assembly. Verify that the PowerPoint opens and that the slide index
+lists the expected plots. Manual-only shared mode disables the Agent.
+
+The Agent also includes the TPX3 clustering and timewalk calibration skills.
 Open **TPX3 Dump** and choose **Ask Agent to tune clustering**, or send
 `/skill:calibrate-tpx3-timewalk` with your request in Agent chat. Both use the
 normal panel approvals. Use `/datasets` paths for raw inputs and `/workspace`

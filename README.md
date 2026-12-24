@@ -21,6 +21,7 @@ Open [localhost:13517](http://localhost:13517). See the [Windows installation gu
 - [Simultaneous Legendre-component fitting and troubleshooting](docs/manual.pdf#nameddest=subsubsection.5.9.3)
 - [Timepix3 timewalk calibration and correction](docs/manual.pdf#nameddest=subsubsection.5.10.1)
 - [Run a panel with the Agent](docs/manual.pdf#nameddest=subsection.3.9), [supported operations](docs/agent-first-design.md#agent-capabilities), and [bundled skills](docs/agent-first-design.md#bundled-skills)
+- [Prepare a VMI scan report](docs/manual.pdf#nameddest=subsection.3.12) with `/skill:vmi-scan-report` or [convert a verified report to PowerPoint](docs/agent-first-design.md#vmi-scan-reports)
 - [Architecture](docs/architecture.md), [panel development](docs/panel-development.md), and [contributing](CONTRIBUTING.md)
 
 ## License

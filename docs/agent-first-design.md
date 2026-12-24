@@ -64,19 +64,59 @@ Connect a model provider before sending a skill command. You can send the
 full `/skill:<name>` command as the first message. The `/skill` suggestions
 appear after the first message starts Pi, the Agent runtime.
 
-Send `/skill:vmi-scan-report` with a VMI recording or scan, the available
-detectors, and any local settings or reference scan. The Agent checks the
-acquisition and proposes the panel jobs and reviewed analyses needed for a
-PowerPoint report and numerical archive. It can also resume from verified
-outputs. It records missing channels and uses single-position plots for a
-recording with no sweep. A full report includes the supported peak fits,
-angular diagnostics, controls, sideband and ATI tests. Request a focused
-report for a spectrum atlas, a peak study or a cross-scan comparison.
-For monitor corrections it distinguishes matched mean yields, predictions at
-one current and correlations within an acquisition. It can also turn a
-verified physics report into slides with original figures, editable tables
-and detailed speaker notes.
-See the [workflow and slide guide](../src/vmi_analysis/agent_skills/vmi-scan-report/SKILL.md).
+### VMI scan reports
+
+Use `/skill:vmi-scan-report` in local or [sandboxed shared mode](shared-server.md#choose-a-mode).
+Include the command and request in one message. Give paths that the Agent
+can read. Keep real measurements and reports in the authorized workspace.
+Use a model endpoint approved for the information in the chat.
+
+**Start with recordings.** Specify the scan folders, detectors, scan
+variable and units. Give any calibration, masks, exclusions and reference
+settings. For example, if you have synthetic data in your workspace, send
+
+> /skill:vmi-scan-report Compare the synthetic scans in example-a and
+> example-b at their common stage positions. Show the momentum images,
+> spectra, raw and adjusted yields, and electron–ion correlations.
+> Include the uncertainties and save the numerical results.
+
+Review the proposed panel settings and Python source before approval.
+The Agent can resume from verified results. A full report can include
+peak fits, angular distributions, sideband checks and above-threshold
+ionization tests where the data support them. A single recording supports
+within-run checks. A missing ion channel rules out electron–ion statistics
+but still permits an electron spectrum.
+
+**Check the sample behind each result.** Keep valid zero counts. Record
+unmatched shots separately. Use the same resampled camera blocks across
+signals within an acquisition when estimating a difference.
+
+| Question | Calculation | What to check |
+|---|---|---|
+| How does the mean yield change across settings? | Average the means of fixed GMD2 current bins with equal weights. Also show the measured mean. | Use the same bin edges at each setting. Check how many shots fall in each bin and how many resamples give a valid estimate. Leave unsupported estimates missing. |
+| What yield would we expect at one current? | Interpolate between nearby group means. Compare with a straight-line fit. | Use a reference within the measured range that the group means bracket. A negative count prediction flags a poor model. A background-subtracted area can be negative. |
+| Do the two signals vary together at one setting? | Use all complete pairs. Group shots by current, subtract each group's means and compare the two residuals per shot. | Keep current cuts fixed while resampling. Compare partial covariance and unitless correlation under alternative controls. Count sign changes separately from cases with intervals on opposite sides of zero. |
+
+**Convert a verified report.** Supply the report and the corresponding
+figure and table archive. For example, send
+
+> /skill:vmi-scan-report Turn the synthetic report in example-report.pdf
+> and its example-data.zip archive into a new PowerPoint. Keep every plot
+> in order. Use editable tables and put the full explanations in speaker
+> notes. Explain the apparatus for a reader new to the experiment.
+
+Keep the original report. Verify the figure order, units, uncertainty
+intervals and table values against the sources. If the selection changes,
+recalculate affected comparisons, references and totals before assembly.
+In **Agent → Analysis runs**, open the assembly run for `report.pptx` and
+`slide_index.json`. The index links slide numbers to plot files and their
+SHA-256 hashes. Look in the packaging run for the numerical archive.
+
+See the [manual walkthrough](manual.pdf#nameddest=subsection.3.12),
+[analysis and support checks](../src/vmi_analysis/agent_skills/vmi-scan-report/references/analysis.md)
+and [slide and archive guide](../src/vmi_analysis/agent_skills/vmi-scan-report/references/presentation.md).
+
+### TPX3 clustering and timewalk
 
 In **TPX3 Dump**, click **Ask Agent to tune clustering** to start
 `/skill:tune-ion-clustering` with the selected input and timing settings.

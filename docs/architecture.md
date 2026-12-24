@@ -32,8 +32,18 @@ The browser Agent panel talks to the Pi RPC process through `AgentSession`. The 
 
 `AgentSession` copies bundled skills into the session configuration before it
 starts Pi. A `SkillLaunch` can pass the selected panel input and settings as
-the first chat message. The TPX3 clustering and timewalk skills use registered
-panel operations and the same proposal review as other Agent jobs.
+the first chat message. The TPX3 skills use registered panel operations.
+The [scan report skill](agent-first-design.md#vmi-scan-reports) combines
+panel jobs with reviewed Python analyses. It uses the same approval
+and account boundaries as other Agent jobs.
+
+Local Pi reads the session's skills directly. In sandboxed shared mode,
+the container entrypoint copies them from the read-only `/agent/skills`
+mount into Pi's temporary configuration. The workbench snapshots each
+approved Python script separately. The analysis worker uses the declared
+inputs and its own output directory. A script that needs a skill helper
+must include the relevant definitions in the reviewed source. The worker
+has no access to the Agent container's temporary configuration.
 
 ## Scientific handoffs
 
