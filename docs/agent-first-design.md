@@ -93,7 +93,7 @@ signals within an acquisition when estimating a difference.
 
 | Question | Calculation | What to check |
 |---|---|---|
-| How does the mean yield change across settings? | Average the means of fixed GMD2 current bins with equal weights. Also show the measured mean. | Use the same bin edges at each setting. Check how many shots fall in each bin and how many resamples give a valid estimate. Leave unsupported estimates missing. |
+| How does the mean yield change across settings? | Average the means of fixed GMD2 current bins with equal weights. Also show the measured mean. | Use the same bin edges at each setting. Check the number of paired shots in each bin and the number of valid resamples. If any bin lacks enough pairs at a setting, leave its adjusted mean blank. |
 | What yield would we expect at one current? | Interpolate between nearby group means. Compare with a straight-line fit. | Use a reference within the measured range that the group means bracket. A negative count prediction flags a poor model. A background-subtracted area can be negative. |
 | Do the two signals vary together at one setting? | Use all complete pairs. Group shots by current, subtract each group's means and compare the two residuals per shot. | Keep current cuts fixed while resampling. Compare partial covariance and unitless correlation under alternative controls. Count sign changes separately from cases with intervals on opposite sides of zero. |
 

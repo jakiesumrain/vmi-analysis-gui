@@ -580,10 +580,10 @@ GMD2 measures a current that tracks the free-electron laser pulse energy.
 Three comparisons answer different questions.
 
 \begin{description}
-\item[Mean yield across settings.] Start with the measured mean of the
-paired shots. For the adjusted mean, use the same current intervals at
-each setting. Average the yield within each interval, then give those
-means equal weight. Check the number of shots in each interval.
+\item[Mean yield across settings.] Show the measured mean of the paired
+shots. For the adjusted mean, give the same weight to each bin mean.
+Use the same current bins at every setting. Leave the adjusted mean
+blank if any bin has too few paired shots at that setting.
 \item[Yield at one current.] The Agent can interpolate between nearby
 group means that bracket the requested current. A straight line can
 predict a negative count when the response curves. A negative net
@@ -730,9 +730,12 @@ export VMI_ELECTRON_LIVE_ENDPOINT=tcp://127.0.0.1:5557
 \end{verbatim}
 Send one square, row-major image of little-endian UInt16 pixels per message.
 Open \emph{Electron} $\rightarrow$ \emph{Live Electron Frame}, select the
-pBASEX basis and frame size, then click \emph{Start receiving}. Each active
-preview has its own worker and running totals. In sandboxed mode the server
-receives the frames and passes them to the isolated Julia worker.
+pBASEX basis and frame size, then click \emph{Start receiving}. The panel
+warms up the Julia worker before subscribing. For a finite capture, wait for
+\emph{Waiting for frames} and give the subscriber time to connect before
+sending the first frame. Each active preview has its own worker and running
+totals. In sandboxed mode the server receives the frames and passes them to
+the isolated Julia worker.
 
 \subsubsection{Enable Live TPX3 on the acquisition computer}
 \label{sec:live-tpx3-shared}

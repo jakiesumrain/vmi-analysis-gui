@@ -192,8 +192,13 @@ Use a publisher on the acquisition host or a trusted acquisition network.
 Open **Electron → Live Electron Frame**. Select a pBASEX quadrant basis and
 set the camera frame size. The optional flash profile and dark frame can come
 from your workspace or the shared datasets. The bundled flash profile is also
-available. Each active preview starts its own Julia process and has its own
-plots, totals, and frame buffer. **Stop receiving** ends that preview, and a new
+available. Click **Start receiving**. The panel warms up the Julia worker
+before subscribing. For a finite capture, wait for **Waiting for frames** and
+give the subscriber time to connect to the publisher before sending the first
+frame.
+
+Each active preview starts its own Julia process and has its own plots,
+totals, and frame buffer. **Stop receiving** ends that preview, and a new
 preview starts its totals from zero. To check for dropped frames, compare the
 publisher's sent count with the panel's processed count after the buffer drains.
 
