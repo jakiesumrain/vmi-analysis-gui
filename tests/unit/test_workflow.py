@@ -262,6 +262,26 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 client.delete()
 
+    async def test_workflow_round_trips_ion_momentum_result_settings(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "workflow.json"
+            store = {}
+            fields = workflow.result_fields(store)
+            settings = {"ion_momenta.center_x": 80., "ion_momenta.center_y": 90.,
+                        "ion_momenta.mm_per_pixel": .25, "ion_momenta.calibration.Ar/1/b0": -2.5,
+                        "ion_momenta.calibration.Ar/1/c5": 0,
+                        "ion_momenta.calibration.Ar/1/clusters/TDC1Rising/t0_ns": 506.}
+            store.update(settings)
+            workflow.save_workflow(path, fields, store=store)
+            restored = workflow.load_workflow(path, workflow.result_fields({}))
+            self.assertEqual({key: restored[key] for key in settings}, settings)
+
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["settings"]["ion_momenta.calibration.Ar/1/b0"] = "not numeric"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid workflow value"):
+                workflow.load_workflow(path, workflow.result_fields({}))
+
     async def test_workflow_save_preserves_other_json_files(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "calibration.json"

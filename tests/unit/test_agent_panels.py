@@ -1016,29 +1016,98 @@ class AgentPanelTests(unittest.TestCase):
 
         def parameters(**changes):
             assignment = {"formula": "Xe", "charge": 2, "source": "pixels",
-                          "window_ns": [9000, 9100], "mass_u": 131.293, "t0_ns": 9050, "pz_scale": 1.5}
+                          "window_ns": [9000, 9100], "t0_ns": 9050,
+                          "coefficients": dict.fromkeys(ion_momenta.MOMENTUM_TERMS, 0) | {"b0": 2, "c0": 3}}
             return {"center_px": [10, 12], "mm_per_pixel": .4,
                     "assignments": [assignment]} | changes
 
         settings, species = ion_momenta._momentum_parameters(parameters(), ("pixels",), "TDC1Rising")
         self.assertEqual(settings["assignments"][0]["t0_ns"], 9050)
-        self.assertEqual((species[0].mass_u, species[0].charge, species[0].pz_scale), (131.293, 2, 1.5))
-        edited = parameters()
-        edited["assignments"][0].update(mass_u=128, coefficients={"z_dt2": -3})
-        settings, species = ion_momenta._momentum_parameters(edited, ("pixels",), "TDC1Rising")
         self.assertEqual(species[0].t0_ns, 9050)
-        self.assertEqual(species[0].coefficients, {"z_dt2": -3})
+        self.assertEqual(species[0].coefficients, parameters()["assignments"][0]["coefficients"])
+        partial = parameters()
+        partial["assignments"][0]["coefficients"].pop("c0")
+        draft, _ = ion_momenta._momentum_parameters(partial, ("pixels",), "TDC1Rising", draft=True)
+        self.assertIsNone(draft["assignments"][0]["coefficients"]["c0"])
+        with self.assertRaisesRegex(ValueError, "Enter c0"):
+            ion_momenta._momentum_parameters(partial, ("pixels",), "TDC1Rising")
         for change in ({"model": "unknown"}, {"center_px": [0, float("nan")]}, {"mm_per_pixel": 0},
                        {"assignments": []}, {"assignments": [{"source": "pixels"}]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ion_momenta._momentum_parameters(parameters(**change), ("pixels",), "TDC1Rising")
-        for field, value in (("mass_u", 0), ("source", "clusters"), ("charge", 0), ("pz_scale", 0),
-                             ("t0_ns", None), ("coefficients", {"z_dt2": float("nan")}),
+        for field, value in (("mass_u", 0), ("source", "clusters"), ("charge", 0), ("pz_scale", 1),
+                             ("t0_ns", None), ("coefficients", {"b0": float("nan")}),
                              ("coefficients", {"z_constant": 2})):
             changed = parameters()
             changed["assignments"][0][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 ion_momenta._momentum_parameters(changed, ("pixels",), "TDC1Rising")
+
+    def test_ion_momenta_restores_calibration_after_refitting_and_switching_source(self):
+        client = Client(ui.page("/_test_ion_momenta_calibration_settings"))
+        self.addCleanup(client.delete)
+        assignment = {"formula": "Ar", "charge": 1, "source": "pixels", "trigger_reference": "TDC1Rising",
+                      "window_ns": [400, 600]}
+        result = {"pixels": np.zeros(1), "clusters": np.zeros(1)}
+        buttons = {}
+        real_button = ui.button
+
+        def button(text="", **kwargs):
+            if callback := kwargs.get("on_click"):
+                buttons[text] = callback
+            return real_button(text, **kwargs)
+
+        def field(label):
+            return [element for element in client.elements.values() if element._props.get("label") == label][-1]
+
+        def open_result():
+            job = Job(ion_momenta.JOB_NAME, extra={"reference": assignment["trigger_reference"]})
+            ion_momenta._momentum_controls(job, self.jobs, result, SimpleNamespace(value=""), lambda: [assignment])
+            buttons["Use current assignments"]()
+
+        with client, patch.object(ui, "button", button):
+            open_result()
+            x_label = "Detector center X (px, required)"
+            scale_label = "Detector scale (mm/px, required)"
+            t0_label = "Zero-momentum TOF t₀ (ns, required)"
+            coefficient_label = "b0 · Δt"
+            field(x_label).value = 80
+            field(scale_label).value = .25
+            field(coefficient_label).value = -2.5
+            field("c5 · Δt³").value = 0
+            field(t0_label).value = 501
+
+            assignment["window_ns"] = [450, 640]
+            buttons["Use current assignments"]()
+            self.assertEqual(field(coefficient_label).value, -2.5)
+            self.assertEqual(field("c5 · Δt³").value, 0)
+            self.assertEqual(field(t0_label).value, 501)
+
+            assignment["source"] = "clusters"
+            open_result()
+            self.assertEqual(field(x_label).value, 80)
+            self.assertEqual(field(scale_label).value, .25)
+            self.assertEqual(field(coefficient_label).value, -2.5)
+            self.assertIsNone(field(t0_label).value)
+            field(t0_label).value = 506
+
+            assignment["source"] = "pixels"
+            buttons["Use current assignments"]()
+            self.assertEqual(field(t0_label).value, 501)
+            assignment["t0_ns"] = 503
+            buttons["Use current assignments"]()
+            self.assertEqual(field(t0_label).value, 503)
+            del assignment["t0_ns"]
+            open_result()
+            self.assertEqual(field(t0_label).value, 503)
+
+            assignment["trigger_reference"] = "TDC2Rising"
+            open_result()
+            self.assertIsNone(field(t0_label).value)
+            self.assertEqual(field(coefficient_label).value, -2.5)
+            assignment["charge"] = 2
+            buttons["Use current assignments"]()
+            self.assertIsNone(field(coefficient_label).value)
 
     def test_ion_momenta_agent_runs_gate_fit_species_and_reconstruction_in_one_view(self):
         source = self.workspace / "hits.h5"
@@ -1065,8 +1134,7 @@ class AgentPanelTests(unittest.TestCase):
         model = (np.array([5., 15.]), np.array([2., 1.]), np.zeros(2), None, np.array([.1, -.1]),
                  [{"center": 10., "fwhm": 4., "gaussian_fwhm": 4., "lorentzian_fwhm": 0.,
                    "area": 10., "bound": False}])
-        momentum_result = ([[np.array([-1., 0., 1.]), np.array([-1., 0., 1.])]],
-                           np.zeros((1, 2, 2, 2), dtype=np.int64), np.array([0]))
+        momentum_result = ([np.array([-1., 0., 1.])], np.ones((1, 3, 2, 2), dtype=np.int64), np.array([4]))
         with (client, patch.object(ui, "button", button), patch.object(ui, "notify"),
               patch.object(ion_momenta, "gated_preview", return_value=np.array([2, 1])),
               patch.object(ion_momenta, "fit_peaks", return_value=model),
@@ -1126,10 +1194,16 @@ class AgentPanelTests(unittest.TestCase):
             asyncio.run(buttons["Approve momentum reconstruction"]())
             approve.assert_not_awaited()
             for label, value in (("Detector center X (px, required)", 0), ("Detector center Y (px, required)", 1),
-                                 ("Detector scale (mm/px, required)", .4), ("Ion mass (u, required)", 140.0),
-                                 ("Zero-momentum TOF t₀ (ns, required)", 11.0), ("Δt⁴", .25)):
+                                 ("Detector scale (mm/px, required)", .4),
+                                 ("Zero-momentum TOF t₀ (ns, required)", 11.0)):
                 field = [element for element in client.elements.values() if element._props.get("label") == label][-1]
                 field.value = value
+            asyncio.run(buttons["Approve momentum reconstruction"]())
+            approve.assert_not_awaited()
+            for key in ion_momenta.MOMENTUM_TERMS:
+                field = [element for element in client.elements.values()
+                         if element._props.get("label", "").startswith(f"{key} · ")][-1]
+                field.value = {"b7": .25, "c0": 2}.get(key, 0)
             asyncio.run(buttons["Approve momentum reconstruction"]())
             approve.assert_awaited_once()
             accepted = reconstruction.bind(reconstruction_draft | approve.call_args.args[0])
@@ -1137,7 +1211,8 @@ class AgentPanelTests(unittest.TestCase):
             self.assertEqual(result["status"], "done")
             self.assertEqual(result["results"][0]["formula"], "Xe")
             self.assertEqual(result["results"][0]["t0_ns"], 11.0)
-            self.assertEqual(result["settings"]["assignments"][0]["coefficients"]["z_dt4"], .25)
+            self.assertEqual(result["settings"]["assignments"][0]["coefficients"]["b7"], .25)
+            self.assertEqual(result["settings"]["assignments"][0]["coefficients"]["c0"], 2)
             self.assertEqual(asyncio.run(buttons["Plot momenta"]())["settings"], result["settings"])
 
             buttons["Ask Agent about X/Y gate"]()

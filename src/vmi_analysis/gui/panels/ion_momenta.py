@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
 from nicegui import ui
 import numpy as np
@@ -16,18 +17,18 @@ import plotly.graph_objects as go
 from plotly.colors import get_colorscale
 
 from vmi_analysis.ion_acquisition import collection_reads
-from vmi_analysis.ion_momenta import (LONGITUDINAL_CONVERSION,
-                                     LONGITUDINAL_TERMS, MOMENTUM_TERMS, TRANSVERSE_TERMS,
-                                     TRANSVERSE_CONVERSION, SpeciesMomentum, gated_preview,
+from vmi_analysis.ion_momenta import (LONGITUDINAL_TERMS, MOMENTUM_PROJECTIONS, MOMENTUM_TERMS,
+                                     TRANSVERSE_TERMS, SpeciesMomentum, gated_preview,
                                      momentum_projections)
 from vmi_analysis.ion_tof import DEFAULT_REFERENCE
-from vmi_analysis.pes import evaluate_fit_for_plot, fit_peaks
+from vmi_analysis.pes import PeakGuess, evaluate_fit_for_plot, fit_peaks
 from vmi_analysis.tof_bins import DEFAULT_BIN_SIZE_NS
 
 from .. import shared, theme
 from ..agent_panels import PanelOperation, PanelView, number, require_completed_job, resolve_path
 from ..centroid_plots import COLORMAPS, _style, plot_options
 from ..jobs import Job, ResourceBusyError
+from ..settings import ION_MOMENTUM_GEOMETRY_KEYS
 from . import ion_luna
 from .common import (JobView, action_bar, adopt_agent_form, confirm_clear_outputs, field_grid, num_input,
                      path_input, persist)
@@ -113,6 +114,60 @@ def _gate_fields(labels):
         return [num_input(label, None, step="any") for label in labels]
 
 
+def _fit_estimate_fields(peaks=()):
+    rows = []
+    peak_list = ui.column().classes("w-full")
+
+    def add_peak(peak=None):
+        peak = peak or {}
+        with peak_list, ui.row().classes("w-full items-center gap-3") as row:
+            with ui.element("div").classes("grow min-w-0"):
+                with field_grid(2):
+                    center = num_input("Peak center estimate (ns)", peak.get("center_ns"), step="any")
+                    fwhm = num_input("Gaussian FWHM estimate (ns)", peak.get("fwhm_ns"), step="any")
+
+            def remove():
+                rows.remove(entry)
+                row.delete()
+
+            ui.button(icon="remove_circle_outline", on_click=remove).props('flat round aria-label="Remove peak"')
+        entry = row, center, fwhm
+        rows.append(entry)
+
+    def read():
+        return [dict(center_ns=center.value, fwhm_ns=fwhm.value) for _, center, fwhm in rows
+                if center.value is not None or fwhm.value is not None]
+
+    def write(peaks):
+        peak_list.clear()
+        rows.clear()
+        for peak in peaks or ({},):
+            add_peak(peak)
+
+    write(peaks)
+    ui.button("Add peak", icon="add", on_click=lambda: add_peak()).props("flat")
+    ui.label("Enter a center and FWHM for each Gaussian. Leave all rows blank for automatic peak detection.").classes(
+        "vmi-caption")
+    return read, write
+
+
+def _fit_peak_guesses(region, peaks):
+    if not isinstance(peaks, list):
+        raise ValueError("Provide a list of Gaussian peak estimates.")
+    low, high = region
+    guesses = []
+    for index, peak in enumerate(peaks, 1):
+        if not isinstance(peak, dict) or peak.keys() != {"center_ns", "fwhm_ns"}:
+            raise ValueError(f"Peak {index} requires a center and Gaussian FWHM estimate in ns.")
+        if peak["center_ns"] is None or peak["fwhm_ns"] is None:
+            raise ValueError(f"Complete both estimates for peak {index}, or remove it.")
+        center, fwhm = number(peak["center_ns"]), number(peak["fwhm_ns"])
+        if not low <= center <= high or not 0 < fwhm <= high - low:
+            raise ValueError(f"Peak {index} center must be in the fit range and FWHM must be positive within its span.")
+        guesses.append(PeakGuess("Gaussian", center, fwhm))
+    return guesses
+
+
 def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak, species_file, ask_agent=None):
     selected_region = model = None
     fit_busy = False
@@ -120,6 +175,10 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
         mode = ui.toggle(["Zoom", "Select fit range"], value="Zoom")
         ui.button("Clear fit", on_click=lambda: clear()).props("flat")
     fields = _gate_fields(("Fit TOF min (ns)", "Fit TOF max (ns)"))
+    read_peaks, write_peaks = _fit_estimate_fields()
+
+    def input_snapshot():
+        return tuple(field.value for field in fields), read_peaks()
 
     def redraw():
         fig = _tof_figure(edges, {source: counts}, "Position-filtered TOF",
@@ -138,6 +197,7 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
         selected_region = model = None
         for field in fields:
             field.value = None
+        write_peaks([])
         output.clear()
         redraw()
 
@@ -156,18 +216,20 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
             return {"status": "failed", "error": "Wait for the current Gaussian fit to finish."}
         fit_busy = True
         try:
-            region = _interval([field.value for field in fields])
+            inputs = input_snapshot()
+            region = _interval(inputs[0])
+            guesses = _fit_peak_guesses(region, inputs[1])
             fit_button.disable()
             output.clear()
             centers = (edges[:-1] + edges[1:]) / 2
-            fitted_model = await asyncio.to_thread(fit_peaks, centers, counts, region)
+            fitted_model = await asyncio.to_thread(fit_peaks, centers, counts, region, guesses)
         except (ValueError, RuntimeError, FloatingPointError) as exc:
             ui.notify(str(exc), type="warning")
             return {"status": "failed", "error": str(exc)}
         finally:
             fit_busy = False
             fit_button.enable()
-        if output.is_deleted or region != tuple(field.value for field in fields):
+        if output.is_deleted or inputs != input_snapshot():
             return {"status": "cancelled", "note": "The fit selection changed while fitting."}
         selected_region, model = region, fitted_model
         redraw()
@@ -197,20 +259,24 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
             values = [field.value for field in fields]
             region = selected_region or (_interval(values) if any(value is not None for value in values)
                                          else (float(edges[0]), float(edges[-1])))
-            initial = {"region": list(region)}
+            initial = {"region": list(region), "peaks": read_peaks()}
         except ValueError as exc:
             ui.notify(str(exc), type="warning")
             return
         selected = selected_region
-        field_values = tuple(field.value for field in fields)
+        field_values = input_snapshot()
 
         def bind(parameters):
             if (fit_busy or plot.is_deleted or output.is_deleted or selected_region != selected
-                    or tuple(field.value for field in fields) != field_values):
+                    or input_snapshot() != field_values):
                 raise ValueError("The position-filtered TOF or fit selection changed. Ask the Agent again.")
-            if not isinstance(parameters, dict) or parameters.keys() - {"region"}:
-                raise ValueError("Use only the fit region for this operation.")
-            return {"region": list(_interval(parameters.get("region", initial["region"])))}
+            if not isinstance(parameters, dict) or parameters.keys() - initial.keys():
+                raise ValueError("Use only the fit region and optional peak estimates for this operation.")
+            settings = initial | parameters
+            region = _interval(settings["region"])
+            guesses = _fit_peak_guesses(region, settings["peaks"])
+            return {"region": list(region),
+                    "peaks": [dict(center_ns=guess.center, fwhm_ns=guess.gaussian_fwhm) for guess in guesses]}
 
         def review(_job, draft, approve, decline):
             with fit_review, theme.panel_card():
@@ -218,9 +284,10 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
                 limits = _gate_fields(("Fit TOF min (ns)", "Fit TOF max (ns)"))
                 for field, value in zip(limits, draft["region"], strict=True):
                     field.value = value
+                read_review_peaks, _ = _fit_estimate_fields(draft["peaks"])
 
                 async def confirm():
-                    edits = {"region": [field.value for field in limits]}
+                    edits = {"region": [field.value for field in limits], "peaks": read_review_peaks()}
                     try:
                         bind(draft | edits)
                     except ValueError as exc:
@@ -235,6 +302,7 @@ def _fit_controls(plot, source, edges, counts, context, save_peak, register_peak
         async def run(draft):
             for field, value in zip(fields, draft["region"], strict=True):
                 field.value = value
+            write_peaks(draft["peaks"])
             result = await fit()
             if result["status"] != "done":
                 raise ValueError(result.get("error") or result.get("note") or "The Gaussian fit failed.")
@@ -357,7 +425,9 @@ def _linked_plots(job, jobs, source, result, save_peak, register_peak, species_f
                 ui.label(f"{bounds[0]:.6g}–{bounds[1]:.6g} ns · {filtered.sum():,} mapped positions").classes("vmi-caption")
                 _image_plot(_position_figure(filtered, "TOF-filtered detector positions"), filtered)
             else:
-                ui.label(f"{filtered.sum():,} arrivals inside the X/Y gate").classes("vmi-caption")
+                xmin, xmax, ymin, ymax = bounds
+                ui.label(f"{filtered.sum():,} arrivals · X {xmin:.5g}–{xmax:.5g} px · "
+                         f"Y {ymin:.5g}–{ymax:.5g} px").classes("vmi-caption")
                 chart = ui.plotly(go.Figure()).classes("w-full")
                 context = dict(source=source, input_file=job.extra["input_name"], trigger_reference=reference,
                                position_gate_px=dict(zip(("xmin", "xmax", "ymin", "ymax"), bounds, strict=True)),
@@ -471,11 +541,13 @@ def _linked_plots(job, jobs, source, result, save_peak, register_peak, species_f
 
     def redraw_tof():
         selecting = tof_mode.value == "Select TOF range"
-        fig = _tof_figure(edges, {source: result[source]}, "Time-of-flight spectrum", selecting=selecting)
+        fig = _tof_figure(edges, {source: result[source]}, "TOF overview · all positions", selecting=selecting)
         fig.update_layout(height=PLOT_HEIGHT, margin=dict(l=65, r=24, t=90, b=65), uirevision="tof")
         _mark_interval(fig, *(gates["tof"] or (None, None)), selecting)
         tof_plot.update_figure(plot_options(fig))
 
+    ui.label("The overview plots stay visible. An X/Y gate creates a separate TOF spectrum below. "
+             "A TOF gate creates a separate detector image.").classes("vmi-caption")
     with ui.element("div").classes("vmi-ion-detector-row"):
         with ui.column().classes("min-w-0 w-full"):
             with ui.row().classes("items-center gap-2"):
@@ -579,58 +651,56 @@ def _momentum_parameters(parameters, sources, reference, *, draft=False):
     if not isinstance(requested, list) or not 1 <= len(requested) <= MAX_SPECIES:
         raise ValueError(f"Provide 1–{MAX_SPECIES} species assignments.")
     assignments, species = [], []
-    fields = {"formula", "charge", "source", "window_ns", "t0_ns", "mass_u", "pz_scale", "coefficients"}
+    fields = {"formula", "charge", "source", "window_ns", "t0_ns", "coefficients"}
     for item in requested:
         if not isinstance(item, dict) or item.keys() - fields or not {"formula", "charge", "source", "window_ns"} <= item.keys():
-            raise ValueError("Each momentum assignment needs formula, charge, source, and a TOF window.")
+            raise ValueError("Use formula, charge, source, TOF window, t₀, and polynomial coefficients "
+                             "for each momentum assignment.")
         entry = _species_entries(dict(schema=SPECIES_SCHEMA, species=[
             {**item, "trigger_reference": reference}
         ]), sources, reference)[0]
         formula, charge, source, window, t0 = entry
-        mass = required(item.get("mass_u"), f"ion mass for {formula}", positive=True)
         t0 = required(t0, f"zero-momentum TOF for {formula}")
-        factor = required(item.get("pz_scale", 1), f"p_z scale for {formula}", positive=True)
-        coefficients = item.get("coefficients", {})
-        if not isinstance(coefficients, dict) or coefficients.keys() - MOMENTUM_TERMS.keys():
-            raise ValueError(f"Use the listed higher-order coefficients for {formula}.")
-        coefficients = {key: number(value) for key, value in coefficients.items() if value is not None}
+        supplied = item.get("coefficients", {})
+        if not isinstance(supplied, dict) or supplied.keys() - MOMENTUM_TERMS.keys():
+            raise ValueError(f"Use b0–b7 and c0–c5 polynomial coefficients for {formula}.")
+        coefficients = {key: required(supplied.get(key), f"{key} for {formula}") for key in MOMENTUM_TERMS}
         normalized = {"formula": formula, "charge": charge, "source": source, "window_ns": list(window),
-                      "mass_u": mass, "t0_ns": t0, "pz_scale": factor, "coefficients": coefficients}
+                      "t0_ns": t0, "coefficients": coefficients}
         assignments.append(normalized)
         if not draft:
-            species.append(SpeciesMomentum(source, window, mass, charge, t0, factor, coefficients))
+            species.append(SpeciesMomentum(source, window, t0, coefficients))
     return {"center_px": center, "mm_per_pixel": pixel_scale, "assignments": assignments}, species
 
 
 def _momentum_assignment_inputs(item):
-    with field_grid(3):
-        mass = num_input("Ion mass (u, required)", item.get("mass_u"), step="any")
+    with field_grid(2):
         t0 = num_input("Zero-momentum TOF t₀ (ns, required)", item.get("t0_ns"), step="any")
-        scale = num_input("p_z scale factor", item.get("pz_scale", 1), step="any")
     coefficients = {}
-    with ui.expansion("Higher-order coefficients", icon="tune").classes("w-full"):
-        ui.label("Δt = (t₀ − t) in μs. R is the detector radius in mm. "
-                 "A blank or zero coefficient omits the term.").classes("vmi-caption")
-        for title, terms in (("Transverse (multiplied by X or Y in mm)", TRANSVERSE_TERMS),
-                             ("Longitudinal (added directly to p_z)", LONGITUDINAL_TERMS)):
+    with ui.expansion("Momentum calibration coefficients", icon="tune", value=True).classes("w-full"):
+        ui.label("Δt = (t − t₀)/1000 for TOF in ns. R is the detector radius in mm. "
+                 "Enter 0 for any term absent from your calibration.").classes("vmi-caption")
+        for title, terms in (("Longitudinal p_z", LONGITUDINAL_TERMS),
+                             ("Transverse gain (multiplied by X or Y in mm)", TRANSVERSE_TERMS)):
             ui.label(title).classes("vmi-caption")
-            with field_grid(3):
+            with field_grid(4):
                 for key, (time_power, radius_power) in terms.items():
                     time_term = ("", "Δt", "Δt²", "Δt³", "Δt⁴")[time_power]
                     radius_term = ("", "R²", "R⁴")[radius_power]
-                    label = " × ".join(term for term in (time_term, radius_term) if term)
-                    coefficients[key] = num_input(label, item.get("coefficients", {}).get(key, 0), step="any")
-    return mass, t0, scale, coefficients
+                    term = " × ".join(part for part in (time_term, radius_term) if part) or "constant"
+                    coefficients[key] = num_input(f"{key} · {term}", item.get("coefficients", {}).get(key), step="any")
+    return t0, coefficients
 
 
 def _momentum_assignment_values(inputs):
-    mass, t0, scale, coefficients = inputs
-    return {"mass_u": mass.value, "t0_ns": t0.value, "pz_scale": scale.value,
-            "coefficients": {key: widget.value for key, widget in coefficients.items()}}
+    t0, coefficients = inputs
+    return {"t0_ns": t0.value, "coefficients": {key: widget.value for key, widget in coefficients.items()}}
 
 
 def _momentum_controls(job, jobs, result, species_file, read_current, ask_agent=None):
     sources = tuple(source for source in ("clusters", "pixels") if source in result)
+    reference = job.extra["reference"]
+    store = shared.settings_store()
     rows = []
     assignment_source = "appended"
     plotting = False
@@ -641,6 +711,20 @@ def _momentum_controls(job, jobs, result, species_file, read_current, ask_agent=
             ui.label(f"{formula} · charge {charge:+d} · {SOURCES[source]} · "
                      f"{window[0]:.6g}–{window[1]:.6g} ns").classes("vmi-caption")
             inputs = _momentum_assignment_inputs(settings if settings is not None else {"t0_ns": t0})
+        prefix = f"ion_momenta.calibration.{quote(formula.strip(), safe='')}/{charge}/"
+        t0_input, coefficients = inputs
+
+        def restore(widget, key, *, prefer_assignment=False):
+            assigned = widget.value
+            persist(widget, key)
+            if prefer_assignment and assigned is not None:
+                widget.value = assigned
+                if store.get(key) != assigned:
+                    store[key] = assigned
+
+        restore(t0_input, f"{prefix}{source}/{reference}/t0_ns", prefer_assignment=True)
+        for key, widget in coefficients.items():
+            restore(widget, prefix + key, prefer_assignment=settings is not None)
         rows.append(({"formula": formula, "charge": charge, "source": source, "window_ns": list(window)}, inputs))
         plot_button.set_enabled(not plotting)
 
@@ -740,15 +824,17 @@ def _momentum_controls(job, jobs, result, species_file, read_current, ask_agent=
                 formula, charge, source = label
                 records.append({"formula": formula, "charge": charge, "source": source,
                                 "arrivals": int(count),
-                                "t0_ns": float(calibration.t0_ns), "pz_scale": float(calibration.pz_scale)})
+                                "t0_ns": float(calibration.t0_ns)})
                 ui.label(f"{formula} · charge {charge:+d} · {SOURCES[source]} · {count:,} arrivals · "
-                         f"t₀ {calibration.t0_ns:.6g} ns · p_z scale {calibration.pz_scale:.6g}"
+                         f"t₀ {calibration.t0_ns:.6g} ns"
                          ).classes("vmi-caption")
                 if count:
                     with ui.element("div").classes("grid grid-cols-1 md:grid-cols-2 gap-4 w-full"):
-                        for image, horizontal, vertical in zip(maps, ("pₓ", "pᵧ"), ("pᵧ", "p_z"), strict=True):
+                        components = ("pₓ", "pᵧ", "p_z")
+                        for image, (horizontal, vertical) in zip(maps, MOMENTUM_PROJECTIONS, strict=True):
                             with ui.column().classes("w-full min-w-0"):
-                                _image_plot(_momentum_figure(bins, image, horizontal, vertical), image)
+                                _image_plot(_momentum_figure(bins, image, components[horizontal],
+                                                             components[vertical]), image)
                 else:
                     ui.label("No arrivals with positive TOF inside this species window.").classes("vmi-subtitle")
         return {"status": "done", "panel": JOB_NAME, "job_id": job.id, "settings": settings, "results": records}
@@ -820,32 +906,29 @@ def _momentum_controls(job, jobs, result, species_file, read_current, ask_agent=
 
     theme.form_section("Momentum projections")
     ui.label("Uses the species TOF window across the whole detector. Enter the detector calibration "
-             "and each species’ mass and zero-momentum TOF.").classes("vmi-subtitle")
+             "and each species’ zero-momentum TOF and fitted polynomial coefficients.").classes("vmi-subtitle")
+    ui.label("Coefficients are saved by species and charge. The saved t₀ also depends on the count source and "
+             "trigger reference. A t₀ entered on a new assignment takes precedence.").classes("vmi-caption")
     with ui.expansion("Momentum formulas and units", icon="functions", value=False).classes(
         "w-full vmi-hide-expand-icon"
     ):
         with ui.column().classes("w-full gap-1"):
-            ui.label(f"p_x = {TRANSVERSE_CONVERSION:.9f} × M × s × (x − x₀) / t").classes("font-mono")
-            ui.label(f"p_y = {TRANSVERSE_CONVERSION:.9f} × M × s × (y − y₀) / t").classes("font-mono")
-            ui.label(f"p_z = {LONGITUDINAL_CONVERSION:.6f} × Z × f_z × (t₀ − t)").classes("font-mono")
-            ui.label("All momenta are in atomic units. M is the ion mass in u and Z is the charge number in units of e."
-                     ).classes("vmi-subtitle")
-            ui.label("x and y are the hit or cluster coordinates in pixels. x₀ and y₀ are the detector center in pixels. "
-                     "s is your detector scale in mm/pixel."
-                     ).classes("vmi-subtitle")
-            ui.label("t is the measured TOF in ns relative to the selected trigger, used directly. "
-                     "t₀ is the species’ editable zero-momentum TOF in ns on the same time reference. "
-                     "f_z is the dimensionless p_z scale factor and defaults to 1.").classes("vmi-subtitle")
-            ui.label("The transverse model assumes negligible transverse forces. The longitudinal formula is linear "
-                     "near t₀ and uses the first extraction field of 22.2 V/mm. For positive ions, an earlier arrival "
-                     "gives positive p_z toward the detector.").classes("vmi-subtitle")
-            ui.label("Optional higher-order terms add to the simple formula. Use coefficients in atomic units "
-                     "with detector offsets in mm and Δt in μs. The coefficients default to zero."
-                     ).classes("vmi-subtitle")
+            ui.label("X = s(x − x₀), Y = s(y − y₀), R² = X² + Y²").classes("font-mono")
+            ui.label("Δt = (t − t₀)/1000").classes("font-mono")
+            ui.label("p_z = b0 Δt + b1 R² + b2 Δt² + b3 R² Δt + b4 Δt³ + b5 R⁴ + b6 R² Δt² + b7 Δt⁴"
+                     ).classes("font-mono")
+            ui.label("G = c0 + c1 Δt + c2 R² + c3 Δt² + c4 R² Δt + c5 Δt³").classes("font-mono")
+            ui.label("p_x = X G, p_y = Y G").classes("font-mono")
+            ui.label("s is the detector scale in mm/pixel. X, Y and R are in mm. Both t and t₀ are in ns "
+                     "on the same trigger reference, so Δt is in μs. Momenta are in atomic units. "
+                     "Use coefficients already calibrated for this species and charge state. The sign of p_z "
+                     "follows the supplied calibration.").classes("vmi-subtitle")
     with field_grid(3):
-        center_x = num_input("Detector center X (px, required)", None, step="any")
-        center_y = num_input("Detector center Y (px, required)", None, step="any")
-        pixel_scale = num_input("Detector scale (mm/px, required)", None, step="any")
+        center_x, center_y, pixel_scale = [
+            persist(num_input(label, None, step="any"), key)
+            for label, key in zip(("Detector center X (px, required)", "Detector center Y (px, required)",
+                                   "Detector scale (mm/px, required)"), ION_MOMENTUM_GEOMETRY_KEYS, strict=True)
+        ]
     with ui.row().classes("items-center gap-2"):
         load_button = ui.button("Load species JSON", on_click=load, icon="folder_open").props("flat")
         current_button = ui.button("Use current assignments", on_click=use_current).props("flat")
@@ -1174,7 +1257,11 @@ def agent_operations():
     fit = PanelOperation(FIT_OPERATION, {
         "panel": JOB_NAME, "manual": JOB_NAME,
         "summary": "Fit Gaussian peaks in the current position-filtered TOF spectrum. Open Ask Agent about fit after applying an X/Y gate.",
-        "parameters": {"region": {"type": "pair of numbers", "unit": "ns"}},
+        "parameters": {
+            "region": {"type": "pair of numbers", "unit": "ns"},
+            "peaks": {"type": "list of objects",
+                      "description": "One center_ns and fwhm_ns pair per Gaussian. Empty means automatic detection."},
+        },
     }, None, ())
     species = PanelOperation(SPECIES_OPERATION, {
         "panel": JOB_NAME, "manual": JOB_NAME,
@@ -1191,9 +1278,9 @@ def agent_operations():
             "center_px": {"type": "pair of numbers", "description": "Detector center [X, Y] in pixels"},
             "mm_per_pixel": {"type": "number", "unit": "mm/pixel"},
             "assignments": {"type": "list of objects", "description": "Each uses formula, charge, source, window_ns, "
-                            "mass_u, t0_ns, optional pz_scale, and optional coefficients. Mass and t0_ns must be "
-                            "supplied by the user before running. Coefficients are additive corrections in "
-                            "Δt=(t0−t) in μs and R in mm, with transverse terms multiplied by X or Y in mm.",
+                            "t0_ns, and coefficients. Supply all b0–b7 and c0–c5 values before running, "
+                            "with explicit zeros for omitted terms. Use Δt=(t−t0)/1000 in μs for t and t0 in ns, "
+                            "and R in mm. Values must already be calibrated for the species and charge state.",
                             "coefficient_keys": list(MOMENTUM_TERMS)},
         },
     }, None, ())
@@ -1267,8 +1354,8 @@ def build(jobs, *, ask_agent=None):
         fields = {"input": input_file, "source": source, "reference": reference,
                   "bin_size_ns": bin_size, "minimum": minimum, "maximum": maximum}
         species_file = save(ui.input(), "species_file").set_visibility(False)
-        ui.label("Momentum reconstruction requires the ion mass and charge, detector center, "
-                 "and spectrometer calibration or flight-field model.").classes("vmi-subtitle")
+        ui.label("Momentum reconstruction uses the detector calibration, zero-momentum TOF, and "
+                 "fitted coefficients for each species and charge.").classes("vmi-subtitle")
         with action_bar(view, "Plot positions and TOF", on_click=run):
             ui.button("Clear outputs", icon="delete", on_click=clear).props("flat color=negative") \
                 .classes("vmi-action-danger")

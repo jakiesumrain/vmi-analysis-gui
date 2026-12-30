@@ -1,5 +1,4 @@
 import json
-from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,15 +8,38 @@ import h5py
 import numpy as np
 
 from vmi_analysis.gui.resources import command_access
-from vmi_analysis.gui.panels.ion_momenta import SPECIES_SCHEMA, _interval, _species_entries
+from vmi_analysis.gui.panels.ion_momenta import SPECIES_SCHEMA, _fit_peak_guesses, _interval, _species_entries
 from vmi_analysis.ion_acquisition import SCHEMA, collection_reads
-from vmi_analysis.ion_momenta import (DEFAULT_MM_PER_PIXEL, LONGITUDINAL_CONVERSION, MOMENTUM_TERMS, SpeciesMomentum,
+from vmi_analysis.ion_momenta import (DEFAULT_MM_PER_PIXEL, MOMENTUM_TERMS, SpeciesMomentum,
                                      gated_preview, main, momentum_components, momentum_projections,
                                      position_histograms)
 from vmi_analysis.ion_tof import histogram
+from vmi_analysis.pes import fit_peaks
 
 
 class IonMomentaTests(unittest.TestCase):
+    def test_tof_peak_estimates_select_component_count(self):
+        tof = np.linspace(100, 900, 401)
+        counts = 5 + 100 * np.exp(-0.5 * ((tof - 400) / 48)**2)
+        counts += 40 * np.exp(-0.5 * ((tof - 600) / 18)**2)
+        counts += 25 * np.exp(-0.5 * ((tof - 760) / 15)**2)
+        region = (100, 900)
+        first_peak = dict(center_ns=385, fwhm_ns=120)
+        second_peak = dict(center_ns=610, fwhm_ns=48)
+
+        automatic = fit_peaks(tof, counts, region, _fit_peak_guesses(region, []))[-1]
+        self.assertEqual(len(automatic), 3)
+        single = fit_peaks(tof, counts, region, _fit_peak_guesses(region, [first_peak]))[-1]
+        self.assertEqual(len(single), 1)
+        self.assertAlmostEqual(single[0]["center"], 400, delta=2)
+        pair = fit_peaks(tof, counts, region, _fit_peak_guesses(region, [first_peak, second_peak]))[-1]
+        self.assertEqual(len(pair), 2)
+        np.testing.assert_allclose([peak["center"] for peak in pair], [400, 600], atol=2, rtol=0)
+
+        for center, fwhm in ((400, None), (None, 120), (950, 120), (400, 0), (400, 801)):
+            with self.subTest(center=center, fwhm=fwhm), self.assertRaises(ValueError):
+                _fit_peak_guesses(region, [first_peak, dict(center_ns=center, fwhm_ns=fwhm)])
+
     def create_dump(self, path, base=2**60):
         with h5py.File(path, "w") as file:
             file["TDCEvents"] = np.array([(1, base + 100), (1, base + 200)],
@@ -54,37 +76,41 @@ class IonMomentaTests(unittest.TestCase):
             self.assertEqual(image.sum(), 2)
             self.assertEqual((image[9, 12], image[400, 301]), (1, 1))
 
-    def test_momenta_use_pixel_center_tof_reference_and_longitudinal_scale(self):
-        ion = SpeciesMomentum("clusters", (.0039, .0041), 131.293, 2, .005, 1.5)
-        momenta = momentum_components(np.array([14], dtype="u2"), np.array([6], dtype="u2"), np.array([1000.]),
-                                      SpeciesMomentum("clusters", (0, 2000), 131.293, 2, 1010, 1.5),
-                                      (12, 8), DEFAULT_MM_PER_PIXEL)
-        expected = 349.7122801734099 * 131.293 * 2 / 1000
-        np.testing.assert_allclose(momenta, [[expected], [-expected], [LONGITUDINAL_CONVERSION * 30]])
+    def test_momentum_projections_share_grid_and_count_each_arrival(self):
+        coefficients = dict.fromkeys(MOMENTUM_TERMS, 0) | {"b0": 400_000, "c0": 1}
+        ion = SpeciesMomentum("clusters", (.0039, .0041), .003, coefficients)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "dump.h5"
             self.create_dump(path)
             result = position_histograms(path, ("clusters",), minimum=0, maximum=.003)
             edges, maps, counts = momentum_projections(
-                path, "TDC1Rising", [ion], (300.75, 400.25), DEFAULT_MM_PER_PIXEL,
+                path, "TDC1Rising", [ion], (300, 400), DEFAULT_MM_PER_PIXEL,
                 result["trigger_times"], result["segment_offsets"], stopped=lambda: False,
             )
             np.testing.assert_array_equal(counts, [1])
-            np.testing.assert_array_equal(maps.sum(axis=(2, 3)), [[1, 1]])
-            zero_bin = np.searchsorted(edges[0], 0, side="right") - 1
-            self.assertEqual(maps[0, 0, zero_bin, zero_bin], 1)
+            np.testing.assert_array_equal(maps.sum(axis=(2, 3)), [[1, 1, 1]])
+            px, py, pz = np.searchsorted(edges[0], [.75 * DEFAULT_MM_PER_PIXEL, .25 * DEFAULT_MM_PER_PIXEL, .4]) - 1
+            for plane, (row, col) in enumerate(((py, px), (pz, px), (pz, py))):
+                self.assertEqual(maps[0, plane, row, col], 1)
 
-    def test_user_coefficients_add_to_simple_momenta_in_mm_and_microseconds(self):
-        species = SpeciesMomentum("clusters", (1000, 6000), 16, -1, 4500)
-        x, y = np.array([3, 0], dtype="u2"), np.array([4, 0], dtype="u2")
+    def test_polynomial_terms_use_centered_mm_and_arrival_minus_reference_in_microseconds(self):
+        x, y = np.array([14, 12], dtype="u2"), np.array([3, 7], dtype="u2")
         tof = np.array([2500., 4500.])
-        simple = np.array(momentum_components(x, y, tof, species, (0, 0), .5))
-        zeros = replace(species, coefficients=dict.fromkeys(MOMENTUM_TERMS, 0))
-        np.testing.assert_array_equal(momentum_components(x, y, tof, zeros, (0, 0), .5), simple)
-        calibrated = replace(species, coefficients={"xy_r2_dt": 2, "z_dt2": -3, "z_r4": .5})
-        corrected = np.array(momentum_components(x, y, tof, calibrated, (0, 0), .5))
-        # Δt=2 μs and R²=6.25 mm² for the first arrival. The second is at the origin and t₀.
-        np.testing.assert_allclose(corrected - simple, [[37.5, 0], [50, 0], [7.53125, 0]])
+        # First hit has X=1 mm, Y=-2 mm, R²=5 mm² and Δt=-2 µs.
+        # Second hit is at the detector center and t₀.
+        zeros = dict.fromkeys(MOMENTUM_TERMS, 0)
+        species = SpeciesMomentum("clusters", (1000, 6000), 4500, zeros)
+        np.testing.assert_array_equal(momentum_components(x, y, tof, species, (12, 7), .5), np.zeros((3, 2)))
+        longitudinal = [-2, 5, 4, -10, -8, 25, 20, 16]
+        transverse = [1, -2, 5, 4, -10, -8]
+        for prefix, values in (("b", longitudinal), ("c", transverse)):
+            for index, value in enumerate(values):
+                key = f"{prefix}{index}"
+                species = SpeciesMomentum("clusters", (1000, 6000), 4500, zeros | {key: 1})
+                expected = [0, 0, value] if prefix == "b" else [value, -2 * value, 0]
+                with self.subTest(coefficient=key):
+                    np.testing.assert_allclose(momentum_components(x, y, tof, species, (12, 7), .5),
+                                               np.column_stack((expected, [0, 0, 0])))
 
     def test_independent_gates_use_unrounded_positions_and_unbinned_tof(self):
         with tempfile.TemporaryDirectory() as folder:

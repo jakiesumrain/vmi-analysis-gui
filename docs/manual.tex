@@ -3044,23 +3044,43 @@ ion TOF, and electron energy.
 
 Open a LUNA dump or acquisition collection, choose the event source and
 trigger reference, and plot detector positions and TOF. Drag on the
-position or TOF plot, or type bounds, to link the two views. Fit Gaussian
-TOF peaks and assign their identity, charge, TOF window, and zero-momentum
-reference. Save or load species assignments as JSON.
+position or TOF plot, or type bounds, to create a filtered view below the
+overviews. An X/Y gate filters the TOF spectrum by position. A TOF gate
+filters the detector image by flight time. Each gate applies independently.
+Fit Gaussian TOF peaks and assign their identity, charge, TOF window, and
+zero-momentum reference. Save or load species assignments as JSON.
+
+To choose the number of Gaussians, enter one peak center and Gaussian
+FWHM estimate in ns per component. Use \emph{Add peak} to fit additional
+components in the same TOF range. The fitter uses the estimates as
+starting values. Leave all rows blank to detect peaks automatically.
 
 Enter the detector center in pixels, detector scale in mm per pixel,
-and each species' ion mass and zero-momentum TOF $t_0$ before plotting
-momenta. The fit suggests a species TOF window. An assignment can be saved
-before you enter $t_0$.
+and each species' zero-momentum TOF $t_0$ and fitted polynomial coefficients
+before plotting momenta. The fit suggests a species TOF window. An
+assignment can be saved before you enter $t_0$.
 
-The default uses the simple momentum formula. For calibrated corrections,
-expand \emph{Higher-order coefficients} for each species. Let $X$ and $Y$
-be detector offsets from the center in mm, $R^2=X^2+Y^2$, and
-$\Delta t=(t_0-t)/1000$ in microseconds when both TOFs are in ns.
-The transverse polynomial is multiplied by $X$ for the $p_x$ correction
-and $Y$ for the $p_y$ correction. The longitudinal polynomial is added
-directly to $p_z$. Choose coefficient units so the resulting corrections
-are in atomic units. All additional coefficients default to zero.
+Let $X$ and $Y$ be detector offsets from the center in mm, $R^2=X^2+Y^2$,
+and $\Delta t=(t-t_0)/1000$ in microseconds when both TOFs are in ns.
+The reconstruction uses the polynomial from Wu et al.
+(\href{https://doi.org/10.1088/1361-6501/acb72e}{doi:10.1088/1361-6501/acb72e}).
+\begin{align*}
+p_z &= b_0\Delta t+b_1R^2+b_2\Delta t^2+b_3R^2\Delta t
+       +b_4\Delta t^3+b_5R^4+b_6R^2\Delta t^2+b_7\Delta t^4,\\
+G &= c_0+c_1\Delta t+c_2R^2+c_3\Delta t^2+c_4R^2\Delta t+c_5\Delta t^3,\\
+p_x &= XG,\qquad p_y=YG.
+\end{align*}
+Enter $b_0$ through $b_7$ and $c_0$ through $c_5$ for the species and
+charge state. Enter zero explicitly for any omitted term. Use coefficients
+that give momentum in atomic units with these length and time units.
+The plots show the $p_x$--$p_y$, $p_x$--$p_z$, and $p_y$--$p_z$ projections
+on a common momentum grid.
+
+The panel remembers the detector center and scale. It saves the polynomial
+coefficients by chemical formula and charge, so they are available for both
+raw hits and clustered events. It saves $t_0$ separately by event source
+and trigger reference. A $t_0$ supplied on a new species assignment takes
+precedence over the saved value.
 
 The Agent can prepare the initial histograms. Use \emph{Ask Agent} in
 the result view to review gates, fits, species assignments, or
