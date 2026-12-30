@@ -1,7 +1,7 @@
 """Build matched detector-position and TOF views for ion momentum analysis."""
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import tempfile
@@ -19,50 +19,44 @@ from .tof_bins import DEFAULT_BIN_SIZE_NS
 COORDINATES = {"pixels": ("x", "y"), "clusters": ("cx", "cy")}
 MAX_IMAGE_BINS = 1_048_576
 DEFAULT_MM_PER_PIXEL = 75 / 180
-TRANSVERSE_CONVERSION = 839.3094724161837
-LONGITUDINAL_CONVERSION = 1.784795
 MOMENTUM_BINS = 161
-# Exponents of (Δt in μs, R² in mm²). The transverse correction also multiplies X or Y.
-TRANSVERSE_TERMS = {"xy_dt": (1, 0), "xy_r2": (0, 1), "xy_dt2": (2, 0),
-                    "xy_r2_dt": (1, 1), "xy_dt3": (3, 0)}
-LONGITUDINAL_TERMS = {"z_r2": (0, 1), "z_dt2": (2, 0), "z_r2_dt": (1, 1),
-                      "z_dt3": (3, 0), "z_r4": (0, 2), "z_r2_dt2": (2, 1), "z_dt4": (4, 0)}
-MOMENTUM_TERMS = TRANSVERSE_TERMS | LONGITUDINAL_TERMS
+# Wu et al. (2023), Eqs. (2) and (3). Powers of (Δt in μs, R² in mm²).
+LONGITUDINAL_TERMS = {"b0": (1, 0), "b1": (0, 1), "b2": (2, 0), "b3": (1, 1),
+                      "b4": (3, 0), "b5": (0, 2), "b6": (2, 1), "b7": (4, 0)}
+TRANSVERSE_TERMS = {"c0": (0, 0), "c1": (1, 0), "c2": (0, 1), "c3": (2, 0),
+                    "c4": (1, 1), "c5": (3, 0)}
+MOMENTUM_TERMS = LONGITUDINAL_TERMS | TRANSVERSE_TERMS
+MOMENTUM_PROJECTIONS = ((0, 1), (0, 2), (1, 2))
 
 
 @dataclass(frozen=True)
 class SpeciesMomentum:
     source: str
     window_ns: tuple[float, float]
-    mass_u: float
-    charge: int
     t0_ns: float
-    pz_scale: float = 1.0
-    coefficients: dict[str, float] = field(default_factory=dict)
+    coefficients: dict[str, float]
 
 
 def momentum_components(x, y, tof, species, center, mm_per_pixel):
-    """Return the three momentum components in atomic units for positive TOF."""
-    transverse = TRANSVERSE_CONVERSION * species.mass_u * mm_per_pixel / tof
-    dx, dy = x.astype(float) - center[0], y.astype(float) - center[1]
-    delta_ns = species.t0_ns - tof
-    longitudinal = LONGITUDINAL_CONVERSION * species.charge * species.pz_scale * delta_ns
-    if any(species.coefficients.values()):
-        delta_us = delta_ns / 1000
-        radius_sq = (dx * mm_per_pixel)**2 + (dy * mm_per_pixel)**2
+    """Evaluate the species calibration in atomic units using Δt = (t − t₀)/1000."""
+    x_mm = (x.astype(float) - center[0]) * mm_per_pixel
+    y_mm = (y.astype(float) - center[1]) * mm_per_pixel
+    delta = (tof - species.t0_ns) / 1000
+    radius_sq = x_mm**2 + y_mm**2
+    delta_sq = delta**2
+    time_powers = (1, delta, delta_sq, delta_sq * delta, delta_sq**2)
+    radius_powers = (1, radius_sq, radius_sq**2)
 
-        def correction(terms):
-            return sum(value * delta_us**time_power * radius_sq**radius_power
-                       for key, (time_power, radius_power) in terms.items()
-                       if (value := species.coefficients.get(key, 0)))
+    def evaluate(terms):
+        return sum(species.coefficients[key] * time_powers[k] * radius_powers[l]
+                   for key, (k, l) in terms.items())
 
-        transverse = transverse + mm_per_pixel * correction(TRANSVERSE_TERMS)
-        longitudinal = longitudinal + correction(LONGITUDINAL_TERMS)
-    return transverse * dx, transverse * dy, longitudinal
+    transverse = evaluate(TRANSVERSE_TERMS)
+    return x_mm * transverse, y_mm * transverse, evaluate(LONGITUDINAL_TERMS)
 
 
 def momentum_projections(path, reference, species, center, mm_per_pixel, triggers, offsets, *, stopped):
-    """Accumulate both projections with the same bin scale, using bounded working memory."""
+    """Accumulate pairwise projections on a common momentum grid using bounded memory."""
     paths = segment_files(path)
     if len(paths) + 1 != len(offsets):
         raise ValueError("The acquisition segments changed. Plot positions and TOF again.")
@@ -98,11 +92,12 @@ def momentum_projections(path, reference, species, center, mm_per_pixel, trigger
         extents[index] = max(extents[index], *(np.max(np.abs(axis)) for axis in values))
         totals[index] += len(values[0])
     edges = [np.linspace(-bound, bound, MOMENTUM_BINS + 1) for bound in np.maximum(extents, 1)]
-    maps = np.zeros((len(species), 2, MOMENTUM_BINS, MOMENTUM_BINS), dtype=np.int64)
+    maps = np.zeros((len(species), len(MOMENTUM_PROJECTIONS), MOMENTUM_BINS, MOMENTUM_BINS), dtype=np.int64)
     if totals.any():
-        for index, (px, py, pz) in blocks():
-            maps[index, 0] += np.histogram2d(py, px, bins=edges[index])[0].astype(np.int64)
-            maps[index, 1] += np.histogram2d(pz, py, bins=edges[index])[0].astype(np.int64)
+        for index, values in blocks():
+            for plane, (horizontal, vertical) in enumerate(MOMENTUM_PROJECTIONS):
+                counts, _, _ = np.histogram2d(values[vertical], values[horizontal], bins=edges[index])
+                maps[index, plane] += counts.astype(np.int64)
     return edges, maps, totals
 
 

@@ -13,6 +13,7 @@ LEGACY_CONFIG = CENTROID_DIR / "config.toml"
 MIGRATED_KEY = "centroid.settings_migrated"
 RETIRED_HGCM_RECOVERY_KEYS = ("hgcm_central_recovery", *HGCM_RECOVERY_GEOMETRY_KEYS)
 ION_GATED_SPECTRA_KEY = "ion_gated_electron_spectra"
+ION_MOMENTUM_GEOMETRY_KEYS = tuple(f"ion_momenta.{name}" for name in ("center_x", "center_y", "mm_per_pixel"))
 ION_GATED_SPECTRA_VIEW_DEFAULTS = {
     "controls": "gmd",
     "show_sigma": False,

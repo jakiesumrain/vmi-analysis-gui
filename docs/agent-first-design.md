@@ -55,8 +55,9 @@ the same radial continuation and optional radial reassignment as image correctio
 successfully processed zero-hit shots. The NumPy output contains unweighted
 integer counts. See [Circularize in the user manual](manual.pdf).
 
-Ion momenta reconstruction requires the detector geometry, ion mass, and
-zero-momentum TOF. Its optional higher-order coefficients default to zero.
+Ion momenta reconstruction requires detector geometry, zero-momentum TOF,
+and species-specific polynomial coefficients b0–b7 and c0–c5. The
+coefficients use detector offsets in mm and the time offset (t − t₀) in µs.
 
 ## Bundled skills
 
